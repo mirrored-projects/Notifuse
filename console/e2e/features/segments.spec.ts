@@ -1,10 +1,61 @@
+import type { Page } from '@playwright/test'
 import { test, expect, requestCapture } from '../fixtures/auth'
-import { waitForDrawer, waitForModal, waitForLoading } from '../fixtures/test-utils'
+import { waitForLoading } from '../fixtures/test-utils'
 import { API_PATTERNS } from '../fixtures/request-capture'
 import { testSegmentData } from '../fixtures/form-data'
 import { logCapturedRequests } from '../fixtures/payload-assertions'
 
 const WORKSPACE_ID = 'test-workspace'
+
+// antd 6 dropped .ant-drawer-content / .ant-modal-content: the drawer's role="dialog" now sits on
+// div.ant-drawer-section and takes its accessible name from the drawer title. Addressing the
+// dialog by role+name therefore pins both "the drawer is open" and "it is the right drawer".
+const segmentDrawer = (page: Page, title: 'New segment' | 'Edit segment') =>
+  page.getByRole('dialog', { name: title, exact: true })
+
+// The full-screen drawer's bar carries Create (a new segment) or Save (an existing one); the
+// condition editor has its own Confirm in the body.
+const drawerSubmit = (drawer: ReturnType<typeof segmentDrawer>) =>
+  drawer.getByRole('button', { name: /^(Create|Save)$/ })
+
+// The name field sits in the bar.
+const nameField = (drawer: ReturnType<typeof segmentDrawer>) => drawer.getByRole('textbox', { name: 'Segment name' })
+
+// What still blocks the save, as the summary lists it.
+const summary = (drawer: ReturnType<typeof segmentDrawer>) => drawer.locator('[data-summary-tone]')
+
+const EMPTY_TREE = { kind: 'branch', branch: { operator: 'and', leaves: [] } }
+
+// The debug page keeps the builder state in a <pre>, which is the only place the produced tree is
+// observable, so it doubles as the assertion surface for the builder tests.
+const readTree = async (page: Page) => JSON.parse((await page.locator('pre').innerText()).trim())
+
+// The workspace header carries a select of its own, so the builder assertions are scoped to the
+// debug page's form.
+const builderForm = (page: Page) => page.locator('form')
+
+// The all / at least one control of the root group.
+const rootOperator = (page: Page) => builderForm(page).locator('.ant-segmented').first()
+
+// The add menu lists one entry per condition type the page passes in.
+const addConditionMenu = async (page: Page) => {
+  await builderForm(page).getByRole('button', { name: 'Condition', exact: true }).click()
+  // Scoped to the dropdown: the sidebar is a menu too
+  return page.locator('.ant-dropdown:not(.ant-dropdown-hidden)').getByRole('menuitem')
+}
+
+// The field picker of the filter row being edited: typing narrows it, then the option is clicked.
+const pickField = async (page: Page, search: string, label: string) => {
+  const picker = page.locator('.ant-select').filter({ hasText: 'Choose a field' }).first()
+  await picker.click()
+  await page.keyboard.type(search)
+  await page.locator('.ant-select-item-option').filter({ hasText: label }).first().click()
+}
+
+const pickOperator = async (page: Page, label: RegExp) => {
+  await page.locator('.ant-select').filter({ hasText: 'Operator' }).last().click()
+  await page.locator('.ant-select-item-option').filter({ hasText: label }).first().click()
+}
 
 test.describe('Segments Feature', () => {
   test.describe('Page Load & Empty State', () => {
@@ -14,9 +65,9 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Should show Segment button in the contacts page
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      await expect(segmentButton.first()).toBeVisible()
+      // The rail's Segments section always offers the create button, even with no segment yet
+      await expect(page.getByRole('button', { name: 'New segment', exact: true })).toBeVisible()
+      await expect(page.getByText('No segments yet')).toBeVisible()
     })
 
     test('loads debug segment page', async ({ authenticatedPage }) => {
@@ -25,8 +76,8 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Debug Segment Builder' })).toBeVisible()
+      await expect(page.getByText('Segment Conditions')).toBeVisible()
     })
 
     test('loads segment page with data', async ({ authenticatedPageWithData }) => {
@@ -35,8 +86,9 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Should show segment content
-      await expect(page.locator('body')).toBeVisible()
+      // The builder starts on an empty AND branch, and the JSON card mirrors it
+      await expect(page.getByText('Current Segment Tree JSON')).toBeVisible()
+      expect(await readTree(page)).toEqual(EMPTY_TREE)
     })
   })
 
@@ -47,15 +99,15 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Click Segment button to open drawer
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      await segmentButton.first().click()
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
-      // Drawer should show segment form
-      await expect(page.locator('.ant-drawer-content')).toBeVisible()
+      // The creation form: name and colour in the bar, timezone and the condition builder
+      await expect(nameField(drawer)).toBeVisible()
+      await expect(drawer.getByLabel('Timezone used for dates')).toBeVisible()
+      await expect(drawer.getByRole('button', { name: 'Condition', exact: true })).toBeVisible()
     })
 
     test('creates a new segment with required fields', async ({ authenticatedPage }) => {
@@ -64,23 +116,18 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Click Segment button to open drawer
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      await segmentButton.first().click()
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
-      // Fill segment name (required) - find the name input in the drawer
-      const nameInput = page.locator('.ant-drawer-content input').first()
+      const nameInput = nameField(drawer)
       await nameInput.fill('Active Subscribers')
+      await expect(nameInput).toHaveValue('Active Subscribers')
 
-      // The tree condition builder is complex - for basic test, we verify the form opens and has fields
-      // Note: Submitting without conditions will show a validation error, which is expected behavior
-
-      // Verify the Confirm button exists
-      const confirmButton = page.getByRole('button', { name: 'Confirm' })
-      await expect(confirmButton).toBeVisible()
+      // Without a condition, Create waits and the summary says why
+      await expect(drawerSubmit(drawer)).toBeDisabled()
+      await expect(summary(drawer).filter({ hasText: 'Add at least one condition.' })).toBeVisible()
     })
   })
 
@@ -91,8 +138,10 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Should show segment building interface
-      await expect(page.locator('body')).toBeVisible()
+      // The root group: its all / at least one control on « all », its sentence, and the add button
+      await expect(rootOperator(page).locator('.ant-segmented-item-selected')).toHaveText('all')
+      await expect(page.getByText('of the following conditions', { exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Condition', exact: true })).toBeEnabled()
     })
 
     test('displays segment rules', async ({ authenticatedPageWithData }) => {
@@ -101,12 +150,20 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Look for rule builder elements - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _ruleBuilder = page.locator('[class*="segment"], [class*="rule"], [class*="condition"]')
+      // Adding a nested group needs no further form, so it shows the builder writing a rule
+      // into the tree.
+      await builderForm(page).getByRole('button', { name: 'Group', exact: true }).click()
 
-      // Page should be visible
-      await expect(page.locator('body')).toBeVisible()
+      await expect
+        .poll(() => readTree(page))
+        .toEqual({
+          kind: 'branch',
+          branch: { operator: 'and', leaves: [EMPTY_TREE] }
+        })
+
+      // The nested group is drawn too, empty
+      await expect(page.getByText('Group:')).toBeVisible()
+      await expect(page.getByText('Empty: add a condition or a subgroup.')).toBeVisible()
     })
   })
 
@@ -117,12 +174,12 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Look for condition/field selectors - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _fieldSelect = page.locator('.ant-select, select, [class*="field"]')
-
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      // One entry per table schema the debug page passes in; groups have their own button
+      const items = await addConditionMenu(page)
+      await expect(items).toHaveCount(3)
+      await expect(items.filter({ hasText: 'Contact property' })).toBeVisible()
+      await expect(items.filter({ hasText: 'List subscription' })).toBeVisible()
+      await expect(items.filter({ hasText: 'Activity' })).toBeVisible()
     })
 
     test('shows operator selection', async ({ authenticatedPage }) => {
@@ -131,12 +188,14 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Look for operator options - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _operatorOption = page.locator('text=equals, text=contains, text=greater, text=less')
+      // Switching the group operator has to reach the produced tree, not just the label
+      await rootOperator(page).getByText('at least one', { exact: true }).click()
 
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      await expect(rootOperator(page).locator('.ant-segmented-item-selected')).toHaveText('at least one')
+      await expect.poll(() => readTree(page)).toEqual({
+        kind: 'branch',
+        branch: { operator: 'or', leaves: [] }
+      })
     })
   })
 
@@ -144,44 +203,47 @@ test.describe('Segments Feature', () => {
     test('displays segment status', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
+      await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Should display some content
-      await expect(page.locator('body')).toBeVisible()
+      // Every segment in the rail carries its colour dot and, once computed, its contacts count
+      const segmentItem = page.locator('[data-rail-item]').filter({ hasText: 'Active Users' })
+      await expect(segmentItem).toBeVisible()
+      await expect(segmentItem.locator('span.rounded-full').first()).toBeVisible()
     })
   })
 
   test.describe('Contact Count', () => {
-    test('shows matching contacts', async ({ authenticatedPageWithData }) => {
-      const page = authenticatedPageWithData
+    test('shows matching contacts', async ({ authenticatedPage }) => {
+      const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
+      await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Look for contact count or results - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _countDisplay = page.locator('text=/\\d+/')
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      // The count card offers to count from the start but cannot until the tree is queryable,
+      // so on a fresh drawer the button is present and refuses to run.
+      const previewButton = drawer.getByRole('button', { name: 'Preview', exact: true })
+      await expect(previewButton).toBeVisible()
+      await expect(previewButton).toBeDisabled()
     })
   })
 
   test.describe('Integration', () => {
-    test('segment page accessible from contacts filter', async ({ authenticatedPageWithData }) => {
+    test('segments are listed in the contacts rail', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
       // Start at contacts
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Look for segment filter - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _segmentFilter = page.locator('text=Segment, text=segment, [class*="segment"]')
-
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      // The segments the workspace owns are views in the rail, beside the lists
+      for (const name of ['Active Users', 'US Customers', 'Enterprise Plans']) {
+        await expect(page.locator('[data-rail-item]').filter({ hasText: name })).toBeVisible()
+      }
     })
   })
 
@@ -199,6 +261,7 @@ test.describe('Segments Feature', () => {
 
       // Should be on debug segment page
       await expect(page).toHaveURL(/debug-segment/)
+      await expect(page.getByRole('heading', { name: 'Debug Segment Builder' })).toBeVisible()
     })
   })
 
@@ -209,12 +272,9 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Look for add condition button - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _addButton = page.getByRole('button', { name: /add|condition|rule/i })
-
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Condition', exact: true })).toBeEnabled()
+      // Nothing is editing yet, so the empty tree offers no delete/confirm controls
+      await expect(page.getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0)
     })
 
     test('shows logical operators', async ({ authenticatedPage }) => {
@@ -223,50 +283,34 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Look for AND/OR operators - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _logicalOp = page.locator('text=AND, text=OR, text=and, text=or')
-
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      // The group operator offers exactly the two logical operators
+      const options = rootOperator(page).locator('.ant-segmented-item')
+      await expect(options).toHaveCount(2)
+      await expect(options.nth(0)).toHaveText('all')
+      await expect(options.nth(1)).toHaveText('at least one')
     })
   })
 
   test.describe('Edit Form Prefill', () => {
+    // A segment opens as a view from the rail; its « Defined by » bar carries « Edit segment ».
+    const openSegmentEditor = async (page: Page, segmentName: string) => {
+      await page.locator('[data-rail-item]').filter({ hasText: segmentName }).click()
+      await page.getByRole('button', { name: 'Edit segment', exact: true }).click()
+
+      const drawer = segmentDrawer(page, 'Edit segment')
+      await expect(drawer).toBeVisible()
+      return drawer
+    }
+
     test('edit segment drawer shows existing segment name', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Look for an existing segment tag/button that can be clicked to edit
-      // Segments are typically shown as tags or in a dropdown
-      const segmentTag = page.locator('.ant-tag').filter({ hasText: /Active Users|US Customers|Enterprise/i }).first()
+      const drawer = await openSegmentEditor(page, 'Active Users')
 
-      if ((await segmentTag.count()) > 0) {
-        await segmentTag.click()
-
-        // Wait for drawer to open
-        await waitForDrawer(page)
-
-        // Verify the name input is prefilled with the existing segment name
-        const nameInput = page.locator('.ant-drawer-content input').first()
-        const inputValue = await nameInput.inputValue()
-
-        // Name should not be empty - it should be prefilled with existing segment name
-        expect(inputValue.length).toBeGreaterThan(0)
-      } else {
-        // If no segment tags visible, try the Edit segment button approach
-        const editButton = page.getByRole('button', { name: /edit segment/i })
-        if ((await editButton.count()) > 0) {
-          await editButton.first().click()
-          await waitForDrawer(page)
-
-          const nameInput = page.locator('.ant-drawer-content input').first()
-          const inputValue = await nameInput.inputValue()
-          expect(inputValue.length).toBeGreaterThan(0)
-        }
-      }
+      await expect(nameField(drawer)).toHaveValue('Active Users')
     })
 
     test('edit segment preserves color selection', async ({ authenticatedPageWithData }) => {
@@ -275,17 +319,10 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Look for segment with color tag
-      const segmentTag = page.locator('.ant-tag').filter({ hasText: /Active Users|US Customers|Enterprise/i }).first()
+      const drawer = await openSegmentEditor(page, 'Active Users')
 
-      if ((await segmentTag.count()) > 0) {
-        await segmentTag.click()
-        await waitForDrawer(page)
-
-        // Verify the color select has a value (not empty/default)
-        const colorSelect = page.locator('.ant-drawer-content .ant-select').first()
-        await expect(colorSelect).toBeVisible()
-      }
+      // The colour dot sits before the name; an existing segment opens on its own colour
+      await expect(drawer.getByRole('button', { name: 'Colour: Blue', exact: true })).toBeVisible()
     })
 
     test('edit segment preserves timezone selection', async ({ authenticatedPageWithData }) => {
@@ -294,19 +331,35 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      const segmentTag = page.locator('.ant-tag').filter({ hasText: /Active Users|US Customers|Enterprise/i }).first()
+      const drawer = await openSegmentEditor(page, 'Active Users')
 
-      if ((await segmentTag.count()) > 0) {
-        await segmentTag.click()
-        await waitForDrawer(page)
+      // Timezone falls back to the workspace timezone when the segment carries none
+      await expect(drawer.getByLabel('Timezone used for dates')).toBeVisible()
+      await expect(
+        drawer.locator('.ant-form-item').filter({ hasText: 'Timezone used for dates' }).locator('.ant-select-content')
+      ).toHaveText('UTC')
+    })
+  })
 
-        // Look for timezone select - it should have a value
-        const timezoneSelect = page.locator('.ant-drawer-content .ant-select').filter({ has: page.locator('text=timezone, text=Timezone') })
-        if ((await timezoneSelect.count()) > 0) {
-          // Timezone should be visible and have a selection
-          await expect(timezoneSelect.first()).toBeVisible()
-        }
-      }
+  test.describe('Closing with changes', () => {
+    test('Escape asks before discarding a renamed segment', async ({ authenticatedPageWithData }) => {
+      const page = authenticatedPageWithData
+
+      await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
+      await waitForLoading(page)
+      await page.locator('[data-rail-item]').filter({ hasText: 'Active Users' }).click()
+      await page.getByRole('button', { name: 'Edit segment', exact: true }).click()
+
+      const drawer = segmentDrawer(page, 'Edit segment')
+      await nameField(drawer).fill('Active Users renamed')
+      await page.keyboard.press('Escape')
+
+      // One confirmation, not two (× and the blocker share one question)
+      await expect(page.locator('.ant-modal-confirm')).toHaveCount(1)
+      await expect(page.locator('.ant-modal-confirm')).toContainText('Discard your changes?')
+      await page.getByRole('button', { name: 'Keep editing' }).click()
+      await expect(drawer).toBeVisible()
+      await expect(nameField(drawer)).toHaveValue('Active Users renamed')
     })
   })
 
@@ -317,19 +370,14 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Click Segment button to open drawer
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      await segmentButton.first().click()
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
-
-      // Try to submit without filling required fields
-      await page.getByRole('button', { name: 'Confirm' }).click()
-
-      // Should show validation error
-      const errorMessage = page.locator('.ant-form-item-explain-error')
-      await expect(errorMessage.first()).toBeVisible({ timeout: 5000 })
+      // An untouched form cannot be submitted: the summary names what is missing
+      await expect(drawerSubmit(drawer)).toBeDisabled()
+      await expect(summary(drawer).filter({ hasText: 'Give the segment a name.' })).toBeVisible()
+      expect(requestCapture.getRequestCount(API_PATTERNS.SEGMENT_CREATE)).toBe(0)
     })
 
     test('requires tree conditions', async ({ authenticatedPage }) => {
@@ -338,30 +386,16 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/contacts`)
       await waitForLoading(page)
 
-      // Click Segment button to open drawer
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      await segmentButton.first().click()
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      await nameField(drawer).fill('Test Segment')
 
-      // Fill segment name - use visible input
-      const nameInput = page.locator('.ant-drawer-content input:visible').first()
-      await nameInput.fill('Test Segment')
-
-      // Try to submit without adding conditions (empty tree)
-      await page.getByRole('button', { name: 'Confirm' }).click()
-
-      // Should show validation error for tree conditions or segment stays open
-      // Either error message shows OR the drawer stays open (button still visible)
-      const errorMessage = page.locator('.ant-form-item-explain-error, .ant-message-error')
-      const confirmButton = page.getByRole('button', { name: 'Confirm' })
-
-      // Either validation shows or button still visible (form didn't submit)
-      const hasError = (await errorMessage.count()) > 0
-      const buttonStillVisible = await confirmButton.isVisible()
-
-      expect(hasError || buttonStillVisible).toBe(true)
+      // A named segment with an empty tree cannot be created, and says so (it used to do nothing)
+      await expect(drawerSubmit(drawer)).toBeDisabled()
+      await expect(summary(drawer).filter({ hasText: 'Add at least one condition.' })).toBeVisible()
+      expect(requestCapture.getRequestCount(API_PATTERNS.SEGMENT_CREATE)).toBe(0)
     })
   })
 
@@ -374,95 +408,37 @@ test.describe('Segments Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/debug-segment`)
       await waitForLoading(page)
 
-      // Add a contact condition
-      const conditionBtn = page.getByRole('button', { name: /condition/i })
-      await expect(conditionBtn).toBeVisible({ timeout: 5000 })
-      await conditionBtn.click()
+      // Add a contact condition: it opens on an empty filter row
+      const items = await addConditionMenu(page)
+      await items.filter({ hasText: 'Contact property' }).click()
 
-      const cascaderMenu = page.locator('.ant-cascader-menu')
-      await expect(cascaderMenu.first()).toBeVisible({ timeout: 3000 })
+      await pickField(page, 'json', 'Custom JSON 1')
 
-      const contactsOption = page.locator('.ant-cascader-menu-item').filter({ hasText: /contact/i }).first()
-      await contactsOption.click()
-      await page.waitForTimeout(500)
+      // The path to read: one key
+      await page.getByRole('button', { name: /add path/i }).click()
+      await page.getByPlaceholder('key or index').fill('test_number')
+      await page.keyboard.press('Enter')
 
-      // Click "+ Add filter" button
-      const addFilterBtn = page.getByRole('button', { name: /add filter/i })
-      await expect(addFilterBtn.first()).toBeVisible({ timeout: 5000 })
-      await addFilterBtn.first().click()
-      await waitForModal(page)
+      // Read the value as a number - THIS IS THE KEY STEP
+      await builderForm(page).locator('.ant-segmented-item').filter({ hasText: /^Number$/ }).click()
 
-      // Select Custom JSON 1 field - type to search
-      const fieldSelect = page.locator('.ant-modal .ant-select').first()
-      await fieldSelect.click()
-      await page.waitForTimeout(300)
-      await page.keyboard.type('json')
-      await page.waitForTimeout(500)
+      await pickOperator(page, /^equals$/)
 
-      const jsonFieldOption = page.locator('.ant-select-item-option').filter({ hasText: /Custom JSON 1/i }).first()
-      await expect(jsonFieldOption).toBeVisible({ timeout: 5000 })
-      await jsonFieldOption.click()
-      await page.waitForTimeout(800)
-
-      // Click "Add path" button
-      const addPathBtn = page.locator('.ant-modal').getByRole('button', { name: /add path/i })
-      await expect(addPathBtn).toBeVisible({ timeout: 5000 })
-      await addPathBtn.click()
-      await page.waitForTimeout(300)
-
-      // Fill JSON path
-      const jsonPathInput = page.locator('.ant-modal .ant-input').first()
-      await jsonPathInput.fill('test_number')
-      await page.waitForTimeout(200)
-
-      // Select "Number" as the value type - THIS IS THE KEY STEP
-      const numberRadio = page.locator('.ant-modal .ant-radio-button-wrapper').filter({ hasText: /Number/i })
-      await expect(numberRadio).toBeVisible({ timeout: 3000 })
-      await numberRadio.click()
-      await page.waitForTimeout(500)
-
-      // Select equals operator
-      const operatorSelect = page.locator('.ant-modal .ant-select').last()
-      await operatorSelect.click()
-      await page.waitForTimeout(300)
-      const equalsOption = page.locator('.ant-select-item-option').filter({ hasText: /^equals$/i }).first()
-      if ((await equalsOption.count()) > 0) {
-        await equalsOption.click()
-        await page.waitForTimeout(300)
-      } else {
-        await page.keyboard.press('Escape')
-      }
-
-      // Fill number value
-      const numberInput = page.locator('.ant-modal .ant-input-number input')
-      await expect(numberInput).toBeVisible({ timeout: 5000 })
+      const numberInput = page.getByPlaceholder('Enter a number')
+      await expect(numberInput).toBeVisible()
       await numberInput.fill('42')
-      await page.waitForTimeout(200)
-
-      // Confirm the filter modal
-      const confirmBtn = page.locator('.ant-modal').getByRole('button', { name: /Confirm/i })
-      await confirmBtn.click()
-      await expect(page.locator('.ant-modal-content')).toBeHidden({ timeout: 5000 })
 
       // Confirm the leaf condition form
-      const leafConfirmBtn = page.getByRole('button', { name: /Confirm/i }).first()
-      await expect(leafConfirmBtn).toBeVisible({ timeout: 5000 })
+      const leafConfirmBtn = page.getByRole('button', { name: 'Confirm', exact: true })
+      await expect(leafConfirmBtn).toBeVisible()
       await leafConfirmBtn.click()
-      await page.waitForTimeout(500)
 
       // Verify the JSON output
-      const jsonPreview = page.locator('pre')
-      await expect(jsonPreview).toBeVisible({ timeout: 5000 })
-      const jsonText = await jsonPreview.textContent()
-      expect(jsonText).toBeTruthy()
-
-      const tree = JSON.parse(jsonText!)
-      const filter = tree?.branch?.leaves?.[0]?.leaf?.contact?.filters?.[0]
+      await expect.poll(async () => (await readTree(page)).branch.leaves.length).toBe(1)
+      const filter = (await readTree(page)).branch.leaves[0].leaf.contact.filters[0]
 
       // KEY ASSERTION: field_type should be "number" (NOT "json")
-      // Before the fix, this would be "json" because input_dimension_filters.tsx
-      // always overwrote field_type with the schema type.
-      // After the fix, JSON fields preserve the user-selected field_type.
+      // A JSON row saves the type its value is read as, never the column's « json ».
       expect(filter).toBeDefined()
       expect(filter.field_type).toBe('number')
       expect(filter.number_values).toBeDefined()
@@ -479,43 +455,63 @@ test.describe('Segments Feature', () => {
       await waitForLoading(page)
 
       // Open segment drawer
-      const segmentButton = page.getByRole('button', { name: /segment/i })
-      if ((await segmentButton.count()) === 0) return
-
-      await segmentButton.first().click()
-      await waitForDrawer(page)
+      await page.getByRole('button', { name: 'New segment', exact: true }).click()
+      const drawer = segmentDrawer(page, 'New segment')
+      await expect(drawer).toBeVisible()
 
       // Fill segment name
-      const nameInput = page.locator('.ant-drawer-content input:visible').first()
-      await nameInput.fill(testSegmentData.name)
+      await nameField(drawer).fill(testSegmentData.name)
 
-      // Fill description if available
-      const descriptionInput = page.locator('.ant-drawer-content textarea')
-      if ((await descriptionInput.count()) > 0 && testSegmentData.description) {
-        await descriptionInput.fill(testSegmentData.description)
-      }
+      // A segment is only submittable with a queryable tree, so build the simplest complete
+      // condition: contact email is set.
+      await drawer.getByRole('button', { name: 'Condition', exact: true }).click()
+      await page
+        .locator('.ant-dropdown:not(.ant-dropdown-hidden)')
+        .getByRole('menuitem')
+        .filter({ hasText: 'Contact property' })
+        .click()
 
-      // Add a simple condition if the UI supports it
-      const addConditionBtn = page.getByRole('button', { name: /add condition|add filter/i })
-      if ((await addConditionBtn.count()) > 0) {
-        await addConditionBtn.first().click()
-        await page.waitForTimeout(300)
-      }
+      await pickField(page, 'email', 'Email')
+      await pickOperator(page, /^is set$/)
 
-      // Submit
-      await page.getByRole('button', { name: /confirm|create|save/i }).first().click()
-      await page.waitForTimeout(1000)
+      // Confirm the condition, then the segment
+      // While the condition is open, Create waits for it
+      await expect(drawerSubmit(drawer)).toBeDisabled()
+      await expect(summary(drawer).filter({ hasText: 'A condition is open: confirm or cancel it.' })).toBeVisible()
 
-      // Log captured requests
+      await drawer.locator('.ant-drawer-body').getByRole('button', { name: 'Confirm', exact: true }).click()
+      await expect(drawerSubmit(drawer)).toBeEnabled()
+      await drawerSubmit(drawer).click()
+
+      await expect
+        .poll(() => requestCapture.getRequestCount(API_PATTERNS.SEGMENT_CREATE))
+        .toBeGreaterThan(0)
       logCapturedRequests(requestCapture)
 
       // Verify segment data was sent
       const request = requestCapture.getLastRequest(API_PATTERNS.SEGMENT_CREATE)
-
-      if (request && request.body) {
-        const body = request.body as Record<string, unknown>
-        expect(body.name).toBe(testSegmentData.name)
-      }
+      expect(request?.body, 'Segment create body should not be empty').toBeTruthy()
+      const body = request!.body as Record<string, unknown>
+      expect(body.name).toBe(testSegmentData.name)
+      expect(body.id).toBe('e2e_test_segment')
+      expect(body.timezone).toBe('UTC')
+      expect(body.tree).toEqual({
+        kind: 'branch',
+        branch: {
+          operator: 'and',
+          leaves: [
+            {
+              kind: 'leaf',
+              leaf: {
+                source: 'contacts',
+                contact: {
+                  filters: [{ field_name: 'email', field_type: 'string', operator: 'is_set' }]
+                }
+              }
+            }
+          ]
+        }
+      })
     })
   })
 })

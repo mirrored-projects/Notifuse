@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,30 +101,39 @@ func waitForEnrollmentViaAPI(t *testing.T, client *testutil.APIClient, automatio
 	return ca
 }
 
-// waitForAutomationComplete polls until contact automation status is "completed"
-func waitForAutomationComplete(t *testing.T, factory *testutil.TestDataFactory, workspaceID, automationID, email string, timeout time.Duration) *domain.ContactAutomation {
-	var ca *domain.ContactAutomation
-	testutil.WaitForCondition(t, func() bool {
-		var err error
-		ca, err = factory.GetContactAutomation(workspaceID, automationID, email)
-		if err != nil || ca == nil {
+// journeyStepsClosed reports whether every step of the journey has been closed. The executor
+// saves a journey's new status before it closes the step that ran (recordStep, then completeStep),
+// so a journey can already read "completed" or "exited" while its last step is still "processing",
+// with no output yet. A test that reads the steps at that moment finds the last one missing.
+func journeyStepsClosed(factory *testutil.TestDataFactory, workspaceID, contactAutomationID string) bool {
+	executions, err := factory.GetNodeExecutions(workspaceID, contactAutomationID)
+	if err != nil {
+		return false
+	}
+	for _, execution := range executions {
+		if execution.Action == domain.NodeActionProcessing {
 			return false
 		}
-		return ca.Status == domain.ContactAutomationStatusCompleted
-	}, timeout, fmt.Sprintf("waiting for automation to complete for %s in automation %s", email, automationID))
-	return ca
+	}
+	return true
 }
 
-// waitForAutomationStatus polls until contact automation reaches the expected status
+// waitForAutomationComplete polls until the journey is "completed" and its last step is closed.
+func waitForAutomationComplete(t *testing.T, factory *testutil.TestDataFactory, workspaceID, automationID, email string, timeout time.Duration) *domain.ContactAutomation {
+	return waitForAutomationStatus(t, factory, workspaceID, automationID, email, domain.ContactAutomationStatusCompleted, timeout)
+}
+
+// waitForAutomationStatus polls until the journey reaches the expected status. For a status that
+// ends the journey, it also waits for the last step to be closed, so the steps can be read next.
 func waitForAutomationStatus(t *testing.T, factory *testutil.TestDataFactory, workspaceID, automationID, email string, expectedStatus domain.ContactAutomationStatus, timeout time.Duration) *domain.ContactAutomation {
 	var ca *domain.ContactAutomation
 	testutil.WaitForCondition(t, func() bool {
 		var err error
 		ca, err = factory.GetContactAutomation(workspaceID, automationID, email)
-		if err != nil || ca == nil {
+		if err != nil || ca == nil || ca.Status != expectedStatus {
 			return false
 		}
-		return ca.Status == expectedStatus
+		return expectedStatus == domain.ContactAutomationStatusActive || journeyStepsClosed(factory, workspaceID, ca.ID)
 	}, timeout, fmt.Sprintf("waiting for status %s for %s in automation %s", expectedStatus, email, automationID))
 	return ca
 }
@@ -155,6 +165,10 @@ func TestAutomation(t *testing.T) {
 	defer testutil.CleanupTestEnvironment()
 
 	suite := testutil.NewIntegrationTestSuite(t, func(cfg *config.Config) testutil.AppInterface {
+		// Allow loopback test servers: the WebhookNode subtest posts to an httptest
+		// server, which binds to 127.0.0.1. Production refuses those by default; see
+		// TestAutomationWebhookNodeSSRFProtection for the secure default.
+		cfg.Webhook.AllowPrivateDeliveryHosts = true
 		return app.NewApp(cfg)
 	})
 	defer suite.Cleanup()
@@ -231,6 +245,9 @@ func TestAutomation(t *testing.T) {
 	t.Run("PauseResume", func(t *testing.T) {
 		testAutomationPauseResume(t, factory, client, workspace.ID)
 	})
+	t.Run("LongChainWithoutDelay", func(t *testing.T) {
+		testAutomationLongChainWithoutDelay(t, factory, client, workspace.ID)
+	})
 	t.Run("Permissions", func(t *testing.T) {
 		// Permissions test needs additional users with different permission levels
 		memberNoPerms, err := factory.CreateUser()
@@ -293,6 +310,9 @@ func TestAutomation(t *testing.T) {
 	})
 	t.Run("EmailThenListOps_Issue327", func(t *testing.T) {
 		testAutomationEmailThenListOps(t, factory, client, workspace.ID)
+	})
+	t.Run("NodeDescriptions", func(t *testing.T) {
+		testAutomationNodeDescriptions(t, factory, client, workspace.ID)
 	})
 	t.Run("PrintBugReport", func(t *testing.T) {
 		printBugReport(t)
@@ -1686,12 +1706,18 @@ func testAutomationSegmentTrigger(t *testing.T, factory *testutil.TestDataFactor
 	t.Logf("Segment trigger E2E test passed: automation completed on segment.joined")
 }
 
-// testAutomationDeletionCleanup tests that deleting automation cleans up properly
-// Uses HTTP for automation CRUD and deletion, factory for timeline events (intentional)
+// testAutomationDeletionCleanup tests that deleting an automation cleans up after itself: the
+// automation is soft-deleted, its trigger is dropped so it enrolls nobody new, and a contact
+// still waiting mid-journey is exited rather than left to resume.
+// Uses HTTP for automation CRUD and deletion, factory for timeline events and DB state (intentional)
 func testAutomationDeletionCleanup(t *testing.T, factory *testutil.TestDataFactory, client *testutil.APIClient, workspaceID string) {
-	// 1. Create automation via HTTP
+	// 1. Create automation via HTTP. The day-long delay parks the enrolled contact mid-journey
+	// (active, scheduled a day out), which is the state deletion has to clean up. With a
+	// trigger-only automation the scheduler completes the contact within one tick, so there
+	// is nothing active left to exit and the cleanup goes unexercised.
 	automationID := shortuuid.New()
 	triggerNodeID := shortuuid.New()
+	delayNodeID := shortuuid.New()
 
 	createReq := map[string]interface{}{
 		"workspace_id": workspaceID,
@@ -1711,7 +1737,15 @@ func testAutomationDeletionCleanup(t *testing.T, factory *testutil.TestDataFacto
 					"automation_id": automationID,
 					"type":          "trigger",
 					"config":        map[string]interface{}{},
+					"next_node_id":  delayNodeID,
 					"position":      map[string]interface{}{"x": 0, "y": 0},
+				},
+				{
+					"id":            delayNodeID,
+					"automation_id": automationID,
+					"type":          "delay",
+					"config":        map[string]interface{}{"duration": 1, "unit": "days"},
+					"position":      map[string]interface{}{"x": 0, "y": 100},
 				},
 			},
 			"stats": map[string]interface{}{"enrolled": 0, "completed": 0, "exited": 0, "failed": 0},
@@ -1732,6 +1766,35 @@ func testAutomationDeletionCleanup(t *testing.T, factory *testutil.TestDataFacto
 	require.Equal(t, http.StatusOK, activateResp.StatusCode)
 	activateResp.Body.Close()
 
+	workspaceDB, err := factory.GetWorkspaceDB(workspaceID)
+	require.NoError(t, err)
+
+	// PostgreSQL folds unquoted identifiers to lower case, so the catalog name is the
+	// lower-cased form of the mixed-case shortuuid used in the CREATE TRIGGER DDL.
+	triggerName := strings.ToLower("automation_trigger_" + strings.ReplaceAll(automationID, "-", ""))
+	triggerInstalled := func(t *testing.T) bool {
+		var installed bool
+		require.NoError(t, workspaceDB.QueryRowContext(context.Background(), `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_trigger
+				WHERE tgrelid = to_regclass('contact_timeline')
+				  AND NOT tgisinternal
+				  AND tgname = $1
+			)`, triggerName).Scan(&installed))
+		return installed
+	}
+	functionInstalled := func(t *testing.T) bool {
+		var installed bool
+		require.NoError(t, workspaceDB.QueryRowContext(context.Background(),
+			`SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1)`, triggerName).Scan(&installed))
+		return installed
+	}
+
+	// Positive control for the post-deletion checks: without it a wrong catalog name would
+	// make "the trigger is gone" pass vacuously.
+	require.True(t, triggerInstalled(t), "activation should install trigger %s", triggerName)
+	require.True(t, functionInstalled(t), "activation should install trigger function %s", triggerName)
+
 	// 3. Create contact via HTTP
 	email := "delete-test-e2e@example.com"
 	contactResp, err := client.CreateContact(map[string]interface{}{
@@ -1746,12 +1809,31 @@ func testAutomationDeletionCleanup(t *testing.T, factory *testutil.TestDataFacto
 	err = factory.CreateCustomEvent(workspaceID, email, "delete_test_event_e2e", nil)
 	require.NoError(t, err)
 
+	// The trigger enrolls inside the very insert that records the event. Pinned here because
+	// the post-deletion enrollment check relies on it to read an absence without waiting.
+	_, err = factory.GetContactAutomation(workspaceID, automationID, email)
+	require.NoError(t, err, "enrollment should be committed together with the triggering event")
+
 	// 5. Wait for enrollment via HTTP
 	caMap := waitForEnrollmentViaAPI(t, client, automationID, email, 2*time.Second)
 	require.NotNil(t, caMap)
 	assert.Equal(t, "active", caMap["status"])
 
-	// 6. Delete automation via HTTP API (use new client method)
+	// 6. Wait for the scheduler to run the contact through the delay node. Deleting before
+	// it has would race the scheduler's own write to the same row.
+	var parked *domain.ContactAutomation
+	testutil.WaitForCondition(t, func() bool {
+		ca, getErr := factory.GetContactAutomation(workspaceID, automationID, email)
+		if getErr != nil || ca == nil {
+			return false
+		}
+		parked = ca
+		return ca.Status == domain.ContactAutomationStatusActive &&
+			ca.ScheduledAt != nil && ca.ScheduledAt.After(time.Now().Add(time.Hour))
+	}, 10*time.Second, "waiting for scheduler to park the contact on the delay node")
+	t.Logf("Contact parked mid-journey, scheduled for %v", parked.ScheduledAt)
+
+	// 7. Delete automation via HTTP API
 	deleteResp, err := client.DeleteAutomation(map[string]interface{}{
 		"workspace_id":  workspaceID,
 		"automation_id": automationID,
@@ -1760,38 +1842,52 @@ func testAutomationDeletionCleanup(t *testing.T, factory *testutil.TestDataFacto
 	require.Equal(t, http.StatusOK, deleteResp.StatusCode)
 	deleteResp.Body.Close()
 
-	// 7. Verify via HTTP: automation should return 404 or error (not 200)
+	// 8. Verify via HTTP: automation should return 404 or error (not 200)
 	getResp, err := client.GetAutomation(automationID)
 	require.NoError(t, err)
-	// Soft-deleted automation should NOT return 200 OK - it should be 404 or 500
-	require.NotEqual(t, http.StatusOK, getResp.StatusCode, "Deleted automation should not return 200 OK")
+	// A soft-deleted automation is not found
+	require.Equal(t, http.StatusNotFound, getResp.StatusCode, "Deleted automation should answer 404")
 	getResp.Body.Close()
 
-	// 8. Verify via factory: automation has deleted_at set
-	workspaceDB, err := factory.GetWorkspaceDB(workspaceID)
-	require.NoError(t, err)
+	// 9. Verify via factory: automation is soft-deleted, not removed
 	var deletedAt sql.NullTime
 	err = workspaceDB.QueryRowContext(context.Background(),
 		`SELECT deleted_at FROM automations WHERE id = $1`,
 		automationID,
 	).Scan(&deletedAt)
-	require.NoError(t, err)
+	require.NoError(t, err, "soft delete must keep the automation row")
+	assert.True(t, deletedAt.Valid, "Delete should set deleted_at")
 
-	if !deletedAt.Valid {
-		addBug("TestAutomation_DeletionCleanup",
-			"Automation not soft-deleted after Delete API call",
-			"High", "Delete not setting deleted_at",
-			"internal/repository/automation_postgres.go:Delete")
-	}
+	// 10. Verify: the trigger and its function are dropped, so contact_timeline inserts no
+	// longer run code for an automation that no longer exists
+	assert.False(t, triggerInstalled(t), "Delete should drop trigger %s", triggerName)
+	assert.False(t, functionInstalled(t), "Delete should drop trigger function %s", triggerName)
 
-	// 9. Verify: active contacts should be marked as exited (factory - no HTTP API)
+	// 11. Verify: the contact waiting on the delay is exited and unscheduled, so it never resumes
 	caAfter, err := factory.GetContactAutomation(workspaceID, automationID, email)
-	if err == nil && caAfter.Status == domain.ContactAutomationStatusActive {
-		addBug("TestAutomation_DeletionCleanup",
-			"Active contact not marked as exited after automation deletion",
-			"Medium", "Delete not updating contact_automations",
-			"internal/repository/automation_postgres.go:Delete")
+	require.NoError(t, err)
+	assert.Equal(t, domain.ContactAutomationStatusExited, caAfter.Status,
+		"a contact still mid-journey should be exited when its automation is deleted")
+	if assert.NotNil(t, caAfter.ExitReason, "exit_reason should record why the contact left") {
+		assert.Equal(t, "automation_deleted", *caAfter.ExitReason)
 	}
+	assert.Nil(t, caAfter.ScheduledAt, "an exited contact must not stay scheduled")
+
+	// 12. Verify: the deleted automation enrolls nobody new. Enrollment is synchronous with
+	// the event insert (pinned in step 4), so its absence can be read straight away.
+	lateEmail := "delete-test-late-e2e@example.com"
+	lateContactResp, err := client.CreateContact(map[string]interface{}{
+		"workspace_id": workspaceID,
+		"contact":      map[string]interface{}{"email": lateEmail},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, lateContactResp.StatusCode, "Contact creation should succeed")
+	lateContactResp.Body.Close()
+
+	err = factory.CreateCustomEvent(workspaceID, lateEmail, "delete_test_event_e2e", nil)
+	require.NoError(t, err)
+	_, err = factory.GetContactAutomation(workspaceID, automationID, lateEmail)
+	assert.ErrorIs(t, err, sql.ErrNoRows, "a deleted automation must not enroll contacts")
 
 	t.Logf("Deletion cleanup E2E test passed")
 }
@@ -2158,6 +2254,114 @@ func testAutomationPauseResume(t *testing.T, factory *testutil.TestDataFactory, 
 	t.Logf("After resume - Scheduler query returned contact: %v (should be true)", found)
 
 	t.Log("Pause/Resume test passed: contacts freeze when paused and resume when automation is live again")
+}
+
+// testAutomationLongChainWithoutDelay runs a journey longer than one scheduler tick processes
+// (maxNodesPerTick) with no delay node: the contact must be handed to the next tick and reach
+// the end, not be left active with no time to resume at.
+func testAutomationLongChainWithoutDelay(t *testing.T, factory *testutil.TestDataFactory, client *testutil.APIClient, workspaceID string) {
+	list, err := factory.CreateList(workspaceID)
+	require.NoError(t, err)
+
+	automationID := shortuuid.New()
+	triggerNodeID := shortuuid.New()
+
+	// Trigger, then list steps alternating add / remove on the same list, more than one tick
+	// processes (maxNodesPerTick)
+	const listSteps = 12
+	stepIDs := make([]string, listSteps)
+	for i := range stepIDs {
+		stepIDs[i] = shortuuid.New()
+	}
+	nodes := []map[string]interface{}{
+		{
+			"id":            triggerNodeID,
+			"automation_id": automationID,
+			"type":          "trigger",
+			"config":        map[string]interface{}{},
+			"next_node_id":  stepIDs[0],
+			"position":      map[string]interface{}{"x": 0, "y": 0},
+		},
+	}
+	for i, id := range stepIDs {
+		node := map[string]interface{}{
+			"id":            id,
+			"automation_id": automationID,
+			"position":      map[string]interface{}{"x": 0, "y": 100 * (i + 1)},
+		}
+		if i%2 == 0 {
+			node["type"] = "add_to_list"
+			node["config"] = map[string]interface{}{"list_id": list.ID, "status": "active"}
+		} else {
+			node["type"] = "remove_from_list"
+			node["config"] = map[string]interface{}{"list_id": list.ID}
+		}
+		if i+1 < listSteps {
+			node["next_node_id"] = stepIDs[i+1]
+		}
+		nodes = append(nodes, node)
+	}
+
+	resp, err := client.CreateAutomation(map[string]interface{}{
+		"workspace_id": workspaceID,
+		"automation": map[string]interface{}{
+			"id":           automationID,
+			"workspace_id": workspaceID,
+			"name":         "Long Chain Without Delay",
+			"status":       "draft",
+			"trigger": map[string]interface{}{
+				"event_kind": "custom_event", "custom_event_name": "long_chain_event",
+				"frequency": "once",
+			},
+			"root_node_id": triggerNodeID,
+			"nodes":        nodes,
+			"stats":        map[string]interface{}{"enrolled": 0, "completed": 0, "exited": 0, "failed": 0},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	resp.Body.Close()
+
+	activateResp, err := client.ActivateAutomation(map[string]interface{}{
+		"workspace_id":  workspaceID,
+		"automation_id": automationID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, activateResp.StatusCode)
+	activateResp.Body.Close()
+
+	email := "long-chain-e2e@example.com"
+	contactResp, err := client.CreateContact(map[string]interface{}{
+		"workspace_id": workspaceID,
+		"contact":      map[string]interface{}{"email": email},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, contactResp.StatusCode)
+	contactResp.Body.Close()
+
+	err = factory.CreateCustomEvent(workspaceID, email, "long_chain_event", nil)
+	require.NoError(t, err)
+
+	require.NotNil(t, waitForEnrollmentViaAPI(t, client, automationID, email, 2*time.Second), "Contact should be enrolled")
+
+	completedCA := waitForAutomationComplete(t, factory, workspaceID, automationID, email, 10*time.Second)
+	require.NotNil(t, completedCA)
+	assert.Equal(t, domain.ContactAutomationStatusCompleted, completedCA.Status)
+	assert.Nil(t, completedCA.CurrentNodeID)
+
+	// Every node ran once: the trigger and each list step
+	executions, err := factory.GetNodeExecutions(workspaceID, completedCA.ID)
+	require.NoError(t, err)
+	executedNodes := map[string]int{}
+	for _, exec := range executions {
+		if exec.Action == domain.NodeActionCompleted {
+			executedNodes[exec.NodeID]++
+		}
+	}
+	assert.Equal(t, 1, executedNodes[triggerNodeID], "trigger should complete once")
+	for i, id := range stepIDs {
+		assert.Equal(t, 1, executedNodes[id], "list step %d should complete once", i+1)
+	}
 }
 
 // testAutomationPermissions tests that automation API respects user permissions
@@ -3702,4 +3906,138 @@ func testAutomationIntegrationOverride(t *testing.T, factory *testutil.TestDataF
 	assert.Equal(t, overrideIntegration.ID, queueEntry.IntegrationID,
 		"email_queue entry should use the override integration, not the workspace default")
 	t.Logf("Integration override verified: email_queue entry has integration_id=%s", queueEntry.IntegrationID)
+}
+
+// Node descriptions are author-facing labels stored inside each node's config bag. Nothing in the
+// backend declares them beyond a struct tag - the config is an untyped map all the way to JSONB -
+// so this covers the one thing that could silently break them: a write/read round trip through the
+// real HTTP handlers and Postgres, on a node type that is not the Filter node they started on.
+func testAutomationNodeDescriptions(t *testing.T, factory *testutil.TestDataFactory, client *testutil.APIClient, workspaceID string) {
+	list, err := factory.CreateList(workspaceID)
+	require.NoError(t, err)
+
+	automationID := shortuuid.New()
+	triggerNodeID := shortuuid.New()
+	delayNodeID := shortuuid.New()
+	addToListNodeID := shortuuid.New()
+
+	descriptions := map[string]string{
+		triggerNodeID:   "Anyone who signs up",
+		delayNodeID:     "Let them read the welcome first",
+		addToListNodeID: "Onboarding cohort",
+	}
+
+	createReq := map[string]interface{}{
+		"workspace_id": workspaceID,
+		"automation": map[string]interface{}{
+			"id":           automationID,
+			"workspace_id": workspaceID,
+			"name":         "Described Nodes E2E",
+			"status":       "draft",
+			"trigger": map[string]interface{}{
+				"event_kind": "custom_event", "custom_event_name": "described_nodes_e2e",
+				"frequency": "once",
+			},
+			"root_node_id": triggerNodeID,
+			"nodes": []map[string]interface{}{
+				{
+					"id":            triggerNodeID,
+					"automation_id": automationID,
+					"type":          "trigger",
+					"config":        map[string]interface{}{"description": descriptions[triggerNodeID]},
+					"next_node_id":  delayNodeID,
+					"position":      map[string]interface{}{"x": 0, "y": 0},
+				},
+				{
+					"id":            delayNodeID,
+					"automation_id": automationID,
+					"type":          "delay",
+					"config":        map[string]interface{}{"duration": 5, "unit": "minutes", "description": descriptions[delayNodeID]},
+					"next_node_id":  addToListNodeID,
+					"position":      map[string]interface{}{"x": 0, "y": 100},
+				},
+				{
+					"id":            addToListNodeID,
+					"automation_id": automationID,
+					"type":          "add_to_list",
+					"config":        map[string]interface{}{"list_id": list.ID, "status": "active", "description": descriptions[addToListNodeID]},
+					"position":      map[string]interface{}{"x": 0, "y": 200},
+				},
+			},
+			"stats": map[string]interface{}{"enrolled": 0, "completed": 0, "exited": 0, "failed": 0},
+		},
+	}
+
+	createResp, err := client.CreateAutomation(createReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, createResp.StatusCode)
+	createResp.Body.Close()
+
+	getResp, err := client.GetAutomation(automationID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+	defer getResp.Body.Close()
+
+	var body struct {
+		Automation struct {
+			Nodes []struct {
+				ID     string                 `json:"id"`
+				Type   string                 `json:"type"`
+				Config map[string]interface{} `json:"config"`
+			} `json:"nodes"`
+		} `json:"automation"`
+	}
+	require.NoError(t, json.NewDecoder(getResp.Body).Decode(&body))
+	require.Len(t, body.Automation.Nodes, len(descriptions))
+
+	for _, node := range body.Automation.Nodes {
+		want, ok := descriptions[node.ID]
+		require.True(t, ok, "unexpected node %s returned", node.ID)
+		assert.Equal(t, want, node.Config["description"], "description of the %s node", node.Type)
+	}
+
+	// The type-specific settings must survive alongside it - a description is an addition to the
+	// config bag, not a replacement of it.
+	for _, node := range body.Automation.Nodes {
+		if node.Type == "delay" {
+			assert.EqualValues(t, 5, node.Config["duration"])
+			assert.Equal(t, "minutes", node.Config["unit"])
+		}
+	}
+
+	// A node saved without a description must not come back carrying an empty one: the console
+	// omits the key rather than sending "", and the stored config has to reflect that.
+	updateReq := createReq
+	automation := updateReq["automation"].(map[string]interface{})
+	nodes := automation["nodes"].([]map[string]interface{})
+	delete(nodes[1]["config"].(map[string]interface{}), "description")
+
+	updateResp, err := client.UpdateAutomation(updateReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, updateResp.StatusCode)
+	updateResp.Body.Close()
+
+	getResp2, err := client.GetAutomation(automationID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, getResp2.StatusCode)
+	defer getResp2.Body.Close()
+
+	var body2 struct {
+		Automation struct {
+			Nodes []struct {
+				ID     string                 `json:"id"`
+				Config map[string]interface{} `json:"config"`
+			} `json:"nodes"`
+		} `json:"automation"`
+	}
+	require.NoError(t, json.NewDecoder(getResp2.Body).Decode(&body2))
+
+	for _, node := range body2.Automation.Nodes {
+		if node.ID == delayNodeID {
+			assert.NotContains(t, node.Config, "description", "cleared description should not persist")
+		}
+		if node.ID == addToListNodeID {
+			assert.Equal(t, descriptions[addToListNodeID], node.Config["description"], "sibling descriptions must be untouched")
+		}
+	}
 }

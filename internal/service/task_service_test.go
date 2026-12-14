@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,11 +55,10 @@ func TestTaskService_ExecuteTask(t *testing.T) {
 		workspaceID := "workspace1"
 		taskID := "task123"
 
-		// Configure mock repository to return a "not found" error
-		notFoundErr := fmt.Errorf("task not found")
+		// The repository reports a missing task with its sentinel
 		mockRepo.EXPECT().
 			GetTx(gomock.Any(), gomock.Any(), workspaceID, taskID).
-			Return(nil, notFoundErr)
+			Return(nil, domain.ErrTaskNotFound)
 
 		// Call the method under test
 		timeoutAt := time.Now().Add(60 * time.Second) // 60 seconds timeout for test
@@ -718,6 +718,8 @@ func TestTaskService_DeleteTask(t *testing.T) {
 		taskID := "task123"
 
 		// Configure mock
+		mockRepo.EXPECT().Get(gomock.Any(), workspaceID, taskID).
+			Return(&domain.Task{ID: taskID, WorkspaceID: workspaceID, Type: "send_broadcast"}, nil)
 		mockRepo.EXPECT().
 			Delete(gomock.Any(), workspaceID, taskID).
 			Return(nil)
@@ -737,6 +739,8 @@ func TestTaskService_DeleteTask(t *testing.T) {
 		expectedErr := errors.New("delete failed")
 
 		// Configure mock
+		mockRepo.EXPECT().Get(gomock.Any(), workspaceID, taskID).
+			Return(&domain.Task{ID: taskID, WorkspaceID: workspaceID, Type: "send_broadcast"}, nil)
 		mockRepo.EXPECT().
 			Delete(gomock.Any(), workspaceID, taskID).
 			Return(expectedErr)
@@ -747,6 +751,50 @@ func TestTaskService_DeleteTask(t *testing.T) {
 		// Assert
 		assert.Error(t, err)
 		assert.Equal(t, expectedErr, err)
+	})
+
+	for _, taskType := range domain.PermanentTaskTypes {
+		t.Run("Refuses to delete the last "+taskType+" task", func(t *testing.T) {
+			mockRepo.EXPECT().Get(gomock.Any(), "workspace1", "permanent").
+				Return(&domain.Task{ID: "permanent", WorkspaceID: "workspace1", Type: taskType}, nil)
+			mockRepo.EXPECT().List(gomock.Any(), "workspace1", domain.TaskFilter{Type: []string{taskType}, Limit: 1}).
+				Return([]*domain.Task{{ID: "permanent"}}, 1, nil)
+			// No Delete expected: gomock fails the test on an unexpected call.
+
+			err := taskService.DeleteTask(context.Background(), "workspace1", "permanent")
+
+			var validationErr domain.ValidationError
+			require.ErrorAs(t, err, &validationErr)
+			assert.Contains(t, err.Error(), taskType)
+		})
+
+		t.Run("Deletes a duplicate "+taskType+" task", func(t *testing.T) {
+			mockRepo.EXPECT().Get(gomock.Any(), "workspace1", "duplicate").
+				Return(&domain.Task{ID: "duplicate", WorkspaceID: "workspace1", Type: taskType}, nil)
+			mockRepo.EXPECT().List(gomock.Any(), "workspace1", domain.TaskFilter{Type: []string{taskType}, Limit: 1}).
+				Return([]*domain.Task{{ID: "first"}}, 2, nil)
+			mockRepo.EXPECT().Delete(gomock.Any(), "workspace1", "duplicate").Return(nil)
+
+			require.NoError(t, taskService.DeleteTask(context.Background(), "workspace1", "duplicate"))
+		})
+	}
+
+	t.Run("A failed count deletes nothing", func(t *testing.T) {
+		mockRepo.EXPECT().Get(gomock.Any(), "workspace1", "permanent").
+			Return(&domain.Task{ID: "permanent", WorkspaceID: "workspace1", Type: domain.TaskTypeProcessContactSegmentQueue}, nil)
+		mockRepo.EXPECT().List(gomock.Any(), "workspace1", gomock.Any()).Return(nil, 0, errors.New("db down"))
+
+		err := taskService.DeleteTask(context.Background(), "workspace1", "permanent")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "db down")
+	})
+
+	t.Run("Returns the read error and deletes nothing", func(t *testing.T) {
+		mockRepo.EXPECT().Get(gomock.Any(), "workspace1", "missing").Return(nil, domain.ErrTaskNotFound)
+
+		err := taskService.DeleteTask(context.Background(), "workspace1", "missing")
+
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
 	})
 }
 
@@ -812,6 +860,16 @@ func TestTaskService_RegisterProcessor(t *testing.T) {
 			Return(false).
 			Times(1)
 
+		mockProcessor.EXPECT().
+			CanProcess(domain.WebAnalyticsBackfillTaskType).
+			Return(false).
+			Times(1)
+
+		mockProcessor.EXPECT().
+			CanProcess(domain.DataRetentionBackfillTaskType).
+			Return(false).
+			Times(1)
+
 		// Register the processor
 		taskService.RegisterProcessor(mockProcessor)
 
@@ -861,7 +919,8 @@ func TestTaskService_BroadcastEventHandlers(t *testing.T) {
 	taskService := NewTaskService(mockRepo, mockSettingRepo, mockLogger, mockAuthService, apiEndpoint)
 
 	// Setup subscription to events
-	mockEventBus.EXPECT().Subscribe(domain.EventBroadcastScheduled, gomock.Any()).Times(1)
+	// The schedule request writes the broadcast's task itself: the scheduled event has no subscriber.
+	mockEventBus.EXPECT().Subscribe(domain.EventBroadcastScheduled, gomock.Any()).Times(0)
 	mockEventBus.EXPECT().Subscribe(domain.EventBroadcastPaused, gomock.Any()).Times(1)
 	mockEventBus.EXPECT().Subscribe(domain.EventBroadcastResumed, gomock.Any()).Times(1)
 	mockEventBus.EXPECT().Subscribe(domain.EventBroadcastSent, gomock.Any()).Times(1)
@@ -873,54 +932,6 @@ func TestTaskService_BroadcastEventHandlers(t *testing.T) {
 
 	// Subscribe to events
 	taskService.SubscribeToBroadcastEvents(mockEventBus)
-
-	t.Run("handleBroadcastScheduled creates a new task", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast123"
-
-		// Create event payload
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": true,
-				"status":   string(domain.BroadcastStatusProcessing),
-			},
-		}
-
-		// Configure mock repository to return no existing task
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(nil, errors.New("not found"))
-
-		// Configure the transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Expect task creation
-		mockRepo.EXPECT().
-			Create(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, task *domain.Task) error {
-				// Verify task properties
-				assert.Equal(t, workspaceID, task.WorkspaceID)
-				assert.Equal(t, "send_broadcast", task.Type)
-				assert.Equal(t, domain.TaskStatusPending, task.Status)
-				assert.Equal(t, broadcastID, *task.BroadcastID)
-				assert.Equal(t, 50, task.MaxRuntime) // 10 minutes
-				assert.Equal(t, 3, task.MaxRetries)
-				assert.Equal(t, 300, task.RetryInterval) // 5 minutes
-				return nil
-			})
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-	})
 
 	t.Run("handleBroadcastPaused pauses the related task", func(t *testing.T) {
 		// Setup
@@ -953,8 +964,8 @@ func TestTaskService_BroadcastEventHandlers(t *testing.T) {
 
 		// Expect task to be paused
 		mockRepo.EXPECT().
-			MarkAsPaused(gomock.Any(), workspaceID, task.ID, gomock.Any(), task.Progress, task.State).
-			DoAndReturn(func(_ context.Context, _, _ string, nextRun time.Time, progress float64, state *domain.TaskState) error {
+			MarkAsPaused(gomock.Any(), workspaceID, task.ID, gomock.Any()).
+			DoAndReturn(func(_ context.Context, _, _ string, nextRun time.Time) error {
 				// Just verify next run is in the future, with more lenient timing check
 				future := time.Now().Add(23 * time.Hour) // Just under 24 hours
 				assert.True(t, nextRun.After(future), "Next run time should be at least 23 hours in the future")
@@ -1020,8 +1031,10 @@ func TestTaskService_BroadcastEventHandlers(t *testing.T) {
 		mockRepo.EXPECT().
 			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
 			Return(task, nil)
-		// CRITICAL: Update must NOT be called, otherwise task.Status would be
-		// reset to Pending and orchestrator would re-enqueue every recipient.
+		// CRITICAL: the task must not be woken, otherwise it would be put back
+		// to Pending and the orchestrator would re-enqueue every recipient.
+		mockRepo.EXPECT().WakeTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		mockRepo.EXPECT().ResetRetryBudget(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 		taskService.handleBroadcastResumed(ctx, payload)
 	})
@@ -1430,17 +1443,19 @@ func TestTaskService_HandleBroadcastResumed(t *testing.T) {
 			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
 			Return(task, nil)
 
-		// Expect task to be updated with pending status and next run time
-		mockRepo.EXPECT().
-			Update(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, updatedTask *domain.Task) error {
-				// Verify task updates
-				assert.Equal(t, domain.TaskStatusPending, updatedTask.Status)
-				assert.NotNil(t, updatedTask.NextRunAfter)
-				// The next run time should be now or in the past
-				assert.True(t, updatedTask.NextRunAfter.Before(time.Now().Add(1*time.Second)))
-				return nil
-			})
+		// Expect a fresh retry budget, then the task to be woken, due now.
+		// Never Update: writing back the task it read would hand a running
+		// task to a second execution.
+		gomock.InOrder(
+			mockRepo.EXPECT().ResetRetryBudget(gomock.Any(), workspaceID, task.ID).Return(nil),
+			mockRepo.EXPECT().
+				WakeTask(gomock.Any(), workspaceID, task.ID, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, nextRunAfter time.Time) (bool, error) {
+					assert.True(t, nextRunAfter.Before(time.Now().Add(1*time.Second)),
+						"a resumed task is due straight away")
+					return true, nil
+				}),
+		)
 
 		// Call the event handler
 		taskService.handleBroadcastResumed(ctx, payload)
@@ -1521,14 +1536,52 @@ func TestTaskService_HandleBroadcastResumed(t *testing.T) {
 			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
 			Return(task, nil)
 
-		// Expect task update to fail
+		// Expect the wake to fail
+		mockRepo.EXPECT().ResetRetryBudget(gomock.Any(), workspaceID, task.ID).Return(nil)
 		mockRepo.EXPECT().
-			Update(gomock.Any(), workspaceID, gomock.Any()).
-			Return(errors.New("update failed"))
+			WakeTask(gomock.Any(), workspaceID, task.ID, gomock.Any()).
+			Return(false, errors.New("update failed"))
 
 		// Call the event handler
 		taskService.handleBroadcastResumed(ctx, payload)
 		// No assertions needed - if no panic, the test passes
+	})
+
+	t.Run("Still wakes the task when the retry budget reset fails", func(t *testing.T) {
+		ctx := context.Background()
+		workspaceID := "workspace1"
+		broadcastID := "broadcast123"
+
+		payload := domain.EventPayload{
+			Type:        domain.EventBroadcastResumed,
+			WorkspaceID: workspaceID,
+			Data: map[string]interface{}{
+				"broadcast_id": broadcastID,
+			},
+		}
+
+		task := &domain.Task{
+			ID:          "task456",
+			WorkspaceID: workspaceID,
+			Type:        "send_broadcast",
+			Status:      domain.TaskStatusPaused,
+			BroadcastID: &broadcastID,
+		}
+
+		mockRepo.EXPECT().
+			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
+			Return(task, nil)
+		// The wake gives a waiting task a fresh retry budget of its own.
+		gomock.InOrder(
+			mockRepo.EXPECT().
+				ResetRetryBudget(gomock.Any(), workspaceID, task.ID).
+				Return(errors.New("update failed")),
+			mockRepo.EXPECT().
+				WakeTask(gomock.Any(), workspaceID, task.ID, gomock.Any()).
+				Return(true, nil),
+		)
+
+		taskService.handleBroadcastResumed(ctx, payload)
 	})
 }
 
@@ -2006,364 +2059,6 @@ func TestTaskService_HandleBroadcastCancelled(t *testing.T) {
 	})
 }
 
-func TestTaskService_HandleBroadcastScheduledExtended(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockRepo := mocks.NewMockTaskRepository(ctrl)
-	mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
-	mockLogger := pkgmocks.NewMockLogger(ctrl)
-	var mockAuthService *AuthService = nil
-	apiEndpoint := "http://localhost:8080"
-
-	// Configure logger expectations
-	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
-	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
-	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
-	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
-	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
-
-	taskService := NewTaskService(mockRepo, mockSettingRepo, mockLogger, mockAuthService, apiEndpoint)
-	taskService.SetAutoExecuteImmediate(false) // Disable for testing
-
-	t.Run("Updates existing task when found for immediate sending", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast123"
-
-		// Create event payload for immediate sending
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": true,
-				"status":   string(domain.BroadcastStatusProcessing),
-			},
-		}
-
-		// Create existing task to be returned by mock
-		existingTask := &domain.Task{
-			ID:          "task456",
-			WorkspaceID: workspaceID,
-			Type:        "send_broadcast",
-			Status:      domain.TaskStatusPaused,
-			// BroadcastID not set initially
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return the existing task
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(existingTask, nil)
-
-		// Expect task to be updated
-		mockRepo.EXPECT().
-			Update(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, updatedTask *domain.Task) error {
-				// Verify task updates
-				assert.Equal(t, domain.TaskStatusPending, updatedTask.Status)
-				assert.NotNil(t, updatedTask.NextRunAfter)
-				assert.NotNil(t, updatedTask.BroadcastID)
-				assert.Equal(t, broadcastID, *updatedTask.BroadcastID)
-				// The next run time should be now or in the past
-				assert.True(t, updatedTask.NextRunAfter.Before(time.Now().Add(1*time.Second)))
-				return nil
-			})
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-	})
-
-	t.Run("Creates a new task for future scheduled broadcast", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast789"
-
-		// Create event payload for scheduled (not immediate) sending
-		scheduledTime := time.Now().Add(1 * time.Hour)
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now":       false,
-				"status":         string(domain.BroadcastStatusScheduled),
-				"scheduled_time": scheduledTime.Format(time.RFC3339),
-			},
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return no existing task
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(nil, errors.New("not found"))
-
-		// Expect task creation
-		mockRepo.EXPECT().
-			Create(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, task *domain.Task) error {
-				// Verify task properties
-				assert.Equal(t, workspaceID, task.WorkspaceID)
-				assert.Equal(t, "send_broadcast", task.Type)
-				assert.Equal(t, domain.TaskStatusPending, task.Status)
-				assert.Equal(t, broadcastID, *task.BroadcastID)
-				assert.Equal(t, 50, task.MaxRuntime) // 50 seconds
-				assert.Equal(t, 3, task.MaxRetries)
-				assert.Equal(t, 300, task.RetryInterval) // 5 minutes
-				assert.NotNil(t, task.NextRunAfter)      // Should have a future execution time
-				// Verify the scheduled time is used correctly (within 1 second tolerance)
-				assert.True(t, task.NextRunAfter.Sub(scheduledTime) < time.Second)
-				assert.True(t, task.NextRunAfter.Sub(scheduledTime) > -time.Second)
-				return nil
-			})
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-	})
-
-	t.Run("Handles task creation error", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast999"
-
-		// Create event payload
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": true,
-				"status":   string(domain.BroadcastStatusProcessing),
-			},
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return no existing task
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(nil, errors.New("not found"))
-
-		// Expect task creation to fail
-		mockRepo.EXPECT().
-			Create(gomock.Any(), workspaceID, gomock.Any()).
-			Return(errors.New("database error"))
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-		// No assertions needed - if no panic, the test passes
-	})
-
-	t.Run("Handles update error for existing task", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast123"
-
-		// Create event payload
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": true,
-				"status":   string(domain.BroadcastStatusProcessing),
-			},
-		}
-
-		// Create existing task
-		existingTask := &domain.Task{
-			ID:          "task456",
-			WorkspaceID: workspaceID,
-			Type:        "send_broadcast",
-			Status:      domain.TaskStatusPaused,
-			BroadcastID: &broadcastID,
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return the existing task
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(existingTask, nil)
-
-		// Expect update to fail
-		mockRepo.EXPECT().
-			Update(gomock.Any(), workspaceID, gomock.Any()).
-			Return(errors.New("update failed"))
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-		// No assertions needed - if no panic, the test passes
-	})
-
-	t.Run("Handles transaction error", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast123"
-
-		// Create event payload
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": true,
-				"status":   string(domain.BroadcastStatusProcessing),
-			},
-		}
-
-		// Configure mock repository transaction to fail
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			Return(errors.New("transaction failed"))
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-		// No assertions needed - if no panic, the test passes
-	})
-}
-
-// TestTaskService_HandleBroadcastScheduled_ScheduledTime tests that scheduled broadcasts
-// use the actual scheduled time instead of hardcoded 1 minute delay
-func TestTaskService_HandleBroadcastScheduled_ScheduledTime(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockRepo := mocks.NewMockTaskRepository(ctrl)
-	mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
-	mockLogger := pkgmocks.NewMockLogger(ctrl)
-	var mockAuthService *AuthService = nil
-	apiEndpoint := "http://localhost:8080"
-
-	// Configure logger expectations
-	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
-	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
-	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
-	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
-	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
-
-	taskService := NewTaskService(mockRepo, mockSettingRepo, mockLogger, mockAuthService, apiEndpoint)
-	taskService.SetAutoExecuteImmediate(false) // Disable for testing
-
-	t.Run("Uses scheduled_time from payload when provided", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast123"
-		scheduledTime := time.Now().Add(2 * time.Hour) // 2 hours in the future
-
-		// Create event payload with scheduled time
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now":       false,
-				"status":         string(domain.BroadcastStatusScheduled),
-				"scheduled_time": scheduledTime.Format(time.RFC3339),
-			},
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return nil (no existing task)
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(nil, errors.New("not found"))
-
-		// Expect new task to be created
-		mockRepo.EXPECT().
-			Create(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, newTask *domain.Task) error {
-				// Verify task uses the scheduled time from payload
-				assert.NotNil(t, newTask.NextRunAfter)
-				// Should be exactly the scheduled time (within 1 second tolerance)
-				assert.True(t, newTask.NextRunAfter.Sub(scheduledTime) < time.Second)
-				assert.True(t, newTask.NextRunAfter.Sub(scheduledTime) > -time.Second)
-				return nil
-			})
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-	})
-
-	t.Run("Creates task without NextRunAfter when scheduled_time is missing", func(t *testing.T) {
-		// Setup
-		ctx := context.Background()
-		workspaceID := "workspace1"
-		broadcastID := "broadcast456"
-
-		// Create event payload WITHOUT scheduled time
-		payload := domain.EventPayload{
-			Type:        domain.EventBroadcastScheduled,
-			WorkspaceID: workspaceID,
-			EntityID:    broadcastID,
-			Data: map[string]interface{}{
-				"send_now": false,
-				"status":   string(domain.BroadcastStatusScheduled),
-				// No scheduled_time in payload - NextRunAfter will be nil
-			},
-		}
-
-		// Configure mock repository transaction
-		mockRepo.EXPECT().
-			WithTransaction(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error {
-				return fn(nil)
-			})
-
-		// Configure mock repository to return nil (no existing task)
-		mockRepo.EXPECT().
-			GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).
-			Return(nil, errors.New("not found"))
-
-		// Expect new task to be created without NextRunAfter when no scheduled_time
-		mockRepo.EXPECT().
-			Create(gomock.Any(), workspaceID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, newTask *domain.Task) error {
-				// Verify task doesn't have NextRunAfter set when no scheduled_time in payload
-				assert.Nil(t, newTask.NextRunAfter, "NextRunAfter should be nil when no scheduled_time is provided")
-				return nil
-			})
-
-		// Call the event handler
-		taskService.handleBroadcastScheduled(ctx, payload)
-	})
-}
-
 func TestTaskService_GetLastCronRun(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -2574,7 +2269,7 @@ func TestTaskService_ResetTask(t *testing.T) {
 		workspace := "ws-1"
 		taskID := "task-not-found"
 
-		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(nil, fmt.Errorf("not found"))
+		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(nil, domain.ErrTaskNotFound)
 
 		err := taskService.ResetTask(ctx, workspace, taskID)
 		assert.Error(t, err)
@@ -2653,10 +2348,55 @@ func TestTaskService_TriggerTask(t *testing.T) {
 		}
 
 		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(task, nil)
-		mockRepo.EXPECT().MarkAsPending(gomock.Any(), workspace, taskID, gomock.Any(), task.Progress, task.State).Return(nil)
+		mockRepo.EXPECT().WakeTask(gomock.Any(), workspace, taskID, gomock.Any()).Return(true, nil)
 
 		err := taskService.TriggerTask(ctx, workspace, taskID)
 		assert.NoError(t, err)
+	})
+
+	t.Run("Error - an execution took the task after it was read", func(t *testing.T) {
+		ctx := context.Background()
+		workspace := "ws-1"
+		taskID := "task-1"
+		interval := int64(60)
+
+		// Read as pending, but a run claims it before the trigger writes: the
+		// wake must not hand that run's task to a second execution.
+		task := &domain.Task{
+			ID:                taskID,
+			WorkspaceID:       workspace,
+			Status:            domain.TaskStatusPending,
+			RecurringInterval: &interval,
+		}
+
+		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(task, nil)
+		mockRepo.EXPECT().WakeTask(gomock.Any(), workspace, taskID, gomock.Any()).Return(false, nil)
+
+		err := taskService.TriggerTask(ctx, workspace, taskID)
+		var alreadyRunningErr *domain.ErrTaskAlreadyRunning
+		require.ErrorAs(t, err, &alreadyRunningErr)
+		assert.Equal(t, taskID, alreadyRunningErr.TaskID)
+	})
+
+	t.Run("Error - the wake fails", func(t *testing.T) {
+		ctx := context.Background()
+		workspace := "ws-1"
+		taskID := "task-1"
+		interval := int64(60)
+
+		task := &domain.Task{
+			ID:                taskID,
+			WorkspaceID:       workspace,
+			Status:            domain.TaskStatusPaused,
+			RecurringInterval: &interval,
+		}
+
+		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(task, nil)
+		mockRepo.EXPECT().WakeTask(gomock.Any(), workspace, taskID, gomock.Any()).Return(false, errors.New("db down"))
+
+		err := taskService.TriggerTask(ctx, workspace, taskID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to trigger task")
 	})
 
 	t.Run("Error - task not found", func(t *testing.T) {
@@ -2664,7 +2404,7 @@ func TestTaskService_TriggerTask(t *testing.T) {
 		workspace := "ws-1"
 		taskID := "task-not-found"
 
-		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(nil, fmt.Errorf("not found"))
+		mockRepo.EXPECT().Get(gomock.Any(), workspace, taskID).Return(nil, domain.ErrTaskNotFound)
 
 		err := taskService.TriggerTask(ctx, workspace, taskID)
 		assert.Error(t, err)
@@ -3065,5 +2805,529 @@ func TestTaskService_ExecuteTask_GraceDeadline(t *testing.T) {
 		var taskExecError *domain.ErrTaskExecution
 		require.True(t, errors.As(err, &taskExecError))
 		assert.Equal(t, "processor panicked", taskExecError.Reason)
+	})
+}
+
+// TestDispatchTimeout_ScalesWithMaxRuntime pins the dispatch wait to the task's
+// own budget. The fixed 53s it replaced left only a 3s margin over a broadcast
+// slice — the gap the enqueue transaction was cancelled in — and silently
+// truncated every longer-running task type.
+func TestDispatchTimeout_ScalesWithMaxRuntime(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxRuntime int
+		want       time.Duration
+	}{
+		{"broadcast slice", 50, 90 * time.Second},
+		{"segment recompute", 300, 340 * time.Second},
+		{"unset falls back to the default", 0, 90 * time.Second},
+		{"negative falls back to the default", -1, 90 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dispatchTimeout(&domain.Task{MaxRuntime: tt.maxRuntime})
+			assert.Equal(t, tt.want, got)
+			assert.Greater(t, got, time.Duration(tt.maxRuntime)*time.Second,
+				"the dispatcher must outlast the task it started")
+		})
+	}
+}
+
+// interruptingProcessor blocks until its context is cancelled, then reports the
+// cancellation the way a real processor does — wrapped, not bare.
+type interruptingProcessor struct {
+	taskType string
+	started  chan struct{}
+	wrap     func(error) error
+}
+
+func (p *interruptingProcessor) CanProcess(taskType string) bool { return taskType == p.taskType }
+
+func (p *interruptingProcessor) Process(ctx context.Context, _ *domain.Task, _ time.Time) (bool, error) {
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	if p.wrap != nil {
+		return false, p.wrap(ctx.Err())
+	}
+	return false, ctx.Err()
+}
+
+// TestTaskService_ExecuteTask_InterruptionDoesNotConsumeRetryBudget covers the
+// defect that turned one cancelled context into a dead broadcast: an execution
+// cut short by its parent going away was recorded as a failed attempt, so three
+// deploys (or three proxy timeouts) exhausted max_retries.
+func TestTaskService_ExecuteTask_InterruptionDoesNotConsumeRetryBudget(t *testing.T) {
+	setup := func(t *testing.T, wrap func(error) error) (*TaskService, *mocks.MockTaskRepository, *interruptingProcessor) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		mockRepo := mocks.NewMockTaskRepository(ctrl)
+		mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+
+		svc := NewTaskService(mockRepo, mockSettingRepo, mockLogger, nil, "http://localhost:8080")
+		svc.SetAutoExecuteImmediate(false)
+
+		proc := &interruptingProcessor{taskType: "generate_report", started: make(chan struct{}, 1), wrap: wrap}
+		svc.RegisterProcessor(proc)
+
+		task := &domain.Task{
+			ID:          "task-1",
+			WorkspaceID: "ws-1",
+			Type:        "generate_report",
+			Status:      domain.TaskStatusPending,
+			MaxRuntime:  50,
+			MaxRetries:  3,
+		}
+
+		mockRepo.EXPECT().
+			WithTransaction(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error { return fn(nil) }).
+			AnyTimes()
+		mockRepo.EXPECT().GetTx(gomock.Any(), gomock.Any(), "ws-1", "task-1").Return(task, nil).AnyTimes()
+		mockRepo.EXPECT().MarkAsRunningTx(gomock.Any(), gomock.Any(), "ws-1", "task-1", gomock.Any()).Return(nil).AnyTimes()
+
+		return svc, mockRepo, proc
+	}
+
+	t.Run("releases instead of failing when the parent context is cancelled", func(t *testing.T) {
+		svc, mockRepo, proc := setup(t, nil)
+
+		released := make(chan time.Time, 1)
+		mockRepo.EXPECT().
+			ReleaseTask(gomock.Any(), "ws-1", "task-1", gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _, _, reason string, nextRunAfter time.Time) error {
+				assert.Contains(t, reason, "interrupted")
+				released <- nextRunAfter
+				return nil
+			}).
+			Times(1)
+		// The whole point: no attempt is recorded.
+		mockRepo.EXPECT().MarkAsFailed(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-proc.started
+			cancel()
+		}()
+
+		err := svc.ExecuteTask(ctx, "ws-1", "task-1", time.Now().Add(50*time.Second))
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+
+		select {
+		case nextRunAfter := <-released:
+			assert.False(t, nextRunAfter.IsZero(), "the task must be re-queued")
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReleaseTask was never called")
+		}
+	})
+
+	t.Run("the processor's last save lands before the task is handed back", func(t *testing.T) {
+		svc, mockRepo, _ := setup(t, nil)
+		var mu sync.Mutex
+		var events []string
+		record := func(e string) {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, e)
+		}
+		started := make(chan struct{})
+		svc.RegisterProcessor(&savingOnCancelProcessor{taskType: "generate_report", started: started, save: func() {
+			time.Sleep(50 * time.Millisecond) // the cursor write of the batch just queued
+			record("saved")
+		}})
+		mockRepo.EXPECT().ReleaseTask(gomock.Any(), "ws-1", "task-1", gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, string, string, string, time.Time) error {
+				record("released")
+				return nil
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+		err := svc.ExecuteTask(ctx, "ws-1", "task-1", time.Now().Add(50*time.Second))
+		assert.ErrorIs(t, err, context.Canceled)
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{"saved", "released"}, events,
+			"released first, the save would match no lease and the batch would be queued again")
+	})
+
+	t.Run("a processor that does not return is handed back after the wait", func(t *testing.T) {
+		svc, mockRepo, _ := setup(t, nil)
+		svc.interruptedWait = 100 * time.Millisecond
+		started, stuck := make(chan struct{}), make(chan struct{})
+		defer close(stuck)
+		svc.RegisterProcessor(&savingOnCancelProcessor{taskType: "generate_report", started: started, save: func() { <-stuck }})
+		mockRepo.EXPECT().ReleaseTask(gomock.Any(), "ws-1", "task-1", gomock.Any(), gomock.Any()).Return(nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+		start := time.Now()
+		err := svc.ExecuteTask(ctx, "ws-1", "task-1", time.Now().Add(50*time.Second))
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
+		assert.Less(t, time.Since(start), 2*time.Second)
+	})
+
+	t.Run("still fails on a genuine processor error", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockRepo := mocks.NewMockTaskRepository(ctrl)
+		mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+
+		svc := NewTaskService(mockRepo, mockSettingRepo, mockLogger, nil, "http://localhost:8080")
+		svc.SetAutoExecuteImmediate(false)
+		svc.RegisterProcessor(&failingProcessor{})
+
+		task := &domain.Task{
+			ID: "task-2", WorkspaceID: "ws-1", Type: "export_contacts",
+			Status: domain.TaskStatusPending, MaxRuntime: 50, MaxRetries: 3,
+		}
+		mockRepo.EXPECT().
+			WithTransaction(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error { return fn(nil) }).
+			AnyTimes()
+		mockRepo.EXPECT().GetTx(gomock.Any(), gomock.Any(), "ws-1", "task-2").Return(task, nil).AnyTimes()
+		mockRepo.EXPECT().MarkAsRunningTx(gomock.Any(), gomock.Any(), "ws-1", "task-2", gomock.Any()).Return(nil).AnyTimes()
+		mockRepo.EXPECT().MarkAsFailed(gomock.Any(), "ws-1", "task-2", gomock.Any()).Return(nil).Times(1)
+		mockRepo.EXPECT().ReleaseTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+		err := svc.ExecuteTask(context.Background(), "ws-1", "task-2", time.Now().Add(50*time.Second))
+		require.Error(t, err)
+	})
+}
+
+// savingOnCancelProcessor runs until its context is cancelled, then saves its state (a
+// broadcast's cursor) before it returns, as the broadcast orchestrator does on its lease context.
+type savingOnCancelProcessor struct {
+	taskType string
+	started  chan struct{}
+	save     func()
+}
+
+func (p *savingOnCancelProcessor) CanProcess(taskType string) bool { return taskType == p.taskType }
+
+func (p *savingOnCancelProcessor) Process(ctx context.Context, _ *domain.Task, _ time.Time) (bool, error) {
+	close(p.started)
+	<-ctx.Done()
+	p.save()
+	return false, ctx.Err()
+}
+
+// failingProcessor returns an ordinary error, which must still consume a retry.
+type failingProcessor struct{}
+
+func (p *failingProcessor) CanProcess(taskType string) bool { return taskType == "export_contacts" }
+func (p *failingProcessor) Process(context.Context, *domain.Task, time.Time) (bool, error) {
+	return false, errors.New("processor blew up")
+}
+
+// TestNewDispatchRequest_CarriesTheTaskBudget pins the dispatch wiring, not just
+// the arithmetic: a request built without a deadline (the plain http.NewRequest
+// this replaced) leaves the shared client's timeout in charge, which is how a
+// 50s broadcast slice ended up cancelled by a 53s client.
+func TestNewDispatchRequest_CarriesTheTaskBudget(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	svc := NewTaskService(
+		mocks.NewMockTaskRepository(ctrl),
+		mocks.NewMockSettingRepository(ctrl),
+		pkgmocks.NewMockLogger(ctrl),
+		nil,
+		"https://api.example.com",
+	)
+
+	for _, tc := range []struct {
+		name       string
+		maxRuntime int
+	}{
+		{"broadcast slice", 50},
+		{"segment recompute", 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &domain.Task{ID: "task-1", WorkspaceID: "ws-1", MaxRuntime: tc.maxRuntime}
+
+			before := time.Now()
+			req, cancel, err := svc.newDispatchRequest(context.Background(), task, []byte(`{}`))
+			require.NoError(t, err)
+			defer cancel()
+
+			deadline, ok := req.Context().Deadline()
+			require.True(t, ok, "the dispatch must carry its own deadline")
+
+			budget := deadline.Sub(before)
+			assert.InDelta(t, dispatchTimeout(task).Seconds(), budget.Seconds(), 1.0)
+			assert.Greater(t, budget, time.Duration(tc.maxRuntime)*time.Second,
+				"the dispatcher must outlast the task it started")
+
+			assert.Equal(t, "https://api.example.com/api/tasks.execute", req.URL.String())
+			assert.Equal(t, "task-1", req.Header.Get("X-Task-ID"))
+		})
+	}
+}
+
+// TestNewDispatchHTTPClient_TimeoutNeverBinds guards the other half: the shared
+// client's timeout is a backstop, so it must stay above the longest budget any
+// task can ask for. Lowering it back to a fixed value silently truncates runs.
+func TestNewDispatchHTTPClient_TimeoutNeverBinds(t *testing.T) {
+	client := newDispatchHTTPClient()
+	longest := dispatchTimeout(&domain.Task{MaxRuntime: 300}) // segment recompute
+
+	assert.Greater(t, client.Timeout, longest,
+		"the shared client must never become the binding constraint")
+}
+
+// TestTaskService_ExecuteTask_InterruptionMaskedByTxDone covers the case the
+// error-only check missed: a cancellation that lands inside a transaction is
+// reported by database/sql as "transaction has already been committed or rolled
+// back", an error whose chain contains no context at all. The task must still be
+// re-queued rather than charged a failed attempt.
+func TestTaskService_ExecuteTask_InterruptionMaskedByTxDone(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := mocks.NewMockTaskRepository(ctrl)
+	mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+
+	svc := NewTaskService(mockRepo, mockSettingRepo, mockLogger, nil, "http://localhost:8080")
+	svc.SetAutoExecuteImmediate(false)
+
+	// The processor waits for the cancellation, then reports it the way a rolled
+	// back transaction does — with the cancellation nowhere in the chain.
+	proc := &interruptingProcessor{
+		taskType: "generate_report",
+		started:  make(chan struct{}, 1),
+		wrap: func(error) error {
+			return errors.New("failed to commit transaction: sql: transaction has already been committed or rolled back")
+		},
+	}
+	svc.RegisterProcessor(proc)
+
+	task := &domain.Task{
+		ID: "task-1", WorkspaceID: "ws-1", Type: "generate_report",
+		Status: domain.TaskStatusPending, MaxRuntime: 50, MaxRetries: 3,
+	}
+	mockRepo.EXPECT().
+		WithTransaction(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, fn func(*sql.Tx) error) error { return fn(nil) }).
+		AnyTimes()
+	mockRepo.EXPECT().GetTx(gomock.Any(), gomock.Any(), "ws-1", "task-1").Return(task, nil).AnyTimes()
+	mockRepo.EXPECT().MarkAsRunningTx(gomock.Any(), gomock.Any(), "ws-1", "task-1", gomock.Any()).Return(nil).AnyTimes()
+
+	released := make(chan struct{}, 1)
+	mockRepo.EXPECT().
+		ReleaseTask(gomock.Any(), "ws-1", "task-1", gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, _, _, _ string, _ time.Time) error {
+			released <- struct{}{}
+			return nil
+		}).
+		Times(1)
+	mockRepo.EXPECT().MarkAsFailed(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-proc.started
+		cancel()
+	}()
+
+	err := svc.ExecuteTask(ctx, "ws-1", "task-1", time.Now().Add(50*time.Second))
+	require.Error(t, err)
+
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the task was never re-queued")
+	}
+}
+
+// TestNewDispatchRequest_IsSigned pins the credential the dispatch carries.
+// /api/tasks.execute has no session to authenticate — the caller is this process
+// talking to itself through the ingress — so an unsigned dispatch is
+// indistinguishable from anyone else's and the handler rejects it.
+func TestNewDispatchRequest_IsSigned(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	newService := func() *TaskService {
+		return NewTaskService(
+			mocks.NewMockTaskRepository(ctrl),
+			mocks.NewMockSettingRepository(ctrl),
+			pkgmocks.NewMockLogger(ctrl),
+			nil,
+			"https://api.example.com",
+		)
+	}
+
+	task := &domain.Task{ID: "task-1", WorkspaceID: "ws-1", MaxRuntime: 50}
+	body := []byte(`{"workspace_id":"ws-1","id":"task-1"}`)
+
+	t.Run("the signature verifies against the path and the body", func(t *testing.T) {
+		svc := newService()
+		svc.SetSecretKey("installation-secret")
+
+		req, cancel, err := svc.newDispatchRequest(context.Background(), task, body)
+		require.NoError(t, err)
+		defer cancel()
+
+		timestamp, err := domain.ParseTaskExecuteTimestamp(req.Header.Get(domain.TaskExecuteTimestampHeader))
+		require.NoError(t, err)
+
+		key := domain.TaskExecuteSigningKey("installation-secret")
+		assert.NoError(t, domain.VerifyTaskExecuteSignature(key, timestamp, req.URL.Path, body,
+			req.Header.Get(domain.TaskExecuteSignatureHeader), time.Now()))
+
+		// The body is inside the signed content, so the same headers do not
+		// authenticate a dispatch for another task.
+		other := []byte(`{"workspace_id":"ws-1","id":"task-2"}`)
+		assert.Error(t, domain.VerifyTaskExecuteSignature(key, timestamp, req.URL.Path, other,
+			req.Header.Get(domain.TaskExecuteSignatureHeader), time.Now()))
+	})
+
+	t.Run("no secret key means no signature headers", func(t *testing.T) {
+		svc := newService()
+
+		req, cancel, err := svc.newDispatchRequest(context.Background(), task, body)
+		require.NoError(t, err)
+		defer cancel()
+
+		assert.Empty(t, req.Header.Get(domain.TaskExecuteTimestampHeader))
+		assert.Empty(t, req.Header.Get(domain.TaskExecuteSignatureHeader))
+	})
+}
+
+// TestTaskService_BroadcastPauseResume_LeaveAHeldTaskToItsRun covers a pause or a
+// resume that lands while the broadcast's run holds its task. The run reads the
+// broadcast's status before each batch, so it pauses or carries on by itself;
+// taking the task from it let a resume start a second execution that enqueued
+// everyone past the old cursor a second time.
+func TestTaskService_BroadcastPauseResume_LeaveAHeldTaskToItsRun(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := mocks.NewMockTaskRepository(ctrl)
+	mockSettingRepo := mocks.NewMockSettingRepository(ctrl)
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+	var mockAuthService *AuthService = nil
+
+	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+	// Leaving the task to its run is the expected outcome, not a failure.
+	mockLogger.EXPECT().Error(gomock.Any()).Times(0)
+
+	mockSettingRepo.EXPECT().SetLastCronRun(gomock.Any()).Return(nil).AnyTimes()
+
+	taskService := NewTaskService(mockRepo, mockSettingRepo, mockLogger, mockAuthService, "http://localhost:8080")
+	taskService.SetAutoExecuteImmediate(true)
+
+	ctx := context.Background()
+	workspaceID := "workspace1"
+	broadcastID := "broadcast123"
+	task := &domain.Task{
+		ID:          "task456",
+		WorkspaceID: workspaceID,
+		Type:        "send_broadcast",
+		Status:      domain.TaskStatusRunning,
+		BroadcastID: &broadcastID,
+	}
+
+	t.Run("pause", func(t *testing.T) {
+		mockRepo.EXPECT().GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).Return(task, nil)
+		mockRepo.EXPECT().
+			MarkAsPaused(gomock.Any(), workspaceID, task.ID, gomock.Any()).
+			Return(&domain.ErrTaskAlreadyRunning{TaskID: task.ID})
+
+		taskService.handleBroadcastPaused(ctx, domain.EventPayload{
+			Type:        domain.EventBroadcastPaused,
+			WorkspaceID: workspaceID,
+			Data:        map[string]interface{}{"broadcast_id": broadcastID},
+		})
+	})
+
+	t.Run("resume", func(t *testing.T) {
+		mockRepo.EXPECT().GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).Return(task, nil)
+		// The run keeps the task, but a failure after the resume must still get
+		// the fresh retry budget the resume promises. The reset comes first: a
+		// run that fails for good between a refused wake and a later reset
+		// would leave the resumed broadcast with a failed task nothing wakes.
+		gomock.InOrder(
+			mockRepo.EXPECT().ResetRetryBudget(gomock.Any(), workspaceID, task.ID).Return(nil),
+			mockRepo.EXPECT().WakeTask(gomock.Any(), workspaceID, task.ID, gomock.Any()).Return(false, nil),
+		)
+		// No immediate execution: the run that holds the task carries on.
+		mockRepo.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+		taskService.handleBroadcastResumed(ctx, domain.EventPayload{
+			Type:        domain.EventBroadcastResumed,
+			WorkspaceID: workspaceID,
+			Data:        map[string]interface{}{"broadcast_id": broadcastID, "start_now": true},
+		})
+		// Leave room for the delayed execution a woken task would get.
+		time.Sleep(300 * time.Millisecond)
+	})
+
+	t.Run("resume of a waiting task starts it", func(t *testing.T) {
+		waiting := *task
+		waiting.Status = domain.TaskStatusPaused
+		executed := make(chan struct{})
+		mockRepo.EXPECT().GetTaskByBroadcastID(gomock.Any(), workspaceID, broadcastID).Return(&waiting, nil)
+		gomock.InOrder(
+			mockRepo.EXPECT().ResetRetryBudget(gomock.Any(), workspaceID, task.ID).Return(nil),
+			mockRepo.EXPECT().WakeTask(gomock.Any(), workspaceID, task.ID, gomock.Any()).Return(true, nil),
+		)
+		// Its own task runs, read by its ID; the scheduler took it first here, which ends
+		// the execution quietly.
+		mockRepo.EXPECT().Get(gomock.Any(), workspaceID, task.ID).Return(&waiting, nil)
+		mockRepo.EXPECT().WithTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, func(*sql.Tx) error) error {
+				close(executed)
+				return &domain.ErrTaskAlreadyRunning{TaskID: task.ID}
+			})
+
+		taskService.handleBroadcastResumed(ctx, domain.EventPayload{
+			Type:        domain.EventBroadcastResumed,
+			WorkspaceID: workspaceID,
+			Data:        map[string]interface{}{"broadcast_id": broadcastID, "start_now": true},
+		})
+		select {
+		case <-executed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a woken task must be executed straight away")
+		}
 	})
 }

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/domain/mocks"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks"
+	"github.com/Notifuse/notifuse/pkg/safehttpclient"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -390,6 +392,8 @@ func TestAutomationExecutor_Execute_TerminalNode(t *testing.T) {
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca1").Return([]*domain.NodeExecution{}, nil)
 	// AddToList executor adds contact to list
 	mockContactListRepo.EXPECT().AddContactToList(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockContactListRepo.EXPECT().GetContactListIncludingRemoved(gomock.Any(), workspaceID, gomock.Any(), gomock.Any()).
+		Return(&domain.ContactList{Status: domain.ContactListStatusActive}, nil)
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), workspaceID, "auto1", "completed").Return(nil)
@@ -467,6 +471,7 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 	workspaceID := "ws1"
 	nodeID := "terminal_node"
 
+	claim := time.Now().UTC().Add(inTickResumeLease) // the claim token
 	contacts := []*domain.ContactAutomationWithWorkspace{
 		{
 			WorkspaceID: workspaceID,
@@ -476,6 +481,7 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 				ContactEmail:  "test1@example.com",
 				CurrentNodeID: &nodeID,
 				Status:        domain.ContactAutomationStatusActive,
+				ScheduledAt:   &claim,
 			},
 		},
 		{
@@ -486,6 +492,7 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 				ContactEmail:  "test2@example.com",
 				CurrentNodeID: &nodeID,
 				Status:        domain.ContactAutomationStatusActive,
+				ScheduledAt:   &claim,
 			},
 		},
 	}
@@ -511,7 +518,11 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 	contact1 := &domain.Contact{Email: "test1@example.com"}
 	contact2 := &domain.Contact{Email: "test2@example.com"}
 
-	mockAutomationRepo.EXPECT().GetScheduledContactAutomationsGlobal(gomock.Any(), gomock.Any(), 50).Return(contacts, nil)
+	mockAutomationRepo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).Return(contacts, nil)
+
+	// Each claim is renewed with its token right before the journey runs.
+	mockAutomationRepo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca1", claim, inTickResumeLease).Return(true, nil)
+	mockAutomationRepo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca2", claim, inTickResumeLease).Return(true, nil)
 
 	// For first contact
 	mockAutomationRepo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(automation, nil)
@@ -519,6 +530,8 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca1").Return([]*domain.NodeExecution{}, nil)
 	mockContactListRepo.EXPECT().AddContactToList(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockContactListRepo.EXPECT().GetContactListIncludingRemoved(gomock.Any(), workspaceID, gomock.Any(), gomock.Any()).
+		Return(&domain.ContactList{Status: domain.ContactListStatusActive}, nil)
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), workspaceID, "auto1", "completed").Return(nil)
@@ -530,6 +543,8 @@ func TestAutomationExecutor_ProcessBatch(t *testing.T) {
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca2").Return([]*domain.NodeExecution{}, nil)
 	mockContactListRepo.EXPECT().AddContactToList(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockContactListRepo.EXPECT().GetContactListIncludingRemoved(gomock.Any(), workspaceID, gomock.Any(), gomock.Any()).
+		Return(&domain.ContactList{Status: domain.ContactListStatusActive}, nil)
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), workspaceID, "auto1", "completed").Return(nil)
@@ -553,7 +568,7 @@ func TestAutomationExecutor_ProcessBatch_Empty(t *testing.T) {
 		logger:         mockLogger,
 	}
 
-	mockAutomationRepo.EXPECT().GetScheduledContactAutomationsGlobal(gomock.Any(), gomock.Any(), 50).Return([]*domain.ContactAutomationWithWorkspace{}, nil)
+	mockAutomationRepo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).Return([]*domain.ContactAutomationWithWorkspace{}, nil)
 
 	processed, err := executor.ProcessBatch(context.Background(), 50)
 	require.NoError(t, err)
@@ -584,6 +599,7 @@ func TestAutomationExecutor_ProcessBatch_PartialFailure(t *testing.T) {
 	workspaceID := "ws1"
 	nodeID := "terminal_node"
 
+	claim := time.Now().UTC().Add(inTickResumeLease) // the claim token
 	contacts := []*domain.ContactAutomationWithWorkspace{
 		{
 			WorkspaceID: workspaceID,
@@ -593,6 +609,7 @@ func TestAutomationExecutor_ProcessBatch_PartialFailure(t *testing.T) {
 				ContactEmail:  "test1@example.com",
 				CurrentNodeID: &nodeID,
 				Status:        domain.ContactAutomationStatusActive,
+				ScheduledAt:   &claim,
 				MaxRetries:    3,
 			},
 		},
@@ -604,6 +621,7 @@ func TestAutomationExecutor_ProcessBatch_PartialFailure(t *testing.T) {
 				ContactEmail:  "test2@example.com",
 				CurrentNodeID: &nodeID,
 				Status:        domain.ContactAutomationStatusActive,
+				ScheduledAt:   &claim,
 			},
 		},
 	}
@@ -628,7 +646,10 @@ func TestAutomationExecutor_ProcessBatch_PartialFailure(t *testing.T) {
 
 	contact2 := &domain.Contact{Email: "test2@example.com"}
 
-	mockAutomationRepo.EXPECT().GetScheduledContactAutomationsGlobal(gomock.Any(), gomock.Any(), 50).Return(contacts, nil)
+	mockAutomationRepo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).Return(contacts, nil)
+
+	mockAutomationRepo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca1", claim, inTickResumeLease).Return(true, nil)
+	mockAutomationRepo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca2", claim, inTickResumeLease).Return(true, nil)
 
 	// First contact fails
 	mockAutomationRepo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(automation, nil)
@@ -642,6 +663,8 @@ func TestAutomationExecutor_ProcessBatch_PartialFailure(t *testing.T) {
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca2").Return([]*domain.NodeExecution{}, nil)
 	mockContactListRepo.EXPECT().AddContactToList(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockContactListRepo.EXPECT().GetContactListIncludingRemoved(gomock.Any(), workspaceID, gomock.Any(), gomock.Any()).
+		Return(&domain.ContactList{Status: domain.ContactListStatusActive}, nil)
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), workspaceID, "auto1", "completed").Return(nil)
@@ -682,7 +705,7 @@ func TestAutomationExecutor_handleError_Retry(t *testing.T) {
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 
-	err := executor.handleError(context.Background(), workspaceID, ca, errors.New("test error"), "test context")
+	err := executor.handleError(context.Background(), workspaceID, ca, nil, errors.New("test error"), "test context")
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, ca.RetryCount)
@@ -718,6 +741,8 @@ func TestAutomationExecutor_handleError_MaxRetriesExceeded(t *testing.T) {
 		Status:        domain.ContactAutomationStatusActive,
 		RetryCount:    2,
 		MaxRetries:    3,
+		// The in-tick lease an earlier step of the tick left on the row
+		ScheduledAt: func() *time.Time { at := time.Now().Add(inTickResumeLease); return &at }(),
 	}
 
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), workspaceID, "auto1", "failed").Return(nil)
@@ -725,11 +750,13 @@ func TestAutomationExecutor_handleError_MaxRetriesExceeded(t *testing.T) {
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
 	mockTimelineRepo.EXPECT().Create(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 
-	err := executor.handleError(context.Background(), workspaceID, ca, errors.New("test error"), "test context")
+	err := executor.handleError(context.Background(), workspaceID, ca, nil, errors.New("test error"), "test context")
 	require.NoError(t, err)
 
 	assert.Equal(t, 3, ca.RetryCount)
 	assert.Equal(t, domain.ContactAutomationStatusFailed, ca.Status)
+	// A failed journey is over: like a completed or exited one, it carries no resume time
+	assert.Nil(t, ca.ScheduledAt)
 }
 
 func TestAutomationExecutor_createNodeExecution(t *testing.T) {
@@ -1146,7 +1173,7 @@ func TestAutomationExecutor_Execute_WebhookNode_Success(t *testing.T) {
 		contactRepo:    mockContactRepo,
 		timelineRepo:   mockTimelineRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1237,7 +1264,7 @@ func TestAutomationExecutor_Execute_WebhookNode_WithSecret(t *testing.T) {
 		contactRepo:    mockContactRepo,
 		timelineRepo:   mockTimelineRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1308,7 +1335,7 @@ func TestAutomationExecutor_Execute_WebhookNode_ServerError_TriggersRetry(t *tes
 		automationRepo: mockAutomationRepo,
 		contactRepo:    mockContactRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1364,6 +1391,89 @@ func TestAutomationExecutor_Execute_WebhookNode_ServerError_TriggersRetry(t *tes
 	assert.NotNil(t, contactAutomation.ScheduledAt)
 }
 
+// A target the guard refuses goes through the same retry path as any other
+// webhook failure: the journey is rescheduled, and fails only once its retries
+// are spent. The receiver answers 500 so that a run without the guard takes this
+// very path too, and fails on the assertions below rather than somewhere else.
+func TestAutomationExecutor_Execute_WebhookNode_PrivateTargetRefused_IsRetried(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockAutomationRepo := mocks.NewMockAutomationRepository(ctrl)
+	mockContactRepo := mocks.NewMockContactRepository(ctrl)
+	mockLogger := setupMockLogger(ctrl)
+
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error": "internal server error"}`))
+	}))
+	defer server.Close()
+
+	executor := &AutomationExecutor{
+		automationRepo: mockAutomationRepo,
+		contactRepo:    mockContactRepo,
+		nodeExecutors: map[domain.NodeType]NodeExecutor{
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, safehttpclient.New()),
+		},
+		logger: mockLogger,
+	}
+
+	workspaceID := "ws1"
+	nodeID := "webhook_node1"
+	contactAutomation := &domain.ContactAutomation{
+		ID:            "ca1",
+		AutomationID:  "auto1",
+		ContactEmail:  "test@example.com",
+		CurrentNodeID: &nodeID,
+		Status:        domain.ContactAutomationStatusActive,
+		RetryCount:    0,
+		MaxRetries:    3,
+	}
+	automation := &domain.Automation{
+		ID:     "auto1",
+		Name:   "Test Automation",
+		Status: domain.AutomationStatusLive,
+		Nodes: []*domain.AutomationNode{{
+			ID:     nodeID,
+			Type:   domain.NodeTypeWebhook,
+			Config: map[string]interface{}{"url": server.URL},
+		}},
+	}
+
+	mockAutomationRepo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(automation, nil)
+	mockContactRepo.EXPECT().GetContactByEmail(gomock.Any(), workspaceID, "test@example.com").Return(&domain.Contact{Email: "test@example.com"}, nil)
+	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca1").Return([]*domain.NodeExecution{}, nil)
+	var failed *domain.NodeExecution
+	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, entry *domain.NodeExecution) error {
+			failed = entry
+			return nil
+		})
+	// handleError: its own failed row, then the rescheduled journey.
+	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil)
+
+	require.NoError(t, executor.Execute(context.Background(), workspaceID, contactAutomation))
+
+	require.NotNil(t, failed)
+	assert.Equal(t, domain.NodeActionFailed, failed.Action)
+	require.NotNil(t, failed.Error)
+	assert.Contains(t, *failed.Error, "WEBHOOK_DELIVERY_ALLOW_PRIVATE_HOSTS")
+	// createNodeExecution starts Output as an empty map, so it is not nil.
+	assert.NotContains(t, failed.Output, "response", "nothing from a refused target is stored")
+	assert.NotContains(t, failed.Output, "status_code")
+
+	assert.Equal(t, 1, contactAutomation.RetryCount)
+	assert.NotNil(t, contactAutomation.ScheduledAt, "the journey is rescheduled, not failed")
+	assert.Equal(t, domain.ContactAutomationStatusActive, contactAutomation.Status)
+	require.NotNil(t, contactAutomation.LastError)
+	assert.Contains(t, *contactAutomation.LastError, "WEBHOOK_DELIVERY_ALLOW_PRIVATE_HOSTS")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&hits), "a refused target must never be contacted")
+}
+
 func TestAutomationExecutor_Execute_WebhookNode_ClientError_TriggersRetry(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1383,7 +1493,7 @@ func TestAutomationExecutor_Execute_WebhookNode_ClientError_TriggersRetry(t *tes
 		automationRepo: mockAutomationRepo,
 		contactRepo:    mockContactRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1459,7 +1569,7 @@ func TestAutomationExecutor_Execute_WebhookNode_TerminalNode(t *testing.T) {
 		contactRepo:    mockContactRepo,
 		timelineRepo:   mockTimelineRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1537,7 +1647,7 @@ func TestAutomationExecutor_Execute_WebhookNode_ResponseStoredInContext(t *testi
 		contactRepo:    mockContactRepo,
 		timelineRepo:   mockTimelineRepo,
 		nodeExecutors: map[domain.NodeType]NodeExecutor{
-			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger),
+			domain.NodeTypeWebhook: NewWebhookNodeExecutor(mockLogger, permissiveWebhookClient()),
 		},
 		logger: mockLogger,
 	}
@@ -1840,8 +1950,9 @@ func TestAutomationExecutor_Execute_StatePersistsAfterEachNode(t *testing.T) {
 
 	contact := &domain.Contact{Email: "test@example.com"}
 
-	// Track the CurrentNodeID at each UpdateContactAutomation call
+	// Track the CurrentNodeID and ScheduledAt at each UpdateContactAutomation call
 	var capturedNodeIDs []*string
+	var capturedScheduledAts []*time.Time
 	mockAutomationRepo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(automation, nil)
 	mockContactRepo.EXPECT().GetContactByEmail(gomock.Any(), workspaceID, "test@example.com").Return(contact, nil)
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil).Times(3)
@@ -1853,6 +1964,12 @@ func TestAutomationExecutor_Execute_StatePersistsAfterEachNode(t *testing.T) {
 				capturedNodeIDs = append(capturedNodeIDs, strPtr(*ca.CurrentNodeID))
 			} else {
 				capturedNodeIDs = append(capturedNodeIDs, nil)
+			}
+			if ca.ScheduledAt != nil {
+				at := *ca.ScheduledAt
+				capturedScheduledAts = append(capturedScheduledAts, &at)
+			} else {
+				capturedScheduledAts = append(capturedScheduledAts, nil)
 			}
 			return true, nil
 		}).Times(3)
@@ -1871,6 +1988,17 @@ func TestAutomationExecutor_Execute_StatePersistsAfterEachNode(t *testing.T) {
 	assert.Equal(t, node3ID, *capturedNodeIDs[1])
 	// After node3: CurrentNodeID = nil (completed)
 	assert.Nil(t, capturedNodeIDs[2])
+
+	// Between two steps of the tick the row carries the in-tick lease, never NULL: a NULL
+	// scheduled_at is never selected by the scheduler, so a tick that stopped there (crash,
+	// restart) would strand the journey.
+	require.Len(t, capturedScheduledAts, 3)
+	for i := 0; i < 2; i++ {
+		require.NotNil(t, capturedScheduledAts[i], "persist %d must keep the contact schedulable", i)
+		assert.WithinDuration(t, time.Now().Add(inTickResumeLease), *capturedScheduledAts[i], 10*time.Second)
+	}
+	// The completing persist clears it, as before
+	assert.Nil(t, capturedScheduledAts[2])
 }
 
 func TestAutomationExecutor_Execute_MaxIterationsLimit(t *testing.T) {
@@ -1945,7 +2073,17 @@ func TestAutomationExecutor_Execute_MaxIterationsLimit(t *testing.T) {
 	// maxNodesPerTick = 10
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil).Times(10)
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca1").Return([]*domain.NodeExecution{}, nil).Times(10)
-	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(true, nil).Times(10)
+	var persistedScheduledAts []*time.Time
+	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).DoAndReturn(
+		func(ctx context.Context, wsID string, ca *domain.ContactAutomation) (bool, error) {
+			if ca.ScheduledAt != nil {
+				at := *ca.ScheduledAt
+				persistedScheduledAts = append(persistedScheduledAts, &at)
+			} else {
+				persistedScheduledAts = append(persistedScheduledAts, nil)
+			}
+			return true, nil
+		}).Times(10)
 	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil).Times(10)
 	// No completion - stopped at max iterations
 
@@ -1958,6 +2096,20 @@ func TestAutomationExecutor_Execute_MaxIterationsLimit(t *testing.T) {
 	assert.NotNil(t, contactAutomation.CurrentNodeID)
 	assert.Equal(t, "node11", *contactAutomation.CurrentNodeID)
 	assert.Equal(t, domain.ContactAutomationStatusActive, contactAutomation.Status)
+
+	// The remaining nodes are left to the next tick, so the last persist must make the contact
+	// due now; the earlier ones carry the in-tick lease.
+	require.Len(t, persistedScheduledAts, 10)
+	for i := 0; i < 9; i++ {
+		require.NotNil(t, persistedScheduledAts[i], "persist %d must keep the contact schedulable", i)
+		assert.WithinDuration(t, time.Now().Add(inTickResumeLease), *persistedScheduledAts[i], 10*time.Second)
+	}
+	last := persistedScheduledAts[9]
+	require.NotNil(t, last, "the contact handed to the next tick must be schedulable")
+	assert.False(t, last.After(time.Now()), "the contact handed to the next tick must be due now")
+	assert.WithinDuration(t, time.Now(), *last, 10*time.Second)
+	require.NotNil(t, contactAutomation.ScheduledAt)
+	assert.Equal(t, *last, *contactAutomation.ScheduledAt)
 }
 
 func TestAutomationExecutor_Execute_ExitReasonPropagation(t *testing.T) {
@@ -2095,9 +2247,18 @@ func TestAutomationExecutor_Execute_OptimisticLockAbortsOnConcurrentExit(t *test
 	mockAutomationRepo.EXPECT().CreateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
 	mockAutomationRepo.EXPECT().GetNodeExecutions(gomock.Any(), workspaceID, "ca1").Return([]*domain.NodeExecution{}, nil)
 	mockContactListRepo.EXPECT().AddContactToList(gomock.Any(), workspaceID, gomock.Any()).Return(nil)
+	mockContactListRepo.EXPECT().GetContactListIncludingRemoved(gomock.Any(), workspaceID, gomock.Any(), gomock.Any()).
+		Return(&domain.ContactList{Status: domain.ContactListStatusActive}, nil)
 	// The journey was concurrently exited → persist matches 0 rows.
 	mockAutomationRepo.EXPECT().UpdateContactAutomationIfActive(gomock.Any(), workspaceID, gomock.Any()).Return(false, nil)
-	// Abort: no completion stat, no end-event timeline write, no node-execution finalize.
+	// The step ran, so its execution is completed; the tick then aborts with no completion
+	// stat and no end-event timeline write.
+	mockAutomationRepo.EXPECT().UpdateNodeExecution(gomock.Any(), workspaceID, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, ne *domain.NodeExecution) error {
+			assert.Equal(t, domain.NodeActionCompleted, ne.Action)
+			assert.NotNil(t, ne.CompletedAt)
+			return nil
+		})
 	mockAutomationRepo.EXPECT().IncrementAutomationStat(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	mockTimelineRepo.EXPECT().Create(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
@@ -2132,6 +2293,152 @@ func TestAutomationExecutor_HandleError_DoesNotResurrectConcurrentlyExitedJourne
 	// The unconditional update (which would resurrect the exited row) must never run.
 	mockAutomationRepo.EXPECT().UpdateContactAutomation(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
-	err := executor.handleError(context.Background(), workspaceID, ca, errors.New("boom"), "node failed")
+	err := executor.handleError(context.Background(), workspaceID, ca, nil, errors.New("boom"), "node failed")
 	assert.NoError(t, err)
+}
+
+// ProcessBatch runs a claimed journey only once its claim is renewed with the token the claim
+// returned: a journey another instance took over, one whose renewal failed and one without a
+// token are left alone, and the others still run.
+func TestAutomationExecutor_ProcessBatch_RenewsEachClaim(t *testing.T) {
+	workspaceID := "ws1"
+	nodeID := "node-1"
+	journey := func(id string, token *time.Time) *domain.ContactAutomationWithWorkspace {
+		return &domain.ContactAutomationWithWorkspace{WorkspaceID: workspaceID, ContactAutomation: domain.ContactAutomation{
+			ID: id, AutomationID: "auto1", ContactEmail: id + "@example.com", CurrentNodeID: &nodeID,
+			Status: domain.ContactAutomationStatusActive, ScheduledAt: token,
+		}}
+	}
+	// A paused automation: Execute reads it and returns, which is enough to see who ran.
+	paused := &domain.Automation{ID: "auto1", Status: domain.AutomationStatusPaused}
+
+	t.Run("only journeys whose claim is renewed run", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		lostToken, errToken, runToken := time.Now().UTC(), time.Now().UTC().Add(time.Second), time.Now().UTC().Add(2*time.Second)
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).Return([]*domain.ContactAutomationWithWorkspace{
+			journey("ca-lost", &lostToken), journey("ca-err", &errToken), journey("ca-nil", nil), journey("ca-run", &runToken),
+		}, nil)
+		gomock.InOrder(
+			repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-lost", lostToken, inTickResumeLease).Return(false, nil),
+			repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-err", errToken, inTickResumeLease).Return(false, errors.New("db down")),
+			repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-run", runToken, inTickResumeLease).Return(true, nil),
+			repo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(paused, nil).Times(1),
+		)
+
+		processed, err := executor.ProcessBatch(context.Background(), 50)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed, "skipped journeys are not counted")
+	})
+
+	t.Run("a workspace that failed to claim does not stop the others' journeys", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		token := time.Now().UTC()
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).
+			Return([]*domain.ContactAutomationWithWorkspace{journey("ca-run", &token)}, errors.New("workspace ws2: db down"))
+		repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-run", token, inTickResumeLease).Return(true, nil)
+		repo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").Return(paused, nil)
+
+		processed, err := executor.ProcessBatch(context.Background(), 50)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+	})
+
+	t.Run("a claim that failed everywhere is an error", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).Return(nil, errors.New("db down"))
+
+		processed, err := executor.ProcessBatch(context.Background(), 50)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "db down")
+		assert.Equal(t, 0, processed)
+	})
+
+	t.Run("on shutdown the journeys left are handed back, due now, and not renewed", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		token1, token2 := time.Now().UTC(), time.Now().UTC().Add(time.Second)
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).
+			Return([]*domain.ContactAutomationWithWorkspace{journey("ca-1", &token1), journey("ca-nil", nil), journey("ca-2", &token2)}, nil)
+		release := func(id string, token time.Time) *gomock.Call {
+			return repo.EXPECT().ReleaseContactAutomationClaim(gomock.Any(), workspaceID, id, token).
+				DoAndReturn(func(ctx context.Context, _, _ string, _ time.Time) (bool, error) {
+					assert.NoError(t, ctx.Err(), "the release outlives the cancelled run")
+					_, hasDeadline := ctx.Deadline()
+					assert.True(t, hasDeadline, "the release is bounded")
+					return true, nil
+				})
+		}
+		gomock.InOrder(release("ca-1", token1), release("ca-2", token2))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		processed, err := executor.ProcessBatch(ctx, 50)
+		require.NoError(t, err)
+		assert.Equal(t, 0, processed)
+	})
+
+	t.Run("a shutdown during a journey hands back only the journeys after it", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		token1, token2, token3 := time.Now().UTC(), time.Now().UTC().Add(time.Second), time.Now().UTC().Add(2*time.Second)
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).
+			Return([]*domain.ContactAutomationWithWorkspace{journey("ca-1", &token1), journey("ca-2", &token2), journey("ca-3", &token3)}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gomock.InOrder(
+			repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-1", token1, inTickResumeLease).Return(true, nil),
+			// The shutdown lands while the first journey runs.
+			repo.EXPECT().GetByID(gomock.Any(), workspaceID, "auto1").DoAndReturn(func(context.Context, string, string) (*domain.Automation, error) {
+				cancel()
+				return paused, nil
+			}),
+			// A failed release is logged; the next one is still tried.
+			repo.EXPECT().ReleaseContactAutomationClaim(gomock.Any(), workspaceID, "ca-2", token2).Return(false, errors.New("db down")),
+			repo.EXPECT().ReleaseContactAutomationClaim(gomock.Any(), workspaceID, "ca-3", token3).Return(true, nil),
+		)
+
+		processed, err := executor.ProcessBatch(ctx, 50)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+	})
+
+	t.Run("a renewal cut short by the shutdown hands back that journey and the next ones", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := mocks.NewMockAutomationRepository(ctrl)
+		executor := &AutomationExecutor{automationRepo: repo, logger: setupMockLogger(ctrl)}
+
+		token1, token2 := time.Now().UTC(), time.Now().UTC().Add(time.Second)
+		repo.EXPECT().ClaimScheduledContactAutomationsGlobal(gomock.Any(), 50, inTickResumeLease).
+			Return([]*domain.ContactAutomationWithWorkspace{journey("ca-1", &token1), journey("ca-2", &token2)}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gomock.InOrder(
+			repo.EXPECT().RenewContactAutomationClaim(gomock.Any(), workspaceID, "ca-1", token1, inTickResumeLease).
+				DoAndReturn(func(context.Context, string, string, time.Time, time.Duration) (bool, error) {
+					cancel()
+					return false, context.Canceled
+				}),
+			repo.EXPECT().ReleaseContactAutomationClaim(gomock.Any(), workspaceID, "ca-1", token1).Return(true, nil),
+			repo.EXPECT().ReleaseContactAutomationClaim(gomock.Any(), workspaceID, "ca-2", token2).Return(true, nil),
+		)
+
+		processed, err := executor.ProcessBatch(ctx, 50)
+		require.NoError(t, err)
+		assert.Equal(t, 0, processed)
+	})
 }

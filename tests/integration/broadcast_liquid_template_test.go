@@ -4,7 +4,6 @@ package integration
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -157,7 +156,7 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 
 		// Fetch email from Mailpit
 		t.Log("Fetching email from Mailpit...")
-		msg, err := waitForEmailByRecipient(t, contactEmail, 15*time.Second)
+		msg, err := testutil.WaitForMailpitMessageByRecipient(t, contactEmail, 15*time.Second)
 		require.NoError(t, err, "Should receive email in Mailpit")
 
 		t.Logf("Email subject: %s", msg.Subject)
@@ -187,7 +186,8 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		// Create contact WITHOUT first_name/last_name (only email)
 		contactEmail := fmt.Sprintf("no-name-test-%s@example.com", uuid.New().String()[:8])
 		contact, err := factory.CreateContact(workspace.ID,
-			testutil.WithContactEmail(contactEmail))
+			testutil.WithContactEmail(contactEmail),
+			testutil.WithContactNameNil())
 		require.NoError(t, err)
 		t.Logf("Created contact: %s with NO name set", contact.Email)
 
@@ -247,7 +247,7 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 
 		// Fetch email from Mailpit
 		t.Log("Fetching email from Mailpit...")
-		msg, err := waitForEmailByRecipient(t, contactEmail, 15*time.Second)
+		msg, err := testutil.WaitForMailpitMessageByRecipient(t, contactEmail, 15*time.Second)
 		require.NoError(t, err, "Should receive email in Mailpit")
 
 		t.Logf("Email subject: %s", msg.Subject)
@@ -263,6 +263,145 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		assert.Contains(t, msg.Subject, uniqueID, "Subject should contain unique ID (template was rendered)")
 	})
 
+	t.Run("default filter falls back for a contact without a name", func(t *testing.T) {
+		// Quotes as the visual editor stores them: its text editor curls the quotes
+		// typed around a default value. The fallback must reach the contact without
+		// a name, and must not replace the name of the contact who has one.
+		err := testutil.ClearMailpitMessages(t)
+		require.NoError(t, err)
+
+		list, err := factory.CreateList(workspace.ID,
+			testutil.WithListName("Liquid Default Filter List"))
+		require.NoError(t, err)
+
+		anonymousEmail := fmt.Sprintf("default-anon-%s@example.com", uuid.New().String()[:8])
+		namedEmail := fmt.Sprintf("default-named-%s@example.com", uuid.New().String()[:8])
+		_, err = factory.CreateContact(workspace.ID,
+			testutil.WithContactEmail(anonymousEmail),
+			testutil.WithContactNameNil())
+		require.NoError(t, err)
+		_, err = factory.CreateContact(workspace.ID,
+			testutil.WithContactEmail(namedEmail),
+			testutil.WithContactName("John", "Doe"))
+		require.NoError(t, err)
+
+		for _, email := range []string{anonymousEmail, namedEmail} {
+			_, err = factory.CreateContactList(workspace.ID,
+				testutil.WithContactListEmail(email),
+				testutil.WithContactListListID(list.ID),
+				testutil.WithContactListStatus(domain.ContactListStatusActive))
+			require.NoError(t, err)
+		}
+
+		uniqueID := uuid.New().String()[:8]
+		template, err := factory.CreateTemplate(workspace.ID,
+			testutil.WithTemplateName("Liquid Default Filter Template"),
+			testutil.WithTemplateSubject(fmt.Sprintf("Hi {{ contact.first_name | default: \u201cfriend\u201d }} - %s", uniqueID)),
+			testutil.WithTemplateEmailContent("<p>Hello {{ contact.first_name | default: \u2018Valued User\u2019 }}!</p>"))
+		require.NoError(t, err)
+
+		broadcast, err := factory.CreateBroadcast(workspace.ID,
+			testutil.WithBroadcastName("Liquid Default Filter Broadcast"),
+			testutil.WithBroadcastTemplateID(template.ID),
+			testutil.WithBroadcastAudience(domain.AudienceSettings{
+				List:                list.ID,
+				ExcludeUnsubscribed: true,
+			}))
+		require.NoError(t, err)
+
+		scheduleResp, err := client.ScheduleBroadcast(map[string]interface{}{
+			"workspace_id": workspace.ID,
+			"id":           broadcast.ID,
+			"send_now":     true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = scheduleResp.Body.Close() }()
+		require.Equal(t, http.StatusOK, scheduleResp.StatusCode, "scheduling the broadcast should succeed")
+
+		_, err = testutil.WaitForBroadcastStatusWithExecution(t, client, broadcast.ID,
+			[]string{"processed", "completed"}, 60*time.Second)
+		require.NoError(t, err)
+
+		anonymousMsg, err := testutil.WaitForMailpitMessageByRecipient(t, anonymousEmail, 15*time.Second)
+		require.NoError(t, err, "Should receive email for the contact without a name")
+		assert.Equal(t, "Hi friend - "+uniqueID, anonymousMsg.Subject)
+		assert.Contains(t, anonymousMsg.HTML, "Hello Valued User!")
+		assert.NotContains(t, anonymousMsg.HTML, "Hello !")
+
+		namedMsg, err := testutil.WaitForMailpitMessageByRecipient(t, namedEmail, 15*time.Second)
+		require.NoError(t, err, "Should receive email for the named contact")
+		assert.Equal(t, "Hi John - "+uniqueID, namedMsg.Subject)
+		assert.Contains(t, namedMsg.HTML, "Hello John!")
+		assert.NotContains(t, namedMsg.HTML, "Valued User")
+	})
+
+	t.Run("Liquid stored in a contact field is delivered as text, not executed", func(t *testing.T) {
+		// A contact field can hold Liquid (anyone can set one via the public subscribe
+		// endpoint). It must render as literal text in the sent email, never execute.
+		err := testutil.ClearMailpitMessages(t)
+		require.NoError(t, err)
+
+		list, err := factory.CreateList(workspace.ID, testutil.WithListName("Liquid Injection List"))
+		require.NoError(t, err)
+
+		injectedEmail := fmt.Sprintf("inject-%s@example.com", uuid.New().String()[:8])
+		normalEmail := fmt.Sprintf("normal-%s@example.com", uuid.New().String()[:8])
+		_, err = factory.CreateContact(workspace.ID,
+			testutil.WithContactEmail(injectedEmail),
+			testutil.WithContactName("{{ 7 | times: 6 }}", "X"))
+		require.NoError(t, err)
+		_, err = factory.CreateContact(workspace.ID,
+			testutil.WithContactEmail(normalEmail),
+			testutil.WithContactName("Jane", "Doe"))
+		require.NoError(t, err)
+
+		for _, email := range []string{injectedEmail, normalEmail} {
+			_, err = factory.CreateContactList(workspace.ID,
+				testutil.WithContactListEmail(email),
+				testutil.WithContactListListID(list.ID),
+				testutil.WithContactListStatus(domain.ContactListStatusActive))
+			require.NoError(t, err)
+		}
+
+		uniqueID := uuid.New().String()[:8]
+		template, err := factory.CreateTemplate(workspace.ID,
+			testutil.WithTemplateName("Liquid Injection Template"),
+			testutil.WithTemplateSubject(fmt.Sprintf("Welcome - %s", uniqueID)),
+			testutil.WithTemplateEmailContent("<p>Hello {{ contact.first_name }}!</p>"))
+		require.NoError(t, err)
+
+		broadcast, err := factory.CreateBroadcast(workspace.ID,
+			testutil.WithBroadcastName("Liquid Injection Broadcast"),
+			testutil.WithBroadcastTemplateID(template.ID),
+			testutil.WithBroadcastAudience(domain.AudienceSettings{
+				List:                list.ID,
+				ExcludeUnsubscribed: true,
+			}))
+		require.NoError(t, err)
+
+		scheduleResp, err := client.ScheduleBroadcast(map[string]interface{}{
+			"workspace_id": workspace.ID,
+			"id":           broadcast.ID,
+			"send_now":     true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = scheduleResp.Body.Close() }()
+		require.Equal(t, http.StatusOK, scheduleResp.StatusCode, "scheduling the broadcast should succeed")
+
+		_, err = testutil.WaitForBroadcastStatusWithExecution(t, client, broadcast.ID,
+			[]string{"processed", "completed"}, 60*time.Second)
+		require.NoError(t, err)
+
+		injectedMsg, err := testutil.WaitForMailpitMessageByRecipient(t, injectedEmail, 15*time.Second)
+		require.NoError(t, err, "the contact with Liquid in its name must still receive the email")
+		assert.Contains(t, injectedMsg.HTML, "Hello {{ 7 | times: 6 }}!", "data-borne Liquid must render as literal text")
+		assert.NotContains(t, injectedMsg.HTML, "Hello 42", "data-borne Liquid must not be executed")
+
+		normalMsg, err := testutil.WaitForMailpitMessageByRecipient(t, normalEmail, 15*time.Second)
+		require.NoError(t, err, "the control contact must receive a personalized email")
+		assert.Contains(t, normalMsg.HTML, "Hello Jane!")
+	})
+
 	t.Run("renders system variables like unsubscribe_url and notification_center_url", func(t *testing.T) {
 		// Clear Mailpit
 		err := testutil.ClearMailpitMessages(t)
@@ -271,6 +410,10 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		// Enable email tracking so we can verify encrypted /t/ and /r/ URLs
 		err = factory.EnableEmailTracking(workspace.ID)
 		require.NoError(t, err)
+		// The harness runs with an empty API endpoint, which leaves the links relative.
+		// Point the workspace at the live server so links to the instance's own pages are
+		// absolute and recognised as such, as they are in production.
+		require.NoError(t, factory.SetWorkspaceCustomEndpointURL(workspace.ID, suite.ServerManager.GetURL()))
 
 		// Create list with a specific name to verify list.name variable
 		listName := fmt.Sprintf("Subscribers-%s", uuid.New().String()[:8])
@@ -298,7 +441,7 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		template, err := factory.CreateTemplate(workspace.ID,
 			testutil.WithTemplateName("System Vars Template"),
 			testutil.WithTemplateSubject(fmt.Sprintf("Newsletter - %s", uniqueID)),
-			testutil.WithTemplateEmailContent(`Hello {{ contact.first_name }}! <a href="{{ unsubscribe_url }}">Unsubscribe</a> | <a href="{{ notification_center_url }}">Manage Preferences</a>`))
+			testutil.WithTemplateEmailContent(`Hello {{ contact.first_name }}! <a href="https://shop.example.com/sale">Sale</a> <a href="{{ unsubscribe_url }}">Unsubscribe</a> | <a href="{{ notification_center_url }}">Manage Preferences</a>`))
 		require.NoError(t, err)
 		t.Log("Created template with system variables: unsubscribe_url, notification_center_url")
 
@@ -344,16 +487,21 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 
 		// Fetch email from Mailpit
 		t.Log("Fetching email from Mailpit...")
-		msg, err := waitForEmailByRecipient(t, contactEmail, 15*time.Second)
+		msg, err := testutil.WaitForMailpitMessageByRecipient(t, contactEmail, 15*time.Second)
 		require.NoError(t, err, "Should receive email in Mailpit")
 
 		t.Logf("Email subject: %s", msg.Subject)
 		t.Logf("Email HTML (first 500 chars): %s", truncateString(msg.HTML, 500))
 
 		// Assert system variables are rendered (not empty or raw Liquid)
-		// URLs are wrapped in encrypted /r/ tracking tokens
-		assert.Contains(t, msg.HTML, "/r/",
-			"system URLs should be rendered as encrypted tracking redirects")
+		// The unsubscribe and preferences links lead to the instance's own pages and are
+		// sent as written; the content link goes through the encrypted click redirect
+		assert.Regexp(t, `href="[^"]*/notification-center\?action=unsubscribe[^"]*"`, msg.HTML,
+			"the unsubscribe link should be a direct link to the notification center")
+		assert.Regexp(t, `href="[^"]*/notification-center\?email=[^"]*"`, msg.HTML,
+			"the preferences link should be a direct link to the notification center")
+		assert.Equal(t, 1, strings.Count(msg.HTML, "/r/"),
+			"only the content link should go through the click redirect")
 		// Tracking pixel should be present with encrypted /t/ path and table wrapper
 		assert.Contains(t, msg.HTML, "/t/",
 			"tracking pixel should use encrypted /t/ path")
@@ -390,7 +538,7 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		assert.Contains(t, clickParts[0], workspace.ID, "Click messageID should contain workspace ID")
 		assert.Equal(t, workspace.ID, clickParts[1], "Click workspaceID should match")
 		assert.NotEmpty(t, clickParts[2], "Click timestamp should not be empty")
-		assert.NotEmpty(t, clickParts[3], "Click destination URL should not be empty")
+		assert.Contains(t, clickParts[3], "https://shop.example.com/sale", "The click redirect should lead to the content link")
 		t.Logf("Decrypted click: mid=%s, wid=%s, ts=%s, url=%s", clickParts[0], clickParts[1], clickParts[2], clickParts[3])
 
 		// Verify contact variable still works alongside system variables
@@ -488,7 +636,7 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 
 		// Fetch email from Mailpit
 		t.Log("Fetching email from Mailpit...")
-		msg, err := waitForEmailByRecipient(t, contactEmail, 15*time.Second)
+		msg, err := testutil.WaitForMailpitMessageByRecipient(t, contactEmail, 15*time.Second)
 		require.NoError(t, err, "Should receive email in Mailpit")
 
 		t.Logf("Email HTML (first 500 chars): %s", truncateString(msg.HTML, 500))
@@ -515,43 +663,6 @@ func TestBroadcastLiquidTemplateSubstitution(t *testing.T) {
 		// Contact variable still renders alongside the workspace variables
 		assert.Contains(t, msg.HTML, "Hello Ada!", "Contact first_name should be rendered")
 	})
-}
-
-// waitForEmailByRecipient waits for an email to arrive for a specific recipient
-func waitForEmailByRecipient(t *testing.T, recipientEmail string, timeout time.Duration) (*testutil.MailpitMessage, error) {
-	deadline := time.Now().Add(timeout)
-	httpClient := &http.Client{Timeout: 5 * time.Second}
-	pollInterval := 500 * time.Millisecond
-
-	for time.Now().Before(deadline) {
-		resp, err := httpClient.Get("http://localhost:8025/api/v1/messages")
-		if err != nil {
-			t.Logf("Failed to connect to Mailpit: %v", err)
-			time.Sleep(pollInterval)
-			continue
-		}
-
-		var apiResp testutil.MailpitMessagesResponse
-		err = json.NewDecoder(resp.Body).Decode(&apiResp)
-		resp.Body.Close()
-
-		if err != nil {
-			t.Logf("Failed to decode Mailpit response: %v", err)
-			time.Sleep(pollInterval)
-			continue
-		}
-
-		for _, msg := range apiResp.Messages {
-			for _, to := range msg.To {
-				if strings.EqualFold(recipientEmail, to.Address) {
-					t.Logf("Found email for recipient: %s (message ID: %s)", recipientEmail, msg.ID)
-					return testutil.GetMailpitMessage(t, msg.ID)
-				}
-			}
-		}
-		time.Sleep(pollInterval)
-	}
-	return nil, fmt.Errorf("timeout waiting for email to %s after %v", recipientEmail, timeout)
 }
 
 // truncateString truncates a string to maxLen characters and adds "..." if truncated

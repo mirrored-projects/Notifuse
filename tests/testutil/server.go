@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/service"
 	"github.com/Notifuse/notifuse/internal/service/queue"
+	pkgDatabase "github.com/Notifuse/notifuse/pkg/database"
 	"github.com/Notifuse/notifuse/pkg/logger"
 )
 
@@ -23,6 +25,23 @@ type ServerManager struct {
 	isStarted bool
 	config    *config.Config
 	dbManager *DatabaseManager
+
+	// licenseErr is why the harness could not mint the licence the server runs under —
+	// almost always a build without -tags licdev. Held here rather than failing in
+	// NewServerManager, which has no error to return, and surfaced by every Start
+	// variant so the suite stops at setup with the tag to add instead of running on
+	// the free tier and failing deep inside a workspace or SSO test on a 402.
+	licenseErr error
+
+	// writeTimeout, when set, replaces the 30s WriteTimeout of the server Start builds.
+	// The application's own server sets none (app.go), so a request that legitimately
+	// runs longer, like a demo seed, needs it lifted to behave as it does there:
+	// otherwise the server cuts the connection and the client silently retries the GET.
+	writeTimeout time.Duration
+
+	// pendingSecurity holds the keys SetSecretKey gave, until the next start: the running
+	// server reads its configuration on every request.
+	pendingSecurity *config.SecurityConfig
 }
 
 // AppInterface defines the interface for the App (to avoid circular imports)
@@ -33,9 +52,16 @@ type AppInterface interface {
 	GetConfig() *config.Config
 	GetLogger() logger.Logger
 	GetMux() *http.ServeMux
+	// GetHandler is the mux wrapped in the audit middleware: serving it is
+	// what makes the integration tests record what production records.
+	GetHandler() http.Handler
 
 	// Repository getters for testing
 	GetUserRepository() domain.UserRepository
+	// GetDB is the system database; the audit tests assert its guard trigger.
+	GetDB() *sql.DB
+	// GetAuditLogService runs the retention purge on demand.
+	GetAuditLogService() *service.AuditLogService
 	GetWorkspaceRepository() domain.WorkspaceRepository
 	GetContactRepository() domain.ContactRepository
 	GetListRepository() domain.ListRepository
@@ -51,14 +77,35 @@ type AppInterface interface {
 	GetAuthService() interface{} // Returns *service.AuthService but defined as interface{} to avoid import cycle
 	GetTransactionalNotificationService() domain.TransactionalNotificationService
 	GetEmailQueueWorker() *queue.EmailQueueWorker
+	// GetEmailService lets a test build a second queue worker on the same database.
+	GetEmailService() domain.EmailServiceInterface
 	GetAutomationScheduler() *service.AutomationScheduler
 	GetTaskScheduler() *service.TaskScheduler
+	GetWebAnalyticsBuffer() *service.WebAnalyticsBuffer
+	GetDataRetentionService() *service.DataRetentionService
+	// GetOAuthService lets a test replace the metadata document fetcher.
+	GetOAuthService() *service.OAuthService
+	GetWebAnalyticsRepository() domain.WebAnalyticsRepository
+	GetCustomEventRepository() domain.CustomEventRepository
 }
+
+// TestSecretKey is the installation SECRET_KEY every test server runs with. It
+// encrypts workspace settings and derives the key that signs /api/tasks.execute,
+// so the client and the database seeder both have to agree with it.
+const TestSecretKey = "test-secret-key-for-integration-tests-only"
 
 // NewServerManager creates a new server manager for testing
 func NewServerManager(appFactory func(*config.Config) AppInterface, dbManager *DatabaseManager) *ServerManager {
-	// Create test JWT secret (32+ bytes for HS256)
-	jwtSecret := []byte("test-jwt-secret-key-for-integration-tests-only-32bytes")
+	// The keys an installation with SECRET_KEY=TestSecretKey runs with, the JWT secret
+	// included, so a token signed with any other key is refused as it would be there.
+	security, err := config.NewSecurityConfig(TestSecretKey, "SECRET_KEY")
+	if err != nil {
+		panic(fmt.Sprintf("TestSecretKey is refused: %v", err))
+	}
+
+	// The suite runs on an enterprise licence — see license.go for what it carries and
+	// why. A licence the binary does not trust is recorded and reported from Start.
+	licenseKey, licenseErr := DevLicenseKey()
 
 	// Create test configuration
 	// Use "development" to enable features like returning invitation tokens in responses
@@ -67,15 +114,13 @@ func NewServerManager(appFactory func(*config.Config) AppInterface, dbManager *D
 		RootEmail:   "test@example.com",
 		APIEndpoint: "",   // Empty to trigger direct task execution instead of HTTP callbacks
 		IsInstalled: true, // Mark as installed for tests
+		LicenseKey:  licenseKey,
 		Server: config.ServerConfig{
 			Host: "127.0.0.1",
 			Port: 0, // Use random available port
 		},
 		Database: *dbManager.GetConfig(),
-		Security: config.SecurityConfig{
-			SecretKey: "test-secret-key-for-integration-tests-only",
-			JWTSecret: jwtSecret,
-		},
+		Security: security,
 		SMTP: config.SMTPConfig{
 			Host:      "localhost",
 			Port:      1025,
@@ -85,8 +130,24 @@ func NewServerManager(appFactory func(*config.Config) AppInterface, dbManager *D
 		Broadcast: config.BroadcastConfig{
 			DefaultRateLimit: 6000, // 6000 per minute = 100 per second (no rate limiting for tests)
 		},
+		// The file storage suite's selfhost_s3 runs on localhost, a private address.
+		FileStorage: config.FileStorageConfig{AllowPrivateHosts: true},
 		TaskScheduler: config.TaskSchedulerConfig{
 			Enabled: false, // Disable task scheduler and autoExecuteImmediate to prevent background goroutines
+			// Production makes a send-now task wait so the broadcast commits first;
+			// every test broadcast would wait it out. A shorter margin keeps the
+			// tests in the order production runs (see TaskService.SetSendNowDelay
+			// for what an early pick costs).
+			SendNowDelay: time.Second,
+			// Every ExecutePendingTasks would otherwise give each test workspace a segment
+			// queue task, which holds the pass for close to a minute; the tests that need the
+			// restore call TaskRepository.RestorePermanentTasks themselves.
+			SkipPermanentTaskRestore: true,
+		},
+		// The demo seed generates 100 000 web-analytics sessions, minutes of writes
+		// that no test asserts on. The 400-day span is kept, only the density drops.
+		Demo: config.DemoConfig{
+			WebAnalyticsSessions: 2000,
 		},
 		AutomationScheduler: config.AutomationSchedulerConfig{
 			Delay:     0,                      // No delay for tests
@@ -101,9 +162,10 @@ func NewServerManager(appFactory func(*config.Config) AppInterface, dbManager *D
 	app := appFactory(cfg)
 
 	return &ServerManager{
-		app:       app,
-		config:    cfg,
-		dbManager: dbManager,
+		app:        app,
+		config:     cfg,
+		dbManager:  dbManager,
+		licenseErr: licenseErr,
 	}
 }
 
@@ -128,14 +190,26 @@ func NewServerManagerWithLiveScheduler(appFactory func(*config.Config) AppInterf
 	return sm
 }
 
+// initializeApp initializes the app with a connection manager of its own. The manager is
+// a process-wide singleton set up once: without a reset, every app after the first would
+// keep the closed system database of the first.
+func (sm *ServerManager) initializeApp() error {
+	pkgDatabase.ResetConnectionManager()
+	return sm.app.Initialize()
+}
+
 // Start starts the test server
 func (sm *ServerManager) Start() error {
 	if sm.isStarted {
 		return nil
 	}
+	if sm.licenseErr != nil {
+		return sm.licenseErr
+	}
+	sm.applyPendingSecretKey()
 
 	// Initialize the app
-	if err := sm.app.Initialize(); err != nil {
+	if err := sm.initializeApp(); err != nil {
 		return fmt.Errorf("failed to initialize app: %w", err)
 	}
 
@@ -152,10 +226,14 @@ func (sm *ServerManager) Start() error {
 	sm.url = fmt.Sprintf("http://%s:%d", sm.config.Server.Host, port)
 
 	// Create HTTP server
+	writeTimeout := 30 * time.Second
+	if sm.writeTimeout > 0 {
+		writeTimeout = sm.writeTimeout
+	}
 	sm.server = &http.Server{
-		Handler:      sm.app.GetMux(),
+		Handler:      sm.app.GetHandler(),
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		WriteTimeout: writeTimeout,
 	}
 
 	// Start server in background
@@ -193,6 +271,10 @@ func (sm *ServerManager) StartLive(ctx context.Context) error {
 	if sm.isStarted {
 		return nil
 	}
+	if sm.licenseErr != nil {
+		return sm.licenseErr
+	}
+	sm.applyPendingSecretKey()
 
 	// 1. Bind the listener first to know the port.
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:0", sm.config.Server.Host))
@@ -209,14 +291,14 @@ func (sm *ServerManager) StartLive(ctx context.Context) error {
 	sm.config.APIEndpoint = sm.url
 
 	// 3. Initialize app (reads APIEndpoint during InitServices).
-	if err := sm.app.Initialize(); err != nil {
+	if err := sm.initializeApp(); err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("failed to initialize app: %w", err)
 	}
 
 	// 4. Build HTTP server on the pre-bound listener.
 	sm.server = &http.Server{
-		Handler:      sm.app.GetMux(),
+		Handler:      sm.app.GetHandler(),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
@@ -273,6 +355,10 @@ func (sm *ServerManager) StartLiveDirect(ctx context.Context) error {
 	if sm.isStarted {
 		return nil
 	}
+	if sm.licenseErr != nil {
+		return sm.licenseErr
+	}
+	sm.applyPendingSecretKey()
 
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:0", sm.config.Server.Host))
 	if err != nil {
@@ -287,13 +373,13 @@ func (sm *ServerManager) StartLiveDirect(ctx context.Context) error {
 	sm.config.TaskScheduler.Enabled = true
 	sm.config.APIEndpoint = "http://127.0.0.1:1"
 
-	if err := sm.app.Initialize(); err != nil {
+	if err := sm.initializeApp(); err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("failed to initialize app: %w", err)
 	}
 
 	sm.server = &http.Server{
-		Handler:      sm.app.GetMux(),
+		Handler:      sm.app.GetHandler(),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
@@ -426,6 +512,31 @@ func (sm *ServerManager) WaitForReady(timeout time.Duration) error {
 		return fmt.Errorf("server not started")
 	}
 	return sm.waitForReady(timeout)
+}
+
+// SetSecretKey gives the server the keys an installation reads from SECRET_KEY=raw,
+// from its next start. The data factory and the seeder keep encrypting with
+// TestSecretKey.
+func (sm *ServerManager) SetSecretKey(raw string) error {
+	security, err := config.NewSecurityConfig(raw, "SECRET_KEY")
+	if err != nil {
+		return err
+	}
+	sm.pendingSecurity = &security
+	return nil
+}
+
+func (sm *ServerManager) applyPendingSecretKey() {
+	if sm.pendingSecurity != nil {
+		sm.config.Security = *sm.pendingSecurity
+		sm.pendingSecurity = nil
+	}
+}
+
+// SetWriteTimeout sets the WriteTimeout of the server the next Start builds; see
+// ServerManager.writeTimeout.
+func (sm *ServerManager) SetWriteTimeout(d time.Duration) {
+	sm.writeTimeout = d
 }
 
 // Restart stops and starts the server

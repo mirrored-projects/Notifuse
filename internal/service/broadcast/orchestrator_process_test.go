@@ -36,7 +36,7 @@ func setupTestEnvironment(t *testing.T) (
 
 	// Ensure mock message sender implements the correct interface
 	mockMessageSender.EXPECT().
-		SendToRecipient(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		SendToRecipient(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil).
 		AnyTimes()
 
@@ -154,11 +154,9 @@ func TestProcess_HappyPath(t *testing.T) {
 		Return(0, nil).
 		Times(1)
 
-	// Expect UpdateBroadcast to be called when marking broadcast as processed (no recipients)
-	mockBroadcastRepository.EXPECT().
-		UpdateBroadcast(gomock.Any(), gomock.Any()).
-		Return(nil).
-		Times(1)
+	// The broadcast is marked processed on its locked row (no recipients)
+	expectFinalWrite(mockBroadcastRepository, "workspace-123", createMockBroadcast(broadcastID, []string{"template-1"}),
+		func(context.Context, *domain.Broadcast) error { return nil })
 
 	config := createTestConfig()
 	orchestrator := broadcast.NewBroadcastOrchestrator(
@@ -529,11 +527,9 @@ func TestProcess_ZeroRecipients(t *testing.T) {
 		Return(0, nil).
 		Times(1)
 
-	// Expect UpdateBroadcast to be called when marking broadcast as sent (no recipients)
-	mockBroadcastRepository.EXPECT().
-		UpdateBroadcast(gomock.Any(), gomock.Any()).
-		Return(nil).
-		Times(1)
+	// The broadcast is marked processed on its locked row (no recipients)
+	expectFinalWrite(mockBroadcastRepository, "workspace-123", createMockBroadcast(broadcastID, []string{"template-1"}),
+		func(context.Context, *domain.Broadcast) error { return nil })
 
 	config := createTestConfig()
 	orchestrator := broadcast.NewBroadcastOrchestrator(
@@ -698,14 +694,15 @@ func TestProcess_LastRetryError(t *testing.T) {
 	}
 	mockWorkspaceRepo.EXPECT().GetByID(gomock.Any(), "workspace-123").Return(mockWorkspace, nil).AnyTimes()
 
-	// Create a task with RetryCount = MaxRetries-1 (last retry)
+	// Create a task on its last attempt: MarkAsFailedTx retries while
+	// RetryCount < MaxRetries, so the run that starts at MaxRetries is the last
 	broadcastID := "broadcast-123"
 	task := &domain.Task{
 		ID:          "task-123",
 		WorkspaceID: "workspace-123",
 		Type:        "send_broadcast",
 		Status:      domain.TaskStatusRunning,
-		RetryCount:  2, // Last retry (MaxRetries-1)
+		RetryCount:  3,
 		MaxRetries:  3,
 		BroadcastID: &broadcastID,
 		State: &domain.TaskState{
@@ -730,14 +727,20 @@ func TestProcess_LastRetryError(t *testing.T) {
 		Return(0, expectedErr).
 		Times(1)
 
-	// Mock broadcast update to verify broadcast is marked as failed
+	// The finalizer reads the task back before marking the broadcast failed
+	mockTaskRepo.EXPECT().
+		Get(gomock.Any(), "workspace-123", "task-123").
+		Return(&domain.Task{ID: "task-123", RetryCount: 3, MaxRetries: 3}, nil).
+		Times(1)
+
+	// Mock the finalizer's status write to verify broadcast is marked as failed
 	updatedBroadcast := gomock.AssignableToTypeOf(&domain.Broadcast{})
 	mockBroadcastRepository.EXPECT().
-		UpdateBroadcast(gomock.Any(), updatedBroadcast).
-		DoAndReturn(func(_ context.Context, broadcast *domain.Broadcast) error {
+		UpdateBroadcastStatusUnless(gomock.Any(), updatedBroadcast, gomock.Any()).
+		DoAndReturn(func(_ context.Context, broadcast *domain.Broadcast, _ []domain.BroadcastStatus) (bool, error) {
 			// Verify the broadcast is marked as failed
 			assert.Equal(t, domain.BroadcastStatusFailed, broadcast.Status)
-			return nil
+			return true, nil
 		}).
 		Times(1)
 

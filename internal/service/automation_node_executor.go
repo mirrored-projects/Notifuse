@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/pkg/logger"
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
+	"github.com/Notifuse/notifuse/pkg/safehttpclient"
 	"github.com/google/uuid"
 )
 
@@ -244,21 +246,24 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		return nil, fmt.Errorf("failed to get template: %w", err)
 	}
 
-	// 4b. Check subscription status for marketing/blog emails
+	// 4b. Check subscription status for marketing/blog emails. Contacts with no row on the
+	// list are emailed by design, and so are contacts removed from it. A removal ends
+	// membership but not the opt-out, bounce or complaint on the row, so the row is read
+	// whether or not the contact was removed.
 	if isSubscriptionSensitiveCategory(template.Category) && params.Automation.ListID != "" {
-		contactList, clErr := e.contactListRepo.GetContactListByIDs(
+		contactList, clErr := e.contactListRepo.GetContactListIncludingRemoved(
 			ctx,
 			params.WorkspaceID,
 			params.ContactData.Email,
 			params.Automation.ListID,
 		)
 		if clErr != nil {
-			// "Not found" means contact is not in list — proceed with sending
+			// "Not found" means the contact has no row on the list — proceed with sending
 			if _, ok := clErr.(*domain.ErrContactListNotFound); !ok {
 				return nil, fmt.Errorf("failed to check contact subscription status: %w", clErr)
 			}
 		} else {
-			// Contact found in list — check status
+			// Contact has a row on the list, removed or not — check status
 			switch contactList.Status {
 			case domain.ContactListStatusUnsubscribed,
 				domain.ContactListStatusBounced,
@@ -293,19 +298,8 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 	// 5. Generate message ID
 	messageID := fmt.Sprintf("%s_%s", params.WorkspaceID, uuid.New().String())
 
-	// 6. Setup tracking settings — custom endpoint if set, else the API endpoint.
-	endpoint := workspace.Settings.ResolveEndpoint(e.apiEndpoint)
-
-	trackingSettings := notifuse_mjml.TrackingSettings{
-		Endpoint:       endpoint,
-		EnableTracking: workspace.Settings.EmailTrackingEnabled,
-		UTMSource:      "automation",
-		UTMMedium:      "email",
-		UTMCampaign:    params.Automation.Name,
-		UTMContent:     config.TemplateID,
-		WorkspaceID:    params.WorkspaceID,
-		MessageID:      messageID,
-	}
+	// 6. Setup tracking settings, including this contact's web analytics identity
+	trackingSettings, trackingDecision := e.buildTrackingSettings(params, workspace, config.TemplateID, messageID)
 
 	// 7. Build template data using shared domain.BuildTemplateData
 	var listID, listName string
@@ -318,6 +312,18 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		listName = list.Name
 	}
 
+	providedData := domain.MapOfAny{
+		"automation_id":   params.Automation.ID,
+		"automation_name": params.Automation.Name,
+	}
+	// The event that started this journey, which the enrolment stored (see
+	// schema.AutomationEnrollContactWithTriggerFunction): a custom event's properties, the
+	// list or segment the contact joined, the link clicked. A journey that started before
+	// 44.0 has none, and {{ trigger_event }} is then simply absent.
+	if trigger, ok := triggerEventFromContext(params.Contact); ok {
+		providedData["trigger_event"] = trigger
+	}
+
 	templateData, err := domain.BuildTemplateData(domain.TemplateDataRequest{
 		WorkspaceID:         params.WorkspaceID,
 		WorkspaceSecretKey:  workspace.Settings.SecretKey,
@@ -325,10 +331,8 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		ContactWithList:     domain.ContactWithList{Contact: params.ContactData, ListID: listID, ListName: listName},
 		MessageID:           messageID,
 		TrackingSettings:    trackingSettings,
-		ProvidedData: domain.MapOfAny{
-			"automation_id":   params.Automation.ID,
-			"automation_name": params.Automation.Name,
-		},
+		ProvidedData:        providedData,
+		WebVersion:          true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to build template data: %w", err)
@@ -339,7 +343,8 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 	if params.ContactData.Language != nil && !params.ContactData.Language.IsNull {
 		contactLang = params.ContactData.Language.String
 	}
-	emailContent := template.ResolveEmailContent(contactLang, workspace.Settings.DefaultLanguage)
+	renderedLanguage := template.ResolvedLanguage(contactLang, workspace.Settings.DefaultLanguage)
+	emailContent := template.EmailContentForLanguage(renderedLanguage)
 
 	// 9. Compile template
 	compileReq := notifuse_mjml.CompileTemplateRequest{
@@ -362,6 +367,15 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		return nil, fmt.Errorf("%s", errMsg)
 	}
 	htmlContent := *compiledTemplate.HTML
+	if compiledTemplate.TextError != "" {
+		e.logger.WithFields(map[string]interface{}{
+			"automation_id":    params.Automation.ID,
+			"workspace_id":     params.WorkspaceID,
+			"template_id":      template.ID,
+			"template_version": template.Version,
+			"error":            compiledTemplate.TextError,
+		}).Warn("Custom text version could not be used, sending the automatic one")
+	}
 
 	// 10. Process subject line through Liquid templating
 	subject, err := notifuse_mjml.ProcessLiquidTemplate(
@@ -388,7 +402,16 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		contactAutomationID = &id
 	}
 
-	// 12. Create queue entry
+	// 12. Create queue entry.
+	//
+	// Note what this stores: htmlContent carries this contact's nf_id on every
+	// allowed link, and Payload is persisted as JSONB in the workspace's
+	// email_queue table. The row is deleted once the entry is sent (MarkAsSent)
+	// and once the worker gives up on it, but for as long as it waits — a backed
+	// up queue, or a source paused mid-send, whose entries keep status 'paused'
+	// until they are resumed or deleted — a credential that stays valid for
+	// domain.WebIdentifyTokenTTL sits in the database. Only the TrackingSettings
+	// struct itself stays out of storage; the HTML it produced does not.
 	entry := &domain.EmailQueueEntry{
 		ID:            uuid.New().String(),
 		Status:        domain.EmailQueueStatusPending,
@@ -405,8 +428,19 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 			FromName:            sender.Name,
 			Subject:             subject,
 			HTMLContent:         htmlContent,
+			TextContent:         compiledTemplate.CustomText(),
 			RateLimitPerMinute:  emailProvider.RateLimitPerMinute,
 			ContactAutomationID: contactAutomationID,
+			// The list this email is sent for, as broadcasts set it. The worker stores
+			// it as message_history.list_id, which the complaint/bounce trigger needs
+			// to record the contact's status on the list.
+			ListID: listID,
+			// The version and data it was rendered from, as broadcasts record them: the
+			// worker stores both in message_history, where the web version and the
+			// console's message preview render the email again from them.
+			TemplateVersion:  int(template.Version),
+			TemplateData:     templateData,
+			RenderedLanguage: &renderedLanguage,
 			EmailOptions: domain.EmailOptions{
 				ReplyTo: emailContent.ReplyTo,
 			},
@@ -415,6 +449,7 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 		CreatedAt:   time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
 	}
+	entry.Payload.OpensTracked, entry.Payload.ClicksTracked = trackingDecision.TrackedFlags()
 
 	// 13. Add List-Unsubscribe header for RFC-8058 compliance
 	if url, ok := templateData["oneclick_unsubscribe_url"].(string); ok && url != "" {
@@ -444,6 +479,84 @@ func (e *EmailNodeExecutor) Execute(ctx context.Context, params NodeExecutionPar
 			"queued":      true,
 		}),
 	}, nil
+}
+
+// buildTrackingSettings assembles the settings one automation email is compiled
+// with: the endpoint its links are rewritten against, the automation's UTM
+// tagging, and the web analytics identity minted for THIS contact — one
+// enrolment, one recipient, one token. Callers must have validated
+// params.ContactData and params.Automation, as Execute does.
+//
+// The identity gate is the feature being on AND at least one declared
+// destination. An empty allowlist is not "no opinion": the workspace-level
+// reading of the same list, WebAnalyticsSettings.MatchesAllowedDomain, answers
+// true for every hostname when it is empty, so a workspace that enabled web
+// analytics without naming a domain must mint nothing here rather than inherit
+// that fail-open. The per-link host match runs later, in TrackLinks, against
+// these same hosts. The token is also withheld from a contact whose click
+// consent does not allow tracking: it identifies them on the site.
+//
+// Opens and clicks follow the workspace policy and the contact's consent; the
+// decision is returned so the queue entry records what the email tracks.
+//
+// Splitting this out of Execute is what makes that gate testable: with the
+// emptiness check gone, a token is minted but applyIdentityParam still writes
+// nothing, because it returns early on an empty host list too. The compiled HTML
+// therefore looks identical either way — what changed is that these settings now
+// carry a live per-contact credential into the compiler, held out of the email's
+// links by that one downstream check alone.
+func (e *EmailNodeExecutor) buildTrackingSettings(
+	params NodeExecutionParams,
+	workspace *domain.Workspace,
+	templateID string,
+	messageID string,
+) (notifuse_mjml.TrackingSettings, domain.EmailTrackingDecision) {
+	decision := domain.ResolveEmailTracking(workspace.Settings.TrackingPolicy(), params.ContactData, "")
+
+	var identifyToken string
+	var identifyAllowedHosts []string
+	if wa := workspace.Settings.WebAnalytics; decision.Identify && wa.CanIdentifyFromEmailLinks() {
+		token, err := domain.BuildWebIdentifyToken(
+			params.ContactData.Email,
+			workspace.Settings.SecretKey,
+			domain.WebIdentifyTokenTTL,
+			time.Now().UTC(),
+		)
+		if err != nil {
+			// Identity is an analytics enrichment on top of the send; the send is
+			// the legitimate work. A token that cannot be built costs the visit its
+			// attribution, never the automation's email.
+			e.logger.WithFields(map[string]interface{}{
+				"error":         err.Error(),
+				"workspace_id":  params.WorkspaceID,
+				"automation_id": params.Automation.ID,
+				"message_id":    messageID,
+			}).Error("Failed to mint the web analytics identity token, sending without it")
+		} else {
+			identifyToken = token
+			identifyAllowedHosts = wa.AllowedDomains
+		}
+	}
+
+	settings := notifuse_mjml.TrackingSettings{
+		// Custom endpoint if set, else the API endpoint.
+		Endpoint:    workspace.Settings.ResolveEndpoint(e.apiEndpoint),
+		UTMSource:   "automation",
+		UTMMedium:   "email",
+		UTMCampaign: params.Automation.Name,
+		UTMContent:  templateID,
+		WorkspaceID: params.WorkspaceID,
+		MessageID:   messageID,
+		// Request-scoped, and both json:"-": the credential reaches the compiler
+		// without ever reaching a stored tracking_settings row. That says nothing
+		// about the HTML the compiler returns, which Execute does persist — see
+		// the queue entry it builds.
+		IdentifyToken:        identifyToken,
+		IdentifyAllowedHosts: identifyAllowedHosts,
+		SigningKey:           domain.TrackingSigningKey(workspace.Settings.SecretKey),
+	}
+	decision.Apply(&settings)
+	return settings, decision
 }
 
 // parseEmailNodeConfig parses email node configuration from map
@@ -544,10 +657,14 @@ func (e *BranchNodeExecutor) Execute(ctx context.Context, params NodeExecutionPa
 	}, nil
 }
 
-// evaluateConditionsWithDB uses QueryBuilder to check if contact matches conditions
+// evaluateConditionsWithDB uses QueryBuilder to check if contact matches conditions.
+//
+// A custom JSON value that cannot be converted reads as missing (BuildDefensiveSQL), as in
+// trigger conditions: raising would only burn the journey's retries on a value that will not
+// change by itself.
 func (e *BranchNodeExecutor) evaluateConditionsWithDB(ctx context.Context, db *sql.DB, email string, conditions *domain.TreeNode) (bool, error) {
 	// Build SQL using QueryBuilder (same as segments/triggers)
-	sqlStr, args, err := e.queryBuilder.BuildSQL(conditions)
+	sqlStr, args, err := e.queryBuilder.BuildDefensiveSQL(conditions)
 	if err != nil {
 		return false, err
 	}
@@ -667,9 +784,10 @@ func (e *FilterNodeExecutor) Execute(ctx context.Context, params NodeExecutionPa
 	}, nil
 }
 
-// evaluateConditionsWithDB uses QueryBuilder to check if contact matches conditions
+// evaluateConditionsWithDB uses QueryBuilder to check if contact matches conditions, a custom
+// JSON value that cannot be converted reading as missing (see BranchNodeExecutor's).
 func (e *FilterNodeExecutor) evaluateConditionsWithDB(ctx context.Context, db *sql.DB, email string, conditions *domain.TreeNode) (bool, error) {
-	sqlStr, args, err := e.queryBuilder.BuildSQL(conditions)
+	sqlStr, args, err := e.queryBuilder.BuildDefensiveSQL(conditions)
 	if err != nil {
 		return false, err
 	}
@@ -735,27 +853,31 @@ func (e *AddToListNodeExecutor) Execute(ctx context.Context, params NodeExecutio
 		UpdatedAt: now,
 	}
 
+	// A contact already in the list is updated in place, and an unsubscribed, bounced or
+	// complained one is left as it is, all without an error: an error is a write that did not
+	// happen. Failing the step keeps the journey on it, and the executor retries it. An
+	// automation never re-subscribes a contact who opted out.
 	err = e.contactListRepo.AddContactToList(ctx, params.WorkspaceID, contactList)
 	if err != nil {
-		// Log but don't fail - contact might already be in list
-		return &NodeExecutionResult{
-			NextNodeID: params.Node.NextNodeID,
-			Status:     domain.ContactAutomationStatusActive,
-			Output: buildNodeOutput(domain.NodeTypeAddToList, map[string]interface{}{
-				"list_id": config.ListID,
-				"status":  config.Status,
-				"error":   err.Error(),
-			}),
-		}, nil
+		return nil, fmt.Errorf("failed to add contact to list %s: %w", config.ListID, err)
+	}
+
+	output := map[string]interface{}{
+		"list_id": config.ListID,
+		"status":  config.Status,
+	}
+	// Read back, so the run shows a contact the node left opted out rather than the status
+	// it asked for. Best effort: the write is done, and a failed read must not replay it.
+	stored, readErr := e.contactListRepo.GetContactListIncludingRemoved(ctx, params.WorkspaceID, contactList.Email, config.ListID)
+	if readErr == nil && stored != nil && domain.IsOptOutContactListStatus(stored.Status) {
+		output["status"] = string(stored.Status)
+		output["skipped"] = "opted_out"
 	}
 
 	return &NodeExecutionResult{
 		NextNodeID: params.Node.NextNodeID,
 		Status:     domain.ContactAutomationStatusActive,
-		Output: buildNodeOutput(domain.NodeTypeAddToList, map[string]interface{}{
-			"list_id": config.ListID,
-			"status":  config.Status,
-		}),
+		Output:     buildNodeOutput(domain.NodeTypeAddToList, output),
 	}, nil
 }
 
@@ -805,13 +927,18 @@ func (e *RemoveFromListNodeExecutor) Execute(ctx context.Context, params NodeExe
 	// Remove contact from list
 	err = e.contactListRepo.RemoveContactFromList(ctx, params.WorkspaceID, params.Contact.ContactEmail, config.ListID)
 	if err != nil {
-		// Log but don't fail - contact might not be in list
+		// A contact that was never in the list is already where this step wants it.
+		var notFound *domain.ErrContactListNotFound
+		if !errors.As(err, &notFound) {
+			// Any other error is a removal that did not happen: fail the step so it is retried.
+			return nil, fmt.Errorf("failed to remove contact from list %s: %w", config.ListID, err)
+		}
 		return &NodeExecutionResult{
 			NextNodeID: params.Node.NextNodeID,
 			Status:     domain.ContactAutomationStatusActive,
 			Output: buildNodeOutput(domain.NodeTypeRemoveFromList, map[string]interface{}{
-				"list_id": config.ListID,
-				"error":   err.Error(),
+				"list_id":     config.ListID,
+				"not_in_list": true,
 			}),
 		}, nil
 	}
@@ -1031,16 +1158,37 @@ func parseABTestNodeConfig(config map[string]interface{}) (*domain.ABTestNodeCon
 	return &c, nil
 }
 
-// WebhookNodeExecutor executes webhook nodes
+// WebhookNodeExecutor executes webhook nodes.
+//
+// The URL is whatever a member holding automations:write typed, and up to 10 KB
+// of the response is stored on the node execution, where automations read
+// returns it. The client therefore decides where a node may connect: app wiring
+// passes the SSRF-safe one, which refuses private, loopback, link-local and
+// reserved addresses on the first hop and on every redirect, unless the
+// deployment opts out with WEBHOOK_DELIVERY_ALLOW_PRIVATE_HOSTS.
 type WebhookNodeExecutor struct {
 	httpClient *http.Client
 	logger     logger.Logger
+	// timeout bounds each call; zero means WebhookNodeTimeout. Tests set it shorter.
+	timeout time.Duration
 }
 
-// NewWebhookNodeExecutor creates a new webhook node executor
-func NewWebhookNodeExecutor(log logger.Logger) *WebhookNodeExecutor {
+// WebhookNodeTimeout is how long a webhook node waits for its endpoint. A normal stop lets the
+// node under way finish for automationShutdownDrain, which must exceed it: a call cut by the
+// drain leaves the journey on the node, and the endpoint is posted to again after the restart.
+const WebhookNodeTimeout = 30 * time.Second
+
+// NewWebhookNodeExecutor creates a webhook node executor that sends with
+// httpClient. A nil client gets the SSRF-safe one, with WebhookNodeTimeout,
+// rather than an unguarded default: a caller that forgets to wire a client must
+// fail closed.
+func NewWebhookNodeExecutor(log logger.Logger, httpClient *http.Client) *WebhookNodeExecutor {
+	if httpClient == nil {
+		httpClient = safehttpclient.New()
+		httpClient.Timeout = WebhookNodeTimeout
+	}
 	return &WebhookNodeExecutor{
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: httpClient,
 		logger:     log,
 	}
 }
@@ -1066,7 +1214,13 @@ func (e *WebhookNodeExecutor) Execute(ctx context.Context, params NodeExecutionP
 		return nil, fmt.Errorf("failed to marshal webhook payload: %w", err)
 	}
 
-	// 3. Create HTTP request
+	// 3. Create HTTP request, bounded by the node's own timeout whatever the client's
+	timeout := e.timeout
+	if timeout <= 0 {
+		timeout = WebhookNodeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, config.URL, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create webhook request: %w", err)
@@ -1081,6 +1235,13 @@ func (e *WebhookNodeExecutor) Execute(ctx context.Context, params NodeExecutionP
 	// 4. Make HTTP POST request
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
+		// The guard refused the address, on the first hop or on a redirect from it,
+		// so the message cannot assume the configured URL itself resolved privately.
+		// It names the opt-out because the likeliest cause after an upgrade is a
+		// deployment that deliberately posts to its own network.
+		if errors.Is(err, safehttpclient.ErrPrivateIP) {
+			return nil, fmt.Errorf("webhook request refused: %s, or a redirect from it, leads to a private or reserved address, which webhook nodes do not connect to; set WEBHOOK_DELIVERY_ALLOW_PRIVATE_HOSTS=true to deliver to your own network: %w", config.URL, err)
+		}
 		return nil, fmt.Errorf("webhook request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -1093,7 +1254,9 @@ func (e *WebhookNodeExecutor) Execute(ctx context.Context, params NodeExecutionP
 
 	// 5. Handle response status
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		// 4xx - client error, fail immediately (won't be fixed by retry)
+		// 4xx - client error. Retried on the executor's backoff like any other node
+		// error (handleError has no non-retryable class) until the journey's
+		// retries run out.
 		return nil, fmt.Errorf("webhook returned client error: %d %s", resp.StatusCode, string(bodyBytes))
 	}
 	if resp.StatusCode >= 500 {
@@ -1167,4 +1330,17 @@ func parseWebhookNodeConfig(config map[string]interface{}) (*domain.WebhookNodeC
 	}
 
 	return &c, nil
+}
+
+// triggerEventFromContext returns the trigger event stored in a journey's context, if any.
+// Only an object counts: the enrolment writes one or nothing, so anything else is not ours.
+func triggerEventFromContext(contact *domain.ContactAutomation) (map[string]interface{}, bool) {
+	if contact == nil || contact.Context == nil {
+		return nil, false
+	}
+	trigger, ok := contact.Context["trigger"].(map[string]interface{})
+	if !ok || len(trigger) == 0 {
+		return nil, false
+	}
+	return trigger, true
 }

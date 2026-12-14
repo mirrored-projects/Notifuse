@@ -1,6 +1,8 @@
 import React, { useRef, useEffect, useState } from 'react'
+import { i18n } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
-import type { MJMLComponentType, EmailBlock, MJRawAttributes } from '../types'
+import type { MJMLComponentType, EmailBlock, MJRawAttributes, MergedBlockAttributes } from '../types'
 import {
   BaseEmailBlock,
   type OnUpdateAttributesFunction,
@@ -8,53 +10,85 @@ import {
 } from './BaseEmailBlock'
 import { MJML_COMPONENT_DEFAULTS } from '../mjml-defaults'
 import { EmailBlockClass } from '../EmailBlockClass'
-import InputLayout from '../ui/InputLayout'
-import StringPopoverInput from '../ui/StringPopoverInput'
 import CodeDrawerInput from '../ui/CodeDrawerInput'
-import PanelLayout from '../panels/PanelLayout'
 import CodePreview from '../ui/CodePreview'
+import { SettingsSection } from '../ui/fields/SettingsSections'
+import { AdvancedSection } from './AdvancedSection'
+import { panelFields } from './panelFields'
+import { fontStylesheetUrl } from '../../../utils/safeHtml'
+
+const escapeHtmlAttribute = (value: string): string =>
+  value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+
+/**
+ * The height of the frame's content, measured with the frame collapsed: read at
+ * the frame's current height, content sized on its viewport (`html, body { height:
+ * 100% }`, a common email reset, or `vh` units) would measure that height, so the
+ * frame could never shrink and would grow with each measurement. Its parent holds
+ * its height meanwhile, so nothing around it moves or scrolls; all of it happens
+ * in one task, so nothing is painted collapsed.
+ */
+const measureContentHeight = (iframe: HTMLIFrameElement, doc: Document): number => {
+  const parent = iframe.parentElement
+  const { height, minHeight } = iframe.style
+  const parentMinHeight = parent?.style.minHeight ?? ''
+  try {
+    if (parent) parent.style.minHeight = `${parent.offsetHeight}px`
+    iframe.style.height = '0px'
+    iframe.style.minHeight = '0px'
+    const { body, documentElement: root } = doc
+    // The root element also counts margins that collapse through a body that a
+    // template's styles left without padding
+    return Math.max(
+      body.scrollHeight,
+      body.offsetHeight,
+      body.clientHeight,
+      root.scrollHeight,
+      root.offsetHeight
+    )
+  } finally {
+    iframe.style.height = height
+    iframe.style.minHeight = minHeight
+    if (parent) parent.style.minHeight = parentMinHeight
+  }
+}
 
 /**
  * Iframe component with sandbox security and auto-height adjustment
  *
  * Security Features:
- * - Uses iframe sandbox with "allow-same-origin" to prevent script execution
- * - Removes direct DOM access from the parent document
+ * - Uses iframe sandbox with "allow-same-origin" only: no script, no new window
+ * - Inert: no click or key reaches the frame, or a frame within it, so no link in
+ *   the HTML is followed, whatever key is held
  * - Isolates the HTML content in a separate browsing context
  *
  * Auto-Height Features:
  * - Dynamically adjusts iframe height based on content
- * - Uses multiple measurement techniques for cross-browser compatibility
- * - Provides smooth transitions with CSS animations
+ * - Measures again when the frame's width changes or its fonts arrive
  * - Includes fallback height for error scenarios
  *
  * @param htmlContent - The raw HTML content to render safely
  * @param className - Optional CSS class for styling
- * @param style - Optional inline styles for the iframe
  * @param emailTree - The email template tree to extract mj-style and mj-font content
  */
- 
 const SandboxedIframe: React.FC<{
   htmlContent: string
   className?: string
-  style?: React.CSSProperties
   emailTree?: EmailBlock
-}> = ({ htmlContent, className, style, emailTree }) => {
+}> = ({ htmlContent, className, emailTree }) => {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [iframeHeight, setIframeHeight] = useState<number>(100)
 
-  // Extract mj-font imports from email tree
-  const extractFontImports = (): string => {
+  // Stylesheet links for the mj-font blocks of the email tree, as the email has them
+  const extractFontLinks = (): string => {
     if (!emailTree) return ''
 
     const fontBlocks = EmailBlockClass.findAllBlocksByType(emailTree, 'mj-font')
     return fontBlocks
       .map((fontBlock) => {
         const attrs = fontBlock.attributes as { name?: string; href?: string }
-        if (attrs?.name && attrs?.href) {
-          return `@import url('${attrs.href}');`
-        }
-        return ''
+        const href = attrs?.name ? fontStylesheetUrl(attrs.href) : null
+        return href ? `<link rel="stylesheet" href="${escapeHtmlAttribute(href)}">` : ''
       })
       .filter(Boolean)
       .join('\n')
@@ -74,7 +108,7 @@ const SandboxedIframe: React.FC<{
       .join('\n\n')
   }
 
-  const fontImports = extractFontImports()
+  const fontLinks = extractFontLinks()
   const customStyles = extractCustomStyles()
 
   // Create the HTML document content with injected styles and fonts
@@ -83,6 +117,10 @@ const SandboxedIframe: React.FC<{
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- The iframe's referrerPolicy covers only its own navigation, not the fonts
+         and images its document loads -->
+    <meta name="referrer" content="no-referrer">
+    ${fontLinks}
     <style>
       /* CSS Reset - Remove default browser styles */
       * {
@@ -102,10 +140,16 @@ const SandboxedIframe: React.FC<{
         border: 0;
         outline: 0;
         background: transparent !important;
+        /* The frame is sized to its content and takes no input: a scrollbar could not
+           be used, and would take room from the content, all of it while the frame
+           is measured collapsed, so the content would wrap narrower than shown.
+           !important, over a template's own scrollbar-width. */
+        scrollbar-width: none !important;
       }
-      
-      /* Font imports from mj-font blocks */
-      ${fontImports}
+
+      html::-webkit-scrollbar, body::-webkit-scrollbar {
+        display: none !important;
+      }
       
       /* Base iframe styles */
       body {
@@ -132,8 +176,10 @@ const SandboxedIframe: React.FC<{
         font-family: 'Monaco', 'Consolas', monospace;
         font-size: 12px;
       }
-      
-      /* Custom styles from mj-style blocks */
+    </style>
+    <style>
+      /* Custom styles from mj-style blocks, in an element of their own as in the
+         email, so that an @import at their top applies */
       ${customStyles}
     </style>
   </head>
@@ -146,7 +192,7 @@ const SandboxedIframe: React.FC<{
     const iframe = iframeRef.current
     if (!iframe) return
 
-    let adjustTimeout: number
+    let adjustTimeout: number | undefined
 
     const adjustHeight = () => {
       // Debounce multiple calls
@@ -156,18 +202,12 @@ const SandboxedIframe: React.FC<{
           const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document
           if (!iframeDoc) return
 
-          const body = iframeDoc.body
+          if (iframeDoc.body) {
+            const height = measureContentHeight(iframe, iframeDoc)
 
-          if (body) {
-            // Use only body measurements for more accurate content height
-            const height = Math.max(body.scrollHeight, body.offsetHeight, body.clientHeight)
-
-            // Add minimal padding - the body already includes the 10px padding from CSS
+            // 10px of room below the content, on top of the body's own padding
             const finalHeight = Math.max(height + 10, 100)
 
-            // console.log(
-            //   `SandboxedIframe - Body height: ${height}px, Final height: ${finalHeight}px`
-            // )
             setIframeHeight(finalHeight)
           }
         } catch (error) {
@@ -177,16 +217,37 @@ const SandboxedIframe: React.FC<{
       }, 50) // 50ms debounce
     }
 
-    // Set up height adjustment after iframe loads
-    iframe.onload = adjustHeight
+    // Fonts can arrive after the frame's load and change the content's height.
+    // Each load brings a new document, so the listener moves to its fonts.
+    let fonts: FontFaceSet | undefined
+    const handleLoad = () => {
+      fonts?.removeEventListener('loadingdone', adjustHeight)
+      fonts = iframe.contentDocument?.fonts
+      fonts?.addEventListener('loadingdone', adjustHeight)
+      adjustHeight()
+    }
+    iframe.addEventListener('load', handleLoad)
+    // The frame may have loaded before this effect ran
+    handleLoad()
 
-    // Single fallback adjustment
-    const fallbackTimeout = setTimeout(adjustHeight, 200)
+    // A change of the frame's width, such as its column's, rewraps the content.
+    // A height change is the canvas's own: measuring again on it would grow the
+    // frame on each measurement for content sized on the frame's viewport.
+    let measuredWidth: number | undefined
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width
+      if (width === undefined || width === measuredWidth) return
+      measuredWidth = width
+      adjustHeight()
+    })
+    observer.observe(iframe)
 
     // Cleanup function
     return () => {
+      observer.disconnect()
+      iframe.removeEventListener('load', handleLoad)
+      fonts?.removeEventListener('loadingdone', adjustHeight)
       clearTimeout(adjustTimeout)
-      clearTimeout(fallbackTimeout)
     }
   }, [fullHtmlContent])
 
@@ -203,11 +264,14 @@ const SandboxedIframe: React.FC<{
         background: 'transparent',
         backgroundColor: 'transparent', // more explicit for cross-browser compatibility
         // transition: 'height 0.2s ease',
-        display: 'block',
-        ...style
+        display: 'block'
       }}
       className={className}
-      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      // No script and no new window. Same origin only, for the canvas to size the frame.
+      sandbox="allow-same-origin"
+      // React 18's typings predate `inert`, and a boolean `true` is dropped with a
+      // DOM warning, so it is spread as the empty string.
+      {...({ inert: '' } as unknown as { inert?: string })}
       title="Raw HTML Content Preview"
       loading="lazy"
       referrerPolicy="no-referrer"
@@ -217,68 +281,54 @@ const SandboxedIframe: React.FC<{
 
 // Functional component for settings panel with i18n support
 interface MjRawSettingsPanelProps {
+  blockId: string
   currentAttributes: MJRawAttributes
+  blockDefaults: MergedBlockAttributes
   htmlContent: string
   onUpdate: OnUpdateAttributesFunction
 }
 
 const MjRawSettingsPanel: React.FC<MjRawSettingsPanelProps> = ({
+  blockId,
   currentAttributes,
+  blockDefaults,
   htmlContent,
   onUpdate
 }) => {
   const { t } = useLingui()
+  const f = panelFields(blockId, currentAttributes as Record<string, unknown>, blockDefaults as Record<string, unknown>, onUpdate)
   const hasContent = htmlContent.trim().length > 0
 
-  const handleContentChange = (content: string | undefined) => {
-    onUpdate({ content })
-  }
-
-  const handleCssClassChange = (cssClass: string | undefined) => {
-    onUpdate({ cssClass })
-  }
-
   return (
-    <PanelLayout title={t`Raw HTML Block`}>
-      <div className="space-y-4">
-        {/* HTML Content */}
-        <InputLayout
-          label={t`HTML Content`}
-          help={t`Enter custom HTML code. When placed in mj-head, use for CSS styles, meta tags, or head elements. When placed in mj-body, use for body-level HTML structures, tracking pixels, or template logic.`}
-          layout="vertical"
-        >
-          <div className="flex flex-col gap-3">
-            {hasContent && (
-              <CodePreview
-                code={htmlContent}
-                language="html"
-                maxHeight={120}
-                onExpand={() => {}}
-                showExpandButton={false}
-              />
-            )}
-
-            <CodeDrawerInput
-              value={htmlContent}
-              onChange={handleContentChange}
-              buttonText={hasContent ? t`Edit HTML Content` : t`Set HTML Content`}
-              title={t`HTML Content Editor`}
+    <>
+      <SettingsSection
+        sectionKey="mj-raw:html"
+        title={t`HTML`}
+        first
+        help={t`Enter custom HTML code. When placed in mj-head, use for CSS styles, meta tags, or head elements. When placed in mj-body, use for body-level HTML structures, tracking pixels, or template logic.`}
+      >
+        <div className="flex flex-col gap-2">
+          {hasContent && (
+            <CodePreview
+              code={htmlContent}
               language="html"
+              maxHeight={120}
+              onExpand={() => {}}
+              showExpandButton={false}
             />
-          </div>
-        </InputLayout>
-
-        {/* CSS Class */}
-        <InputLayout label={t`CSS Class`} help={t`Custom CSS class for styling`}>
-          <StringPopoverInput
-            value={currentAttributes.cssClass || ''}
-            onChange={(value) => handleCssClassChange(value)}
-            placeholder={t`my-custom-class`}
-            buttonText={t`Set Value`}
+          )}
+          <CodeDrawerInput
+            value={htmlContent}
+            onChange={(content) => onUpdate({ content })}
+            buttonText={hasContent ? t`Edit HTML Content` : t`Set HTML Content`}
+            title={t`HTML Content Editor`}
+            language="html"
           />
-        </InputLayout>
-      </div>
-    </PanelLayout>
+        </div>
+      </SettingsSection>
+
+      <AdvancedSection type="mj-raw" fields={f} />
+    </>
   )
 }
 
@@ -319,7 +369,7 @@ export class MjRawBlock extends BaseEmailBlock {
   }
 
   getLabel(): string {
-    return 'Raw HTML'
+    return i18n._(msg({ message: 'Raw HTML', context: 'email block' }))
   }
 
   getDescription(): React.ReactNode {
@@ -345,9 +395,7 @@ export class MjRawBlock extends BaseEmailBlock {
   /**
    * Render the settings panel for the raw HTML block
    */
-  renderSettingsPanel(onUpdate: OnUpdateAttributesFunction): React.ReactNode {
-    const currentAttributes = this.block.attributes as MJRawAttributes
-
+  renderSettingsPanel(onUpdate: OnUpdateAttributesFunction, blockDefaults: MergedBlockAttributes): React.ReactNode {
     // Content is stored on the block itself, not in attributes
     const blockWithContent = this.block as unknown as Record<string, unknown>
     const htmlContent =
@@ -355,7 +403,9 @@ export class MjRawBlock extends BaseEmailBlock {
 
     return (
       <MjRawSettingsPanel
-        currentAttributes={currentAttributes}
+        blockId={this.block.id}
+        currentAttributes={this.block.attributes as MJRawAttributes}
+        blockDefaults={blockDefaults}
         htmlContent={htmlContent}
         onUpdate={onUpdate}
       />
@@ -397,6 +447,7 @@ export class MjRawBlock extends BaseEmailBlock {
           className={`${attrs.cssClass} ${blockClasses}`.trim()}
           onClick={handleClick}
           data-block-id={this.block.id}
+        data-display-condition={this.block.display_condition ? "true" : undefined}
           style={{
             padding: '20px',
             backgroundColor: '#f8f9fa',
@@ -422,12 +473,13 @@ export class MjRawBlock extends BaseEmailBlock {
         className={`${blockClasses}`.trim()}
         onClick={handleClick}
         data-block-id={this.block.id}
+        data-display-condition={this.block.display_condition ? "true" : undefined}
         style={{
           position: 'relative',
           ...selectionStyle
         }}
       >
-        {/* Overlay div to capture clicks when iframe is present */}
+        {/* Overlay div to capture clicks over the iframe, which takes none */}
         <div
           style={{
             position: 'absolute',
@@ -435,20 +487,13 @@ export class MjRawBlock extends BaseEmailBlock {
             left: 0,
             right: 0,
             bottom: 0,
-            zIndex: isSelected ? -1 : 1, // Lower z-index when selected to allow iframe interaction
+            zIndex: 1,
             backgroundColor: 'transparent',
             cursor: 'pointer'
           }}
           onClick={handleClick}
         />
-        <SandboxedIframe
-          htmlContent={content}
-          className={attrs.cssClass}
-          style={{
-            pointerEvents: isSelected ? 'auto' : 'none' // Enable iframe interaction when selected
-          }}
-          emailTree={emailTree}
-        />
+        <SandboxedIframe htmlContent={content} className={attrs.cssClass} emailTree={emailTree} />
         {/* Selection indicator */}
         {isSelected && (
           <div

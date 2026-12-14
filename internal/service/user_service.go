@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"time"
 
@@ -28,6 +29,10 @@ type UserService struct {
 	rateLimiter   *ratelimiter.RateLimiter // Global rate limiter with namespace support
 	secretKey     string
 	rootEmail     string
+	// Two-factor authentication: the sign-in transaction and its repositories.
+	tx            domain.SystemTxRunner
+	authTx        domain.AuthTxRepository
+	twoFactorRepo domain.TwoFactorRepository
 }
 
 type EmailSender interface {
@@ -45,6 +50,9 @@ type UserServiceConfig struct {
 	RateLimiter   *ratelimiter.RateLimiter // Global rate limiter
 	SecretKey     string
 	RootEmail     string
+	Tx            domain.SystemTxRunner
+	AuthTx        domain.AuthTxRepository
+	TwoFactorRepo domain.TwoFactorRepository
 }
 
 func NewUserService(cfg UserServiceConfig) (*UserService, error) {
@@ -65,6 +73,9 @@ func NewUserService(cfg UserServiceConfig) (*UserService, error) {
 		rateLimiter:   cfg.RateLimiter, // Global rate limiter
 		secretKey:     cfg.SecretKey,
 		rootEmail:     cfg.RootEmail,
+		tx:            cfg.Tx,
+		authTx:        cfg.AuthTx,
+		twoFactorRepo: cfg.TwoFactorRepo,
 	}, nil
 }
 
@@ -82,6 +93,7 @@ func (s *UserService) SignIn(ctx context.Context, input domain.SignInInput) (str
 		s.logger.WithField("email", input.Email).Warn("Sign-in rate limit exceeded")
 		s.tracer.AddAttribute(ctx, "error", "rate_limit_exceeded")
 		s.tracer.MarkSpanError(ctx, fmt.Errorf("rate limit exceeded"))
+		domain.AuditFromContext(ctx).Fail("rate_limited")
 		return "", fmt.Errorf("too many sign-in attempts, please try again in a few minutes")
 	}
 
@@ -93,6 +105,8 @@ func (s *UserService) SignIn(ctx context.Context, input domain.SignInInput) (str
 			s.logger.WithField("email", input.Email).Error("User does not exist")
 			s.tracer.AddAttribute(ctx, "error", "user_not_found")
 			s.tracer.MarkSpanError(ctx, err)
+			// The response says nothing (no enumeration); the audit log says why.
+			domain.AuditFromContext(ctx).Fail("unknown_email")
 			return "", &domain.ErrUserNotFound{Message: "user does not exist"}
 		}
 
@@ -101,8 +115,29 @@ func (s *UserService) SignIn(ctx context.Context, input domain.SignInInput) (str
 		return "", err
 	}
 
+	// An API key is a users row with a real, unique email, so without this check
+	// /api/user.signin mints a human session for it — and on a non-production
+	// instance hands the magic code straight back in the response body. The
+	// refusal reuses the not-found error verbatim so the endpoint cannot be used
+	// to tell an API-key address apart from an unknown one.
+	if user.Type == domain.UserTypeAPIKey {
+		notFound := &domain.ErrUserNotFound{Message: "user does not exist"}
+		s.logger.WithField("email", input.Email).Warn("Sign-in refused for an API key identity")
+		s.tracer.AddAttribute(ctx, "error", "api_key_signin_refused")
+		s.tracer.MarkSpanError(ctx, notFound)
+		domain.AuditFromContext(ctx).Fail("api_key_identity")
+		return "", notFound
+	}
+
 	s.tracer.AddAttribute(ctx, "user.id", user.ID)
 	s.tracer.AddAttribute(ctx, "action", "use_existing_user")
+
+	// user.signin is the "code requested" half of a magic-code login.
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		audit.SetActor(user, nil, false)
+		audit.SetAuthMethod(domain.AuditAuthMagicCode)
+		audit.AddMetadata("stage", "code_sent")
+	}
 
 	// Generate magic code
 	plainCode := s.generateMagicCode()
@@ -125,7 +160,18 @@ func (s *UserService) SignIn(ctx context.Context, input domain.SignInInput) (str
 	s.tracer.AddAttribute(ctx, "session.id", session.ID)
 	s.tracer.AddAttribute(ctx, "session.expires_at", expiresAt.String())
 
-	if err := s.repo.CreateSession(ctx, session); err != nil {
+	// Under the user's lock, the sessions still waiting for a code or a second factor past
+	// their deadline go: otherwise each sign-in left one behind.
+	err = s.tx.WithSystemTx(ctx, func(tx domain.DBExecutor) error {
+		if err := s.authTx.LockUser(ctx, tx, user.ID); err != nil {
+			return err
+		}
+		if err := s.authTx.PurgeExpiredPendingSessions(ctx, tx, user.ID); err != nil {
+			return err
+		}
+		return s.authTx.CreateSession(ctx, tx, session)
+	})
+	if err != nil {
 		s.logger.WithField("user_id", user.ID).WithField("error", err.Error()).Error("Failed to create session")
 		s.tracer.MarkSpanError(ctx, err)
 		return "", err
@@ -159,6 +205,7 @@ func (s *UserService) VerifyCode(ctx context.Context, input domain.VerifyCodeInp
 		s.logger.WithField("email", input.Email).Warn("Verify code rate limit exceeded")
 		s.tracer.AddAttribute(ctx, "error", "rate_limit_exceeded")
 		s.tracer.MarkSpanError(ctx, fmt.Errorf("rate limit exceeded"))
+		domain.AuditFromContext(ctx).Fail("rate_limited")
 		return nil, fmt.Errorf("too many verification attempts, please try again in a few minutes")
 	}
 
@@ -167,60 +214,85 @@ func (s *UserService) VerifyCode(ctx context.Context, input domain.VerifyCodeInp
 	if err != nil {
 		s.logger.WithField("email", input.Email).WithField("error", err.Error()).Error("Failed to get user by email for code verification")
 		s.tracer.MarkSpanError(ctx, err)
+		domain.AuditFromContext(ctx).Fail("unknown_email")
 		return nil, err
 	}
 
 	s.tracer.AddAttribute(ctx, "user.id", user.ID)
 
-	// Find all sessions for this user
-	sessions, err := s.repo.GetSessionsByUserID(ctx, user.ID)
-	if err != nil {
-		s.logger.WithField("user_id", user.ID).WithField("error", err.Error()).Error("Failed to get sessions for user")
-		s.tracer.MarkSpanError(ctx, err)
-		return nil, err
-	}
-
-	s.tracer.AddAttribute(ctx, "sessions.count", len(sessions))
-
-	// Find the session with the matching code (using HMAC verification)
+	// One transaction, under the user's lock: the code is consumed once even when two
+	// requests send it at the same time, and the session either becomes usable or waits for
+	// the second factor, never both.
+	codeHash := crypto.HashMagicCode(input.Code, s.secretKey)
 	var matchingSession *domain.Session
-	for _, session := range sessions {
-		// Skip sessions with no magic code set
-		if session.MagicCode == nil || *session.MagicCode == "" {
-			continue
+	var challenge *domain.TwoFactorChallenge
+	err = s.tx.WithSystemTx(ctx, func(tx domain.DBExecutor) error {
+		if err := s.authTx.LockUser(ctx, tx, user.ID); err != nil {
+			return err
 		}
-		// Use constant-time HMAC comparison to prevent timing attacks
-		if crypto.VerifyMagicCode(input.Code, *session.MagicCode, s.secretKey) {
-			matchingSession = session
-			break
+		totpRow, err := s.twoFactorRepo.GetTOTPForUpdate(ctx, tx, user.ID)
+		if err != nil {
+			return err
 		}
-	}
-
-	if matchingSession == nil {
-		s.logger.WithField("user_id", user.ID).WithField("email", input.Email).Error("Invalid magic code")
-		err := fmt.Errorf("invalid magic code")
+		matchingSession, err = s.authTx.ConsumeMagicCode(ctx, tx, user.ID, codeHash)
+		var notFound *domain.ErrSessionNotFound
+		if errors.As(err, &notFound) {
+			expired, checkErr := s.authTx.HasExpiredMagicCode(ctx, tx, user.ID, codeHash)
+			if checkErr != nil {
+				return checkErr
+			}
+			if expired {
+				domain.AuditFromContext(ctx).Fail("expired_code")
+				return errMagicCodeExpired
+			}
+			domain.AuditFromContext(ctx).Fail("invalid_code")
+			return errInvalidMagicCode
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.authTx.PurgeExpiredPendingSessions(ctx, tx, user.ID); err != nil {
+			return err
+		}
+		now, err := s.twoFactorRepo.ClockTimestamp(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !totpRow.Enabled() {
+			return s.authTx.ActivateSession(ctx, tx, matchingSession.ID, domain.AuthMethodMagicCode, now)
+		}
+		token, hash, err := NewChallenge()
+		if err != nil {
+			return err
+		}
+		expiresAt := now.Add(domain.ChallengeTTL)
+		if err := s.authTx.SetSessionChallenge(ctx, tx, matchingSession.ID, domain.AuthMethodMagicCode, hash, expiresAt, nil); err != nil {
+			return err
+		}
+		challenge = &domain.TwoFactorChallenge{Token: token, ExpiresAt: expiresAt}
+		return nil
+	})
+	if err != nil {
+		s.logger.WithField("user_id", user.ID).WithField("email", input.Email).WithField("error", err.Error()).Error("Magic code verification failed")
 		s.tracer.MarkSpanError(ctx, err)
 		return nil, err
 	}
 
 	s.tracer.AddAttribute(ctx, "session.id", matchingSession.ID)
 
-	// Check if magic code is expired
-	if matchingSession.MagicCodeExpires != nil && time.Now().After(*matchingSession.MagicCodeExpires) {
-		s.logger.WithField("user_id", user.ID).WithField("email", input.Email).WithField("session_id", matchingSession.ID).Error("Magic code expired")
-		err := fmt.Errorf("magic code expired")
-		s.tracer.MarkSpanError(ctx, err)
-		return nil, err
+	// Reset rate limiter on successful verification
+	if s.rateLimiter != nil {
+		s.rateLimiter.Reset("verify", input.Email)
 	}
 
-	// Clear the magic code from the session
-	matchingSession.MagicCode = nil
-	matchingSession.MagicCodeExpires = nil
-
-	if err := s.repo.UpdateSession(ctx, matchingSession); err != nil {
-		s.logger.WithField("user_id", user.ID).WithField("session_id", matchingSession.ID).WithField("error", err.Error()).Error("Failed to update session")
-		s.tracer.MarkSpanError(ctx, err)
-		return nil, err
+	if challenge != nil {
+		// The email code was right; the session waits for the second factor.
+		if audit := domain.AuditFromContext(ctx); audit != nil {
+			audit.SetActor(user, nil, false)
+			audit.SetAuthMethod(domain.AuditAuthMagicCode)
+			audit.AddMetadata("stage", "second_factor_required")
+		}
+		return &domain.AuthResponse{User: *user, Challenge: challenge}, nil
 	}
 
 	// Generate authentication token
@@ -228,9 +300,10 @@ func (s *UserService) VerifyCode(ctx context.Context, input domain.VerifyCodeInp
 	s.tracer.AddAttribute(ctx, "token.generated", true)
 	s.tracer.AddAttribute(ctx, "token.expires_at", matchingSession.ExpiresAt.String())
 
-	// Reset rate limiter on successful verification
-	if s.rateLimiter != nil {
-		s.rateLimiter.Reset("verify", input.Email)
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		audit.SetActor(user, nil, false)
+		audit.SetAuthMethod(domain.AuditAuthMagicCode)
+		audit.AddMetadata("session_id", matchingSession.ID)
 	}
 
 	return &domain.AuthResponse{
@@ -253,6 +326,7 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 		s.logger.WithField("email", input.Email).Warn("Root sign-in rate limit exceeded")
 		s.tracer.AddAttribute(ctx, "error", "rate_limit_exceeded")
 		s.tracer.MarkSpanError(ctx, fmt.Errorf("rate limit exceeded"))
+		domain.AuditFromContext(ctx).Fail("rate_limited")
 		return nil, fmt.Errorf("too many sign-in attempts, please try again in a few minutes")
 	}
 
@@ -260,6 +334,7 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 	if !config.IsRootEmail(s.rootEmail, input.Email) {
 		s.logger.WithField("email", input.Email).Warn("Root signin attempted with non-root email")
 		s.tracer.AddAttribute(ctx, "error", "invalid_credentials")
+		domain.AuditFromContext(ctx).Fail("not_root")
 		return nil, fmt.Errorf("unauthorized: invalid credentials")
 	}
 
@@ -268,6 +343,7 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 	if input.Timestamp < now-60 || input.Timestamp > now+60 {
 		s.logger.WithField("email", input.Email).WithField("timestamp", input.Timestamp).Warn("Root signin timestamp out of range")
 		s.tracer.AddAttribute(ctx, "error", "invalid_timestamp")
+		domain.AuditFromContext(ctx).Fail("stale_timestamp")
 		return nil, fmt.Errorf("unauthorized: invalid credentials")
 	}
 
@@ -277,6 +353,7 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 	if !hmac.Equal([]byte(input.Signature), []byte(expectedSig)) {
 		s.logger.WithField("email", input.Email).Warn("Root signin invalid signature")
 		s.tracer.AddAttribute(ctx, "error", "invalid_signature")
+		domain.AuditFromContext(ctx).Fail("bad_signature")
 		return nil, fmt.Errorf("unauthorized: invalid credentials")
 	}
 
@@ -285,28 +362,23 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 	if err != nil {
 		s.logger.WithField("email", input.Email).WithField("error", err.Error()).Error("Root signin user not found")
 		s.tracer.MarkSpanError(ctx, err)
+		domain.AuditFromContext(ctx).Fail("unknown_email")
 		return nil, fmt.Errorf("unauthorized: invalid credentials")
 	}
 
 	s.tracer.AddAttribute(ctx, "user.id", user.ID)
 
 	// Create session (no magic code needed for root signin)
-	expiresAt := time.Now().Add(s.sessionExpiry)
-	session := &domain.Session{
-		ID:        generateID(),
-		UserID:    user.ID,
-		ExpiresAt: expiresAt,
-		CreatedAt: time.Now(),
+	session, err := s.startSession(ctx, user.ID, s.sessionExpiry, domain.AuthMethodRootSignature)
+	if err != nil {
+		s.logger.WithField("user_id", user.ID).WithField("error", err.Error()).Error("Failed to create session for root signin")
+		s.tracer.MarkSpanError(ctx, err)
+		return nil, err
 	}
+	expiresAt := session.ExpiresAt
 
 	s.tracer.AddAttribute(ctx, "session.id", session.ID)
 	s.tracer.AddAttribute(ctx, "session.expires_at", expiresAt.String())
-
-	if err := s.repo.CreateSession(ctx, session); err != nil {
-		s.logger.WithField("user_id", user.ID).WithField("error", err.Error()).Error("Failed to create session for root signin")
-		s.tracer.MarkSpanError(ctx, err)
-		return nil, fmt.Errorf("failed to create session: %w", err)
-	}
 
 	// Generate JWT token
 	token := s.authService.GenerateUserAuthToken(user, session.ID, expiresAt)
@@ -319,12 +391,25 @@ func (s *UserService) RootSignin(ctx context.Context, input domain.RootSigninInp
 
 	s.logger.WithField("user_id", user.ID).WithField("email", user.Email).Info("Root user signed in via HMAC")
 
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		audit.SetActor(user, nil, true)
+		audit.SetAuthMethod(domain.AuditAuthRootPassword)
+		audit.AddMetadata("session_id", session.ID)
+	}
+
 	return &domain.AuthResponse{
 		Token:     token,
 		User:      *user,
 		ExpiresAt: expiresAt,
 	}, nil
 }
+
+// The answers of a magic code that does not open a session. Their text is what the
+// console and API clients have always read.
+var (
+	errInvalidMagicCode = errors.New("invalid magic code")
+	errMagicCodeExpired = errors.New("magic code expired")
+)
 
 func (s *UserService) generateMagicCode() string {
 	// Generate a 6-digit code
@@ -347,6 +432,36 @@ func generateID() string {
 	return uuid.New().String()
 }
 
+// startSession opens a usable session for userID that lasts expiry, opened by method,
+// without issuing a token for it: the root signature mints its token from it, and the demo
+// seed uses it for server-side work that acts as the root user.
+func (s *UserService) startSession(ctx context.Context, userID string, expiry time.Duration, method domain.AuthMethod) (*domain.Session, error) {
+	now := time.Now()
+	session := &domain.Session{
+		ID:              generateID(),
+		UserID:          userID,
+		ExpiresAt:       now.Add(expiry),
+		CreatedAt:       now,
+		AuthMethod:      method,
+		AuthenticatedAt: &now,
+	}
+	if err := s.repo.CreateSession(ctx, session); err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
+	return session, nil
+}
+
+// endSession closes a session startSession opened, once the work it served is done. A
+// session already gone, signed out meanwhile, is closed all the same.
+func (s *UserService) endSession(ctx context.Context, sessionID string) error {
+	err := s.repo.DeleteSession(ctx, sessionID)
+	var notFound *domain.ErrSessionNotFound
+	if err != nil && !errors.As(err, &notFound) {
+		return fmt.Errorf("failed to delete session: %w", err)
+	}
+	return nil
+}
+
 // VerifyUserSession verifies a user session and returns the associated user
 func (s *UserService) VerifyUserSession(ctx context.Context, userID string, sessionID string) (*domain.User, error) {
 	result, err := s.tracer.TraceMethodWithResultAny(ctx, "UserService", "VerifyUserSession", func(ctx context.Context) (interface{}, error) {
@@ -354,30 +469,50 @@ func (s *UserService) VerifyUserSession(ctx context.Context, userID string, sess
 		s.tracer.AddAttribute(ctx, "user.id", userID)
 		s.tracer.AddAttribute(ctx, "session.id", sessionID)
 
+		// Failures that mean "not authenticated" are wrapped in
+		// domain.ErrSessionAuthFailed; everything else is a lookup that could not be
+		// answered and must stay distinguishable, so callers do not sign a user out
+		// over a transient database error.
+
 		// First check if the session is valid and not expired
 		session, err := s.repo.GetSessionByID(ctx, sessionID)
 		if err != nil {
 			s.logger.WithField("user_id", userID).WithField("session_id", sessionID).WithField("error", err.Error()).Error("Failed to get session by ID")
+			var notFound *domain.ErrSessionNotFound
+			if errors.As(err, &notFound) {
+				return nil, fmt.Errorf("%w: %w", domain.ErrSessionAuthFailed, err)
+			}
 			return nil, err
 		}
 
 		// Verify that the session belongs to the user
 		if session.UserID != userID {
 			s.logger.WithField("user_id", userID).WithField("session_id", sessionID).WithField("session_user_id", session.UserID).Error("Session does not belong to user")
-			return nil, fmt.Errorf("session does not belong to user")
+			return nil, fmt.Errorf("%w: session does not belong to user", domain.ErrSessionAuthFailed)
 		}
 
 		// Check if session is expired
 		if time.Now().After(session.ExpiresAt) {
 			s.logger.WithField("user_id", userID).WithField("session_id", sessionID).WithField("expires_at", session.ExpiresAt).Error("Session expired")
-			return nil, ErrSessionExpired
+			return nil, fmt.Errorf("%w: %w", domain.ErrSessionAuthFailed, ErrSessionExpired)
 		}
 
 		// Get user details
 		user, err := s.repo.GetUserByID(ctx, userID)
 		if err != nil {
 			s.logger.WithField("user_id", userID).WithField("error", err.Error()).Error("Failed to get user by ID")
+			var notFound *domain.ErrUserNotFound
+			if errors.As(err, &notFound) {
+				return nil, fmt.Errorf("%w: %w", domain.ErrSessionAuthFailed, err)
+			}
 			return nil, err
+		}
+
+		// Sessions belong to people. An API key account never signs in, so a
+		// session token naming one was not issued by this installation.
+		if user.Type != domain.UserTypeUser {
+			s.logger.WithField("user_id", userID).WithField("session_id", sessionID).Error("Session token names an account that is not a user")
+			return nil, fmt.Errorf("%w: session token names an account that is not a user", domain.ErrSessionAuthFailed)
 		}
 
 		// Add user email to span
@@ -450,8 +585,21 @@ func (s *UserService) Logout(ctx context.Context, userID string) error {
 
 	s.tracer.AddAttribute(ctx, "user.id", userID)
 
-	// Delete all sessions for the user
-	err := s.repo.DeleteAllSessionsByUserID(ctx, userID)
+	// Under the user's lock, so that a code or a second factor completing at the same
+	// time either ends before and is signed out too, or starts after. Sessions opened by
+	// single sign-on or the root signature are inserted without that lock.
+	err := s.tx.WithSystemTx(ctx, func(tx domain.DBExecutor) error {
+		err := s.authTx.LockUser(ctx, tx, userID)
+		var gone *domain.ErrUserNotFound
+		if errors.As(err, &gone) {
+			// Deleted meanwhile: their sessions went with the account.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return s.authTx.DeleteAllSessions(ctx, tx, userID)
+	})
 	if err != nil {
 		s.logger.WithField("user_id", userID).WithField("error", err.Error()).Error("Failed to delete user sessions")
 		s.tracer.MarkSpanError(ctx, err)

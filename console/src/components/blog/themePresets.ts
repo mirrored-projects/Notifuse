@@ -1,3 +1,4 @@
+import { getInstanceBranding } from '../brand/instanceBranding'
 import { BlogThemeFiles } from '../../services/api/blog'
 
 export interface ThemePreset {
@@ -333,7 +334,7 @@ const defaultTheme: ThemePreset = {
                 {%- if post.published_at -%}
                   {{ post.published_at | date: "%b %d, %Y" }}
                 {%- endif -%}
-                {%- if post.reading_time_minutes -%}
+                {%- if post.reading_time_minutes %}
                   · {{ post.reading_time_minutes }} min read
                 {%- endif -%}
               </div>
@@ -456,24 +457,25 @@ const defaultTheme: ThemePreset = {
     <meta name="keywords" content="{{ workspace.seo.keywords | join: ', ' | escape }}">
   {%- endif -%}
   
-  {%- comment -%} Canonical URL {%- endcomment -%}
-  {%- if post.seo.canonical_url -%}
-    <link rel="canonical" href="{{ post.seo.canonical_url }}">
-  {%- elsif category.seo.canonical_url -%}
-    <link rel="canonical" href="{{ category.seo.canonical_url }}">
-  {%- elsif workspace.seo.canonical_url -%}
-    <link rel="canonical" href="{{ workspace.seo.canonical_url }}">
-  {%- elsif post -%}
-    {%- if category -%}
+  {%- comment -%} Canonical URL: the page's own, else its own address. A category's or the blog's never stands for another page, or every page under it would point search engines elsewhere. {%- endcomment -%}
+  {%- if post -%}
+    {%- if post.seo.canonical_url -%}
+      <link rel="canonical" href="{{ post.seo.canonical_url }}">
+    {%- elsif category -%}
       <link rel="canonical" href="{{ base_url }}/{{ category.slug }}/{{ post.slug }}">
     {%- else -%}
       <link rel="canonical" href="{{ base_url }}/{{ post.slug }}">
     {%- endif -%}
   {%- elsif category -%}
-    <link rel="canonical" href="{{ base_url }}/{{ category.slug }}">
+    {%- if category.seo.canonical_url -%}
+      <link rel="canonical" href="{{ category.seo.canonical_url }}">
+    {%- else -%}
+      <link rel="canonical" href="{{ base_url }}/{{ category.slug }}">
+    {%- endif -%}
   {%- else -%}
     <link rel="canonical" href="{{ base_url }}/">
   {%- endif -%}
+
   
   {%- comment -%} Open Graph Tags {%- endcomment -%}
   {%- if post.seo.og_title or post.title -%}
@@ -574,6 +576,7 @@ const defaultTheme: ThemePreset = {
         <div class="footer-links">
           <a href="{{ base_url }}/terms" class="footer-link">Terms</a>
           <a href="{{ base_url }}/privacy" class="footer-link">Privacy</a>
+          <a href="{{ base_url }}/feed.xml" class="footer-link">RSS</a>
 
           <div class="social-links">
             <a href="https://www.notifuse.com" target="_blank" rel="noopener noreferrer" aria-label="Website">
@@ -640,6 +643,7 @@ const defaultTheme: ThemePreset = {
     <h3 class="mb-2">Stay curious.</h3>
     <form>
       <input type="email" placeholder="Enter your email" class="newsletter-input" required />
+      <input type="text" name="nf_hp" class="newsletter-hp" tabindex="-1" autocomplete="off" aria-hidden="true" />
       <button type="submit" class="newsletter-button">
         Subscribe
       </button>
@@ -765,7 +769,7 @@ const defaultTheme: ThemePreset = {
           {%- if post.published_at -%}
             {{ post.published_at | date: "%b %d, %Y" }}
           {%- endif -%}
-          {%- if post.reading_time_minutes -%}
+          {%- if post.reading_time_minutes %}
             · {{ post.reading_time_minutes }} min read
           {%- endif -%}
         </div>
@@ -1155,6 +1159,16 @@ h3 {
 
 .newsletter-form p {
   margin-bottom: var(--paragraph-margin-bottom);
+}
+
+/* A field left empty by people and filled by bots: off screen rather than display:none,
+   which some bots skip. */
+.newsletter-hp {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
 
 .newsletter-input {
@@ -2063,6 +2077,9 @@ h3 {
 
   .post-content-wrapper {
     flex-direction: column;
+    /* As a column, flex-start would size the text to its widest unbreakable line (a code
+       block), past the screen's right edge: the text takes the screen's width instead. */
+    align-items: stretch;
   }
 
   .toc-sidebar {
@@ -2345,9 +2362,10 @@ function preservePreviewParameter(previewVersion) {
  * Subscribe a contact to newsletter lists via Notifuse API
  * @param {string} email - Contact email address
  * @param {string} firstName - Contact first name (optional)
+ * @param {string} honeypot - The hidden field's value, empty for people
  * @returns {Promise<{success: boolean, data?: any, error?: string}>}
  */
-async function subscribeToNewsletter(email, firstName = null) {
+async function subscribeToNewsletter(email, firstName = null, honeypot = '') {
   try {
     const response = await fetch(\`\${NOTIFUSE_CONFIG.domain}/subscribe\`, {
       method: 'POST',
@@ -2360,7 +2378,8 @@ async function subscribeToNewsletter(email, firstName = null) {
           email: email,
           first_name: firstName || null
         },
-        list_ids: NOTIFUSE_CONFIG.listIds
+        list_ids: NOTIFUSE_CONFIG.listIds,
+        honeypot: honeypot
       })
     });
 
@@ -2480,7 +2499,8 @@ function initNewsletterForms() {
       setButtonLoading(submitButton, true);
 
       // Subscribe
-      const result = await subscribeToNewsletter(email);
+      const honeypotInput = form.querySelector('input[name="nf_hp"]');
+      const result = await subscribeToNewsletter(email, null, honeypotInput ? honeypotInput.value : '');
 
       // Reset loading state
       setButtonLoading(submitButton, false);
@@ -2555,4 +2575,25 @@ if (document.readyState === 'loading') {
   }
 }
 
-export const THEME_PRESETS: ThemePreset[] = [defaultTheme]
+// The footer lines that name Notifuse: the "Powered by" line and the website, X and GitHub links.
+const POWERED_BY = /\n\s*<p class="text-gray-500 text-xs mt-1">\s*Powered by <a href="https:\/\/www\.notifuse\.com"[\s\S]*?<\/p>/
+const SOCIAL_LINKS = /\n\s*<div class="social-links">[\s\S]*?<\/div>/
+
+/** The default theme without Notifuse's marks, for an instance that shows its own brand. */
+function unbrandedTheme(theme: ThemePreset): ThemePreset {
+  const footer = theme.files['footer.liquid'].replace(POWERED_BY, '').replace(SOCIAL_LINKS, '')
+  return { ...theme, files: { ...theme.files, 'footer.liquid': footer } }
+}
+
+/**
+ * The presets a new theme starts from. Under the instance's own brand the footer carries no
+ * Notifuse mark; themes already saved keep what they hold.
+ */
+export function getThemePresets(): ThemePreset[] {
+  if (!getInstanceBranding().custom) return [defaultTheme]
+  // Built once: it does not depend on the brand's name, and callers read it on every render.
+  unbrandedDefaultTheme ??= unbrandedTheme(defaultTheme)
+  return [unbrandedDefaultTheme]
+}
+
+let unbrandedDefaultTheme: ThemePreset | undefined

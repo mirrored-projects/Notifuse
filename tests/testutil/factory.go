@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/repository"
+	"github.com/Notifuse/notifuse/internal/service"
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
 	"github.com/google/uuid"
 )
@@ -179,6 +181,15 @@ func (tdf *TestDataFactory) CreateTemplate(workspaceID string, opts ...TemplateO
 	}
 
 	return template, nil
+}
+
+// UpdateTemplate saves template as a new version through the template repository,
+// without the optimistic concurrency check, and sets template.Version to it.
+func (tdf *TestDataFactory) UpdateTemplate(workspaceID string, template *domain.Template) error {
+	if err := tdf.templateRepo.UpdateTemplate(context.Background(), workspaceID, template, 0); err != nil {
+		return fmt.Errorf("failed to update template via repository: %w", err)
+	}
+	return nil
 }
 
 // CreateBroadcast creates a test broadcast using the broadcast repository
@@ -759,6 +770,17 @@ func (tdf *TestDataFactory) SetWorkspaceWebsiteURL(workspaceID, websiteURL strin
 	return tdf.workspaceRepo.Update(context.Background(), workspace)
 }
 
+// GetWorkspace reads a workspace as stored.
+func (tdf *TestDataFactory) GetWorkspace(workspaceID string) (*domain.Workspace, error) {
+	return tdf.workspaceRepo.GetByID(context.Background(), workspaceID)
+}
+
+// SaveWorkspace writes a workspace through WorkspaceRepository.Update, as a settings
+// save does: a test can hand it a copy read earlier.
+func (tdf *TestDataFactory) SaveWorkspace(workspace *domain.Workspace) error {
+	return tdf.workspaceRepo.Update(context.Background(), workspace)
+}
+
 // SetWorkspaceCustomEndpointURL sets the workspace's Custom Endpoint URL (the tracking
 // domain), which resolves into TrackingSettings.Endpoint and is exposed to templates as
 // {{ workspace.base_url }}. Writes directly via the repository to bypass DNS verification.
@@ -781,6 +803,18 @@ type BroadcastOption func(*domain.Broadcast)
 type MessageHistoryOption func(*domain.MessageHistory)
 type ContactListOption func(*domain.ContactList)
 type IntegrationOption func(*domain.Integration)
+
+// APIKeyOption customizes the membership row an API key is created with. Permissions
+// live on domain.UserWorkspace, not domain.User, so UserOption cannot carry them.
+type APIKeyOption func(*domain.UserWorkspace)
+
+// WithAPIKeyPermissions scopes the API key's membership row, mirroring a key created
+// through workspaces.createAPIKey with an explicit permissions map.
+func WithAPIKeyPermissions(permissions domain.UserPermissions) APIKeyOption {
+	return func(uw *domain.UserWorkspace) {
+		uw.Permissions = permissions
+	}
+}
 
 // User options
 func WithUserEmail(email string) UserOption {
@@ -881,6 +915,15 @@ func WithContactTimezone(timezone string) ContactOption {
 func WithContactLanguage(language string) ContactOption {
 	return func(c *domain.Contact) {
 		c.Language = &domain.NullableString{String: language, IsNull: false}
+	}
+}
+
+// WithContactNameNil leaves first_name and last_name NULL; CreateContact otherwise
+// fills them with "Test" / "Contact".
+func WithContactNameNil() ContactOption {
+	return func(c *domain.Contact) {
+		c.FirstName = nil
+		c.LastName = nil
 	}
 }
 
@@ -1676,9 +1719,9 @@ func (tdf *TestDataFactory) MarkTaskAsFailed(workspaceID, taskID string, errorMs
 }
 
 // MarkTaskAsPaused marks a task as paused with next run time
-func (tdf *TestDataFactory) MarkTaskAsPaused(workspaceID, taskID string, nextRunAfter time.Time, progress float64, state *domain.TaskState) error {
+func (tdf *TestDataFactory) MarkTaskAsPaused(workspaceID, taskID string, nextRunAfter time.Time) error {
 	taskRepo := repository.NewTaskRepository(tdf.db)
-	return taskRepo.MarkAsPaused(context.Background(), workspaceID, taskID, nextRunAfter, progress, state)
+	return taskRepo.MarkAsPaused(context.Background(), workspaceID, taskID, nextRunAfter)
 }
 
 // UpdateTaskMaxRuntime updates a task's max_runtime value for testing timeout behavior
@@ -1771,8 +1814,10 @@ func WithNotificationID(id string) TransactionalNotificationOption {
 	return WithTransactionalNotificationID(id)
 }
 
-// CreateAPIKey creates an API key user for a workspace
-func (tdf *TestDataFactory) CreateAPIKey(workspaceID string, opts ...UserOption) (*domain.User, error) {
+// CreateAPIKey creates an API key user for a workspace. The membership row defaults to
+// full permissions, matching what workspaces.createAPIKey grants when the request omits
+// the permissions map; pass WithAPIKeyPermissions to build a scoped key.
+func (tdf *TestDataFactory) CreateAPIKey(workspaceID string, opts ...APIKeyOption) (*domain.User, error) {
 	apiUser := &domain.User{
 		ID:        uuid.New().String(),
 		Email:     fmt.Sprintf("api-%s@example.com", uuid.New().String()[:8]),
@@ -1780,11 +1825,6 @@ func (tdf *TestDataFactory) CreateAPIKey(workspaceID string, opts ...UserOption)
 		Type:      domain.UserTypeAPIKey,
 		CreatedAt: time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(),
-	}
-
-	// Apply options
-	for _, opt := range opts {
-		opt(apiUser)
 	}
 
 	err := tdf.userRepo.CreateUser(context.Background(), apiUser)
@@ -1797,8 +1837,14 @@ func (tdf *TestDataFactory) CreateAPIKey(workspaceID string, opts ...UserOption)
 		UserID:      apiUser.ID,
 		WorkspaceID: workspaceID,
 		Role:        "member",
+		Permissions: domain.NewFullPermissions(),
 		CreatedAt:   time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
+	}
+
+	// Apply options
+	for _, opt := range opts {
+		opt(userWorkspace)
 	}
 
 	err = tdf.workspaceRepo.AddUserToWorkspace(context.Background(), userWorkspace)
@@ -1841,61 +1887,46 @@ func (tdf *TestDataFactory) SetSegmentRecomputeAfter(workspaceID, segmentID stri
 
 // EnsureSegmentRecomputeTask ensures the check_segment_recompute task exists for a workspace (for testing)
 func (tdf *TestDataFactory) EnsureSegmentRecomputeTask(workspaceID string) error {
+	return tdf.EnsurePermanentTask(workspaceID, domain.TaskTypeCheckSegmentRecompute)
+}
+
+// EnsurePermanentTask creates the permanent task of one type for a workspace, unless it has
+// one. Factory workspaces bypass WorkspaceService.CreateWorkspace, which creates them, and the
+// test server skips the restore that would (config.TaskSchedulerConfig.SkipPermanentTaskRestore).
+// It creates only the type asked for, where TaskRepository.RestorePermanentTasks creates both.
+func (tdf *TestDataFactory) EnsurePermanentTask(workspaceID, taskType string) error {
+	if !domain.IsPermanentTaskType(taskType) {
+		return fmt.Errorf("%s is not a permanent task type", taskType)
+	}
 	ctx := context.Background()
 
-	// Check if task already exists
-	existing, err := tdf.db.QueryContext(ctx,
-		`SELECT id FROM tasks WHERE workspace_id = $1 AND type = 'check_segment_recompute' LIMIT 1`,
-		workspaceID)
-	if err != nil {
+	var exists bool
+	if err := tdf.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM tasks WHERE workspace_id = $1 AND type = $2)`,
+		workspaceID, taskType).Scan(&exists); err != nil {
 		return fmt.Errorf("failed to check for existing task: %w", err)
 	}
-	defer existing.Close()
-
-	if existing.Next() {
-		// Task already exists
+	if exists {
 		return nil
 	}
 
-	// Create the task
-	taskID := uuid.New().String()
-	state := map[string]interface{}{
-		"message": "Check segments for daily recompute",
-	}
-	stateJSON, err := json.Marshal(state)
+	stateJSON, err := json.Marshal(&domain.TaskState{Message: domain.PermanentTaskMessage(taskType)})
 	if err != nil {
 		return fmt.Errorf("failed to marshal state: %w", err)
 	}
 
 	now := time.Now().UTC()
-	query := `
+	_, err = tdf.db.ExecContext(ctx, `
 		INSERT INTO tasks (
 			id, workspace_id, type, status, progress, state,
 			created_at, updated_at, next_run_after,
 			max_runtime, max_retries, retry_count, retry_interval
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
-		)
-	`
-	_, err = tdf.db.ExecContext(ctx, query,
-		taskID,
-		workspaceID,
-		"check_segment_recompute",
-		"pending",
-		0.0,
-		stateJSON,
-		now,
-		now,
-		now, // next_run_after - run immediately
-		50,  // max_runtime in seconds
-		3,   // max_retries
-		0,   // retry_count
-		60,  // retry_interval in seconds
-	)
+		) VALUES ($1, $2, $3, 'pending', 0, $4, $5, $5, $5, $6, $7, 0, $8)`,
+		uuid.New().String(), workspaceID, taskType, stateJSON, now,
+		domain.PermanentTaskMaxRuntime, domain.PermanentTaskMaxRetries, domain.PermanentTaskRetryInterval)
 	if err != nil {
 		return fmt.Errorf("failed to create task: %w", err)
 	}
-
 	return nil
 }
 
@@ -2070,6 +2101,15 @@ func WithPostPublished(published bool) BlogPostOption {
 		} else {
 			p.PublishedAt = nil
 		}
+	}
+}
+
+// WithPostPublishedAt publishes the post at the given time, in the past or,
+// for a scheduled post, in the future.
+func WithPostPublishedAt(at time.Time) BlogPostOption {
+	return func(p *domain.BlogPost) {
+		utc := at.UTC()
+		p.PublishedAt = &utc
 	}
 }
 
@@ -2410,7 +2450,6 @@ func (tdf *TestDataFactory) ActivateAutomation(workspaceID, automationID string)
 	// Get automation to build trigger
 	var triggerJSON []byte
 	var rootNodeID string
-	var frequency string
 
 	err = workspaceDB.QueryRowContext(context.Background(),
 		`SELECT trigger_config, root_node_id FROM automations WHERE id = $1`,
@@ -2424,47 +2463,31 @@ func (tdf *TestDataFactory) ActivateAutomation(workspaceID, automationID string)
 	if err := json.Unmarshal(triggerJSON, &trigger); err != nil {
 		return fmt.Errorf("failed to unmarshal trigger: %w", err)
 	}
-	frequency = string(trigger.Frequency)
 
-	// Build event kind filter
-	eventKindFilter := fmt.Sprintf("NEW.kind = '%s'", trigger.EventKind)
-
-	// Create trigger function (remove hyphens from UUID for valid PostgreSQL identifier)
-	// Note: list_id is NOT passed to automation_enroll_contact - it's only for unsubscribe URLs
-	safeID := strings.ReplaceAll(automationID, "-", "")
-	functionName := fmt.Sprintf("automation_trigger_%s", safeID)
-	functionSQL := fmt.Sprintf(`
-		CREATE OR REPLACE FUNCTION %s()
-		RETURNS TRIGGER AS $$
-		BEGIN
-			PERFORM automation_enroll_contact(
-				'%s',
-				NEW.email,
-				'%s',
-				'%s'
-			);
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql
-	`, functionName, automationID, rootNodeID, frequency)
-
-	_, err = workspaceDB.ExecContext(context.Background(), functionSQL)
+	// The production generator, not a hand-rolled equivalent. A lookalike can only emit
+	// what its author thought of — this one built a bare kind equality, so trigger
+	// conditions were structurally unreachable through the factory and no regression in
+	// the real generator was visible to any test that used it.
+	generator := service.NewAutomationTriggerGenerator(service.NewQueryBuilder())
+	triggerSQL, err := generator.Generate(&domain.Automation{
+		ID:         automationID,
+		RootNodeID: rootNodeID,
+		Trigger:    &trigger,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to create trigger function: %w", err)
+		return fmt.Errorf("failed to generate trigger SQL: %w", err)
 	}
 
-	// Create trigger
-	triggerSQL := fmt.Sprintf(`
-		CREATE TRIGGER %s
-		AFTER INSERT ON contact_timeline
-		FOR EACH ROW
-		WHEN (%s)
-		EXECUTE FUNCTION %s()
-	`, functionName, eventKindFilter, functionName)
-
-	_, err = workspaceDB.ExecContext(context.Background(), triggerSQL)
-	if err != nil {
-		return fmt.Errorf("failed to create trigger: %w", err)
+	// Same order as AutomationRepository.CreateAutomationTrigger.
+	for _, stmt := range []string{
+		triggerSQL.DropTrigger,
+		triggerSQL.DropFunction,
+		triggerSQL.FunctionBody,
+		triggerSQL.TriggerDDL,
+	} {
+		if _, err := workspaceDB.ExecContext(context.Background(), stmt); err != nil {
+			return fmt.Errorf("failed to install automation trigger: %w", err)
+		}
 	}
 
 	// Update automation status to live
@@ -2486,7 +2509,10 @@ func (tdf *TestDataFactory) DeactivateAutomation(workspaceID, automationID strin
 		return fmt.Errorf("failed to get workspace DB: %w", err)
 	}
 
-	triggerName := fmt.Sprintf("automation_trigger_%s", automationID)
+	// Hyphens are stripped to match the identifier the generator produces; without this
+	// the DROP silently targets a trigger that does not exist and leaves the real one
+	// installed.
+	triggerName := fmt.Sprintf("automation_trigger_%s", strings.ReplaceAll(automationID, "-", ""))
 
 	// Drop trigger
 	_, err = workspaceDB.ExecContext(context.Background(),
@@ -2514,7 +2540,23 @@ func (tdf *TestDataFactory) DeactivateAutomation(workspaceID, automationID strin
 	return nil
 }
 
-// GetContactAutomation retrieves a contact automation record
+// FindContactAutomation returns the contact's latest enrollment in an automation, or
+// (nil, nil) when there is none. GetContactAutomation reports a missing row as an error,
+// which suits callers that require the enrollment to exist but leaves "this contact must
+// NOT be enrolled" with no clean way to assert itself.
+func (tdf *TestDataFactory) FindContactAutomation(workspaceID, automationID, email string) (*domain.ContactAutomation, error) {
+	ca, err := tdf.GetContactAutomation(workspaceID, automationID, email)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ca, nil
+}
+
+// GetContactAutomation retrieves a contact automation record, reporting a missing one as
+// an error. Use FindContactAutomation when absence is a legitimate outcome.
 func (tdf *TestDataFactory) GetContactAutomation(workspaceID, automationID, email string) (*domain.ContactAutomation, error) {
 	workspaceDB, err := tdf.workspaceRepo.GetConnection(context.Background(), workspaceID)
 	if err != nil {

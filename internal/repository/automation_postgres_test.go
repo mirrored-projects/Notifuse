@@ -3,14 +3,18 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -210,6 +214,11 @@ func TestAutomationRepository_GetByID(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, automation)
 	assert.Contains(t, err.Error(), "automation not found")
+	// Typed, so the handler can answer 404 instead of 500.
+	var notFound *domain.ErrNotFound
+	require.True(t, errors.As(err, &notFound), "not-found must be a *domain.ErrNotFound, got %T", err)
+	assert.Equal(t, "automation", notFound.Entity)
+	assert.Equal(t, automationID, notFound.ID)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
 	// Test database error
@@ -406,7 +415,9 @@ func TestAutomationRepository_Delete(t *testing.T) {
 
 	err = repo.Delete(ctx, workspaceID, automationID)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "automation not found or already deleted")
+	var notFound *domain.ErrNotFound
+	require.ErrorAs(t, err, &notFound)
+	assert.Equal(t, "automation", notFound.Entity)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
 	// Test database error (soft-delete)
@@ -421,48 +432,213 @@ func TestAutomationRepository_Delete(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestAutomationRepository_CreateAutomationTrigger(t *testing.T) {
-	db, mock, repo := setupAutomationMock(t)
-	defer func() { _ = db.Close() }()
+// withTriggerConditions attaches a contacts-source condition to the automation. The
+// compiler turns every supported leaf into a correlated subquery, which is why the
+// conditions live in the function body and get planned by a probe before install.
+func withTriggerConditions(automation *domain.Automation) *domain.Automation {
+	automation.Trigger.Conditions = &domain.TreeNode{
+		Kind: "leaf",
+		Leaf: &domain.TreeNodeLeaf{
+			Source: "contacts",
+			Contact: &domain.ContactCondition{
+				Filters: []*domain.DimensionFilter{
+					{
+						FieldName:    "country",
+						FieldType:    "string",
+						Operator:     "equals",
+						StringValues: []string{"US"},
+					},
+				},
+			},
+		},
+	}
+	return automation
+}
 
+func TestAutomationRepository_CreateAutomationTrigger(t *testing.T) {
 	ctx := context.Background()
 	workspaceID := "workspace-123"
-	automation := createTestAutomation("auto-123", workspaceID)
-	automation.Status = domain.AutomationStatusLive
 
-	// Test successful trigger creation (4 statements: drop trigger, drop function, create function, create trigger)
-	mock.ExpectExec("DROP TRIGGER IF EXISTS").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("DROP FUNCTION IF EXISTS").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE OR REPLACE FUNCTION").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TRIGGER").
-		WillReturnResult(sqlmock.NewResult(0, 0))
+	t.Run("without conditions: no probe, all DDL in one transaction", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
 
-	err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
-	assert.NoError(t, err)
-	assert.NoError(t, mock.ExpectationsWereMet())
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusLive
 
-	// Test database error on drop trigger
-	mock.ExpectExec("DROP TRIGGER IF EXISTS").
-		WillReturnError(fmt.Errorf("database error"))
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL lock_timeout").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP FUNCTION IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE OR REPLACE FUNCTION").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE TRIGGER").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
 
-	err = repo.CreateAutomationTrigger(ctx, workspaceID, automation)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to drop existing trigger")
-	assert.NoError(t, mock.ExpectationsWereMet())
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		assert.NoError(t, err)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
 
-	// Test database error on drop function
-	mock.ExpectExec("DROP TRIGGER IF EXISTS").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("DROP FUNCTION IF EXISTS").
-		WillReturnError(fmt.Errorf("database error"))
+	// The probe deliberately runs AFTER the DDL. Nothing is installed either way, because
+	// the transaction rolls back — but probing first would take ACCESS SHARE on
+	// contact_timeline and then upgrade to the ACCESS EXCLUSIVE the DROPs need, and two
+	// concurrent activations in one workspace would deadlock on that upgrade.
+	t.Run("with conditions: probe runs after the DDL, before the commit", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
 
-	err = repo.CreateAutomationTrigger(ctx, workspaceID, automation)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to drop existing function")
-	assert.NoError(t, mock.ExpectationsWereMet())
+		automation := withTriggerConditions(createTestAutomation("auto-123", workspaceID))
+		automation.Status = domain.AutomationStatusLive
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL lock_timeout").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP FUNCTION IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE OR REPLACE FUNCTION").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE TRIGGER").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("EXPLAIN SELECT").
+			WillReturnRows(sqlmock.NewRows([]string{"QUERY PLAN"}).AddRow("Result"))
+		mock.ExpectCommit()
+
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		assert.NoError(t, err)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("probe failure rolls back the whole install", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := withTriggerConditions(createTestAutomation("auto-123", workspaceID))
+		automation.Status = domain.AutomationStatusLive
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL lock_timeout").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP FUNCTION IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE OR REPLACE FUNCTION").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE TRIGGER").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("EXPLAIN SELECT").
+			WillReturnError(&pq.Error{Code: "42703", Message: `column "nope" does not exist`})
+		// No commit expectation: the rollback is what leaves the previously installed
+		// trigger in place.
+		mock.ExpectRollback()
+
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid trigger conditions")
+
+		// The condition came from the caller's trigger configuration, so it has to
+		// surface as a 400 rather than an opaque server error.
+		var conditionErr *domain.TriggerConditionError
+		assert.True(t, errors.As(err, &conditionErr))
+
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// A lock timeout or a dropped connection says nothing about the conditions. Reporting
+	// it as a bad condition would answer 400 and tell the client not to retry something
+	// that would have worked.
+	t.Run("a transient probe failure is not blamed on the conditions", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := withTriggerConditions(createTestAutomation("auto-123", workspaceID))
+		automation.Status = domain.AutomationStatusLive
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL lock_timeout").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP FUNCTION IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE OR REPLACE FUNCTION").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE TRIGGER").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		// 55P03 lock_not_available — what SET LOCAL lock_timeout produces when another
+		// activation is holding ACCESS EXCLUSIVE on contact_timeline.
+		mock.ExpectQuery("EXPLAIN SELECT").
+			WillReturnError(&pq.Error{Code: "55P03", Message: "canceling statement due to lock timeout"})
+		mock.ExpectRollback()
+
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		require.Error(t, err)
+
+		var conditionErr *domain.TriggerConditionError
+		assert.False(t, errors.As(err, &conditionErr),
+			"a lock timeout must not be reported to the caller as an invalid condition")
+
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("CREATE TRIGGER failure rolls back the drops", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusLive
+
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL lock_timeout").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP FUNCTION IF EXISTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE OR REPLACE FUNCTION").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("CREATE TRIGGER").
+			WillReturnError(fmt.Errorf("database error"))
+		// Run as separate autocommitted statements, the two DROPs would already be
+		// committed at this point: the trigger the automation was running on before the
+		// re-activation is destroyed, and an orphan function is left behind. The
+		// rollback is what keeps the previously working trigger in place.
+		mock.ExpectRollback()
+
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to create trigger")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("generator failure returns a condition error before any transaction", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusLive
+		automation.Trigger.EventKind = "contact.updated"
+		// "email" is not a settable contact field, so the generator rejects it.
+		automation.Trigger.UpdatedFields = []string{"email"}
+
+		// No ExpectBegin: reaching the driver at all would surface as a plain error
+		// instead of the TriggerConditionError asserted below.
+		err := repo.CreateAutomationTrigger(ctx, workspaceID, automation)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to generate trigger SQL")
+
+		var conditionErr *domain.TriggerConditionError
+		assert.True(t, errors.As(err, &conditionErr))
+
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestAutomationRepository_DropAutomationTrigger(t *testing.T) {
@@ -491,6 +667,87 @@ func TestAutomationRepository_DropAutomationTrigger(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to drop trigger")
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// The undo of a failed update drops the trigger the failed install left in place, and needs the
+// lock that install needed. DROP TRIGGER queues for ACCESS EXCLUSIVE on contact_timeline and
+// every write to contact_timeline queues behind it, so this drop waits no longer than the
+// install does, and gives up instead.
+func TestAutomationRepository_DropAutomationTriggerWithLockTimeout(t *testing.T) {
+	ctx := context.Background()
+	workspaceID := "workspace-123"
+	automationID := "auto-123"
+
+	t.Run("waits for its lock no longer than the install, and drops trigger and function together", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectExec(regexp.QuoteMeta("SET LOCAL lock_timeout = '5s'")).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta("DROP TRIGGER IF EXISTS automation_trigger_auto123 ON contact_timeline")).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta("DROP FUNCTION IF EXISTS automation_trigger_auto123()")).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
+
+		require.NoError(t, repo.DropAutomationTriggerWithLockTimeout(ctx, workspaceID, automationID))
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a lock it waited out drops nothing and is reported", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectExec(regexp.QuoteMeta("SET LOCAL lock_timeout = '5s'")).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DROP TRIGGER IF EXISTS").
+			WillReturnError(&pq.Error{Code: "55P03", Message: "canceling statement due to lock timeout"})
+		mock.ExpectRollback()
+
+		err := repo.DropAutomationTriggerWithLockTimeout(ctx, workspaceID, automationID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to drop trigger")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("an id that cannot name a trigger reaches no DDL", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		err := repo.DropAutomationTriggerWithLockTimeout(ctx, workspaceID, "x ON contact_timeline; DROP TABLE contacts; DROP TRIGGER IF EXISTS z")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be used in a trigger name")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// This id reaches DDL having passed through nothing: automations.delete checks only that
+// it is non-empty and never loads the row, so unlike the install path there is no length
+// cap and no format check behind it. The name is concatenated in as a bare identifier, and
+// lib/pq sends the statement with no arguments — over the simple query protocol, which
+// executes every statement in the string.
+func TestAutomationRepository_DropAutomationTrigger_RejectsInjectedIdentifier(t *testing.T) {
+	ctx := context.Background()
+	workspaceID := "workspace-123"
+
+	for _, automationID := range []string{
+		"x ON contact_timeline; DROP TABLE contacts; DROP TRIGGER IF EXISTS z",
+		"x();DROP TABLE contacts;SELECT now",
+		"auto 123",
+		`auto"quote`,
+	} {
+		db, mock, repo := setupAutomationMock(t)
+
+		// No statement expectation at all: reaching the driver is the failure.
+		err := repo.DropAutomationTrigger(ctx, workspaceID, automationID)
+		require.Error(t, err, "id %q must never be concatenated into DDL", automationID)
+		assert.Contains(t, err.Error(), "cannot be used in a trigger name")
+		assert.NoError(t, mock.ExpectationsWereMet())
+
+		_ = db.Close()
+	}
 }
 
 func TestAutomationRepository_GetContactAutomation(t *testing.T) {
@@ -533,7 +790,8 @@ func TestAutomationRepository_GetContactAutomation(t *testing.T) {
 	ca, err = repo.GetContactAutomation(ctx, workspaceID, id)
 	assert.Error(t, err)
 	assert.Nil(t, ca)
-	assert.Contains(t, err.Error(), "contact automation not found")
+	assert.Equal(t, "contact automation not found: "+id, err.Error())
+	assert.ErrorIs(t, err, domain.ErrContactAutomationNotFound)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -668,7 +926,7 @@ func TestAutomationRepository_UpdateContactAutomation(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestAutomationRepository_GetScheduledContactAutomations(t *testing.T) {
+func TestAutomationRepository_ClaimScheduledContactAutomations(t *testing.T) {
 	db, mock, repo := setupAutomationMock(t)
 	defer func() { _ = db.Close() }()
 
@@ -676,50 +934,104 @@ func TestAutomationRepository_GetScheduledContactAutomations(t *testing.T) {
 	workspaceID := "workspace-123"
 	now := time.Now().UTC()
 	limit := 100
+	lease := 5 * time.Minute
 
 	contextJSON, _ := json.Marshal(map[string]interface{}{})
-
-	// Test successful retrieval - query now joins with automations to filter by live status
-	rows := sqlmock.NewRows([]string{
+	columns := []string{
 		"id", "automation_id", "contact_email", "current_node_id", "status",
 		"exit_reason", "entered_at", "scheduled_at", "context", "retry_count", "last_error",
 		"last_retry_at", "max_retries",
-	}).AddRow(
-		"ca-1", "auto-123", "user1@example.com", "node-1", "active",
-		nil, now, now, contextJSON, 0, nil, nil, 3,
-	)
+	}
+	// One statement picks the due journeys of live automations under row locks, moves their
+	// scheduled_at ahead by the lease and returns them, oldest first.
+	claimQuery := `(?s)WITH picked AS \(\s*SELECT ca\.id, ca\.scheduled_at AS due_at\s+FROM contact_automations ca\s+JOIN automations a ON ca\.automation_id = a\.id\s+` +
+		`WHERE ca\.status = 'active'\s+AND ca\.scheduled_at <= NOW\(\)\s+AND a\.status = 'live'\s+AND a\.deleted_at IS NULL\s+` +
+		`ORDER BY ca\.scheduled_at ASC\s+LIMIT \$1\s+FOR UPDATE OF ca SKIP LOCKED\s*\), claimed AS \(\s*` +
+		`UPDATE contact_automations ca\s+SET scheduled_at = NOW\(\) \+ \$2 \* INTERVAL '1 millisecond'\s+FROM picked\s+WHERE ca\.id = picked\.id\s+RETURNING .*picked\.due_at\s*\)` +
+		`.*FROM claimed\s+ORDER BY due_at ASC`
 
-	mock.ExpectQuery("SELECT ca.* FROM contact_automations ca JOIN automations a").
-		WillReturnRows(rows)
+	claim := now.Add(lease)
+	mock.ExpectQuery(claimQuery).WithArgs(limit, lease.Milliseconds()).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow(
+			"ca-1", "auto-123", "user1@example.com", "node-1", "active",
+			nil, now, claim, contextJSON, 0, nil, nil, 3,
+		))
 
-	cas, err := repo.GetScheduledContactAutomations(ctx, workspaceID, now, limit)
+	cas, err := repo.ClaimScheduledContactAutomations(ctx, workspaceID, limit, lease)
 	assert.NoError(t, err)
-	assert.Len(t, cas, 1)
+	require.Len(t, cas, 1)
 	assert.Equal(t, "ca-1", cas[0].ID)
+	require.NotNil(t, cas[0].ScheduledAt)
+	assert.True(t, claim.Equal(*cas[0].ScheduledAt), "ScheduledAt is the claim token")
 	assert.NoError(t, mock.ExpectationsWereMet())
 
-	// Test empty result
-	mock.ExpectQuery("SELECT ca.* FROM contact_automations ca JOIN automations a").
-		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "automation_id", "contact_email", "current_node_id", "status",
-			"exit_reason", "entered_at", "scheduled_at", "context", "retry_count", "last_error",
-			"last_retry_at", "max_retries",
-		}))
+	// Nothing due
+	mock.ExpectQuery(claimQuery).WithArgs(limit, lease.Milliseconds()).
+		WillReturnRows(sqlmock.NewRows(columns))
 
-	cas, err = repo.GetScheduledContactAutomations(ctx, workspaceID, now, limit)
+	cas, err = repo.ClaimScheduledContactAutomations(ctx, workspaceID, limit, lease)
 	assert.NoError(t, err)
 	assert.Len(t, cas, 0)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
-	// Test database error
-	mock.ExpectQuery("SELECT ca.* FROM contact_automations ca JOIN automations a").
-		WillReturnError(fmt.Errorf("database error"))
+	// Database error
+	mock.ExpectQuery(claimQuery).WillReturnError(fmt.Errorf("database error"))
 
-	cas, err = repo.GetScheduledContactAutomations(ctx, workspaceID, now, limit)
+	cas, err = repo.ClaimScheduledContactAutomations(ctx, workspaceID, limit, lease)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to get scheduled contact automations")
+	assert.Contains(t, err.Error(), "failed to claim scheduled contact automations")
 	assert.Nil(t, cas)
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAutomationRepository_RenewContactAutomationClaim(t *testing.T) {
+	ctx := context.Background()
+	token := time.Date(2026, 11, 13, 8, 0, 0, 123456000, time.UTC)
+	lease := 5 * time.Minute
+	renewQuery := `UPDATE contact_automations\s+SET scheduled_at = NOW\(\) \+ \$3 \* INTERVAL '1 millisecond'\s+WHERE id = \$1 AND status = 'active' AND scheduled_at = \$2`
+
+	t.Run("the holder of the claim renews it", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(renewQuery).WithArgs("ca-1", token, lease.Milliseconds()).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		renewed, err := repo.RenewContactAutomationClaim(ctx, "ws", "ca-1", token, lease)
+		require.NoError(t, err)
+		assert.True(t, renewed)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a claim taken over or a journey that ended is not renewed", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(renewQuery).WithArgs("ca-1", token, lease.Milliseconds()).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		renewed, err := repo.RenewContactAutomationClaim(ctx, "ws", "ca-1", token, lease)
+		require.NoError(t, err)
+		assert.False(t, renewed)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a database error is wrapped", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(renewQuery).WillReturnError(fmt.Errorf("db down"))
+
+		renewed, err := repo.RenewContactAutomationClaim(ctx, "ws", "ca-1", token, lease)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to renew contact automation claim")
+		assert.False(t, renewed)
+	})
+
+	t.Run("an unreadable result is an error", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(renewQuery).WillReturnResult(sqlmock.NewErrorResult(fmt.Errorf("no count")))
+
+		renewed, err := repo.RenewContactAutomationClaim(ctx, "ws", "ca-1", token, lease)
+		require.Error(t, err)
+		assert.False(t, renewed)
+	})
 }
 
 func TestAutomationRepository_CreateNodeExecution(t *testing.T) {
@@ -1163,23 +1475,100 @@ func TestAutomationRepository_List_ScanError(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestAutomationRepository_GetScheduledContactAutomations_ScanError(t *testing.T) {
+// A journey whose saved context is not a JSON object is claimed with no context instead of
+// failing the claim, which would leave the whole batch to wait out its lease.
+func TestAutomationRepository_ClaimScheduledContactAutomations_ContextNotAnObject(t *testing.T) {
+	db, mock, repo := setupAutomationMock(t)
+	defer func() { _ = db.Close() }()
+
+	now := time.Now().UTC()
+	columns := []string{
+		"id", "automation_id", "contact_email", "current_node_id", "status",
+		"exit_reason", "entered_at", "scheduled_at", "context", "retry_count", "last_error",
+		"last_retry_at", "max_retries",
+	}
+	row := func(id string, context []byte) []driver.Value {
+		return []driver.Value{id, "auto-1", id + "@example.com", "node-1", "active", nil, now, now, context, 0, nil, nil, 3}
+	}
+	mock.ExpectQuery("WITH picked AS").WillReturnRows(sqlmock.NewRows(columns).
+		AddRow(row("ca-1", []byte(`{"a":1}`))...).
+		AddRow(row("ca-2", []byte(`[1]`))...).
+		AddRow(row("ca-3", []byte(`{"c":3}`))...))
+
+	cas, err := repo.ClaimScheduledContactAutomations(context.Background(), "ws", 10, 5*time.Minute)
+	require.NoError(t, err)
+	require.Len(t, cas, 3)
+	assert.Equal(t, map[string]interface{}{"a": float64(1)}, cas[0].Context)
+	assert.Nil(t, cas[1].Context)
+	assert.Equal(t, map[string]interface{}{"c": float64(3)}, cas[2].Context)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAutomationRepository_ReleaseContactAutomationClaim(t *testing.T) {
+	ctx := context.Background()
+	token := time.Date(2026, 11, 14, 8, 0, 0, 123456000, time.UTC)
+	releaseQuery := `UPDATE contact_automations\s+SET scheduled_at = NOW\(\)\s+WHERE id = \$1 AND status = 'active' AND scheduled_at = \$2`
+
+	t.Run("the holder of the claim hands it back", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(releaseQuery).WithArgs("ca-1", token).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		released, err := repo.ReleaseContactAutomationClaim(ctx, "ws", "ca-1", token)
+		require.NoError(t, err)
+		assert.True(t, released)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a claim taken over or a journey that ended is left alone", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(releaseQuery).WithArgs("ca-1", token).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		released, err := repo.ReleaseContactAutomationClaim(ctx, "ws", "ca-1", token)
+		require.NoError(t, err)
+		assert.False(t, released)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a database error is wrapped", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(releaseQuery).WillReturnError(fmt.Errorf("db down"))
+
+		released, err := repo.ReleaseContactAutomationClaim(ctx, "ws", "ca-1", token)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to release contact automation claim")
+		assert.False(t, released)
+	})
+
+	t.Run("an unreadable result is an error", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(releaseQuery).WillReturnResult(sqlmock.NewErrorResult(fmt.Errorf("no count")))
+
+		released, err := repo.ReleaseContactAutomationClaim(ctx, "ws", "ca-1", token)
+		require.Error(t, err)
+		assert.False(t, released)
+	})
+}
+
+func TestAutomationRepository_ClaimScheduledContactAutomations_ScanError(t *testing.T) {
 	db, mock, repo := setupAutomationMock(t)
 	defer func() { _ = db.Close() }()
 
 	ctx := context.Background()
 	workspaceID := "workspace-123"
-	now := time.Now().UTC()
 	limit := 100
 
 	// Return rows with wrong number of columns
 	rows := sqlmock.NewRows([]string{"id", "automation_id"}).
 		AddRow("ca-1", "auto-123")
 
-	mock.ExpectQuery("SELECT ca.* FROM contact_automations ca JOIN automations a").
+	mock.ExpectQuery("WITH picked AS").
 		WillReturnRows(rows)
 
-	cas, err := repo.GetScheduledContactAutomations(ctx, workspaceID, now, limit)
+	cas, err := repo.ClaimScheduledContactAutomations(ctx, workspaceID, limit, 5*time.Minute)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to scan contact automation row")
 	assert.Nil(t, cas)
@@ -1302,7 +1691,9 @@ func TestAutomationRepository_Delete_NotFound(t *testing.T) {
 
 	err := repo.Delete(ctx, workspaceID, automationID)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "automation not found or already deleted")
+	var notFound *domain.ErrNotFound
+	require.ErrorAs(t, err, &notFound)
+	assert.Equal(t, "automation", notFound.Entity)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -1533,4 +1924,307 @@ func TestAutomationRepository_ListContactAutomations_DataQueryError(t *testing.T
 	assert.Equal(t, 0, count)
 	assert.Nil(t, cas)
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// UpdateIfStatus is the optimistic lock the three status transitions write through. Without
+// it, Update writes back the status it read a moment earlier, so a Pause that lands between
+// that read and that write is silently reverted to live — and the trigger it dropped is never
+// reinstalled, leaving an automation that shows Live and enrols nobody.
+func TestAutomationRepository_UpdateIfStatus(t *testing.T) {
+	ctx := context.Background()
+	workspaceID := "workspace-123"
+
+	t.Run("writes and reports true when the stored status still matches", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusPaused
+
+		// The predicate belongs in the WHERE clause, not in a re-read before it: a re-read
+		// narrows the window, only the predicate closes it.
+		mock.ExpectExec(`UPDATE automations SET .* WHERE .*status`).
+			WithArgs(
+				automation.Name,
+				automation.Status,
+				automation.ListID,
+				sqlmock.AnyArg(), // trigger_config JSON
+				automation.TriggerSQL,
+				automation.RootNodeID,
+				sqlmock.AnyArg(), // nodes JSON
+				automation.ExitOnReply,
+				sqlmock.AnyArg(), // updated_at
+				automation.ID,
+				workspaceID,
+				domain.AutomationStatusLive, // expected status
+			).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, automation, domain.AutomationStatusLive)
+		assert.NoError(t, err)
+		assert.True(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("reports false without an error when another transition got there first", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusPaused
+
+		mock.ExpectExec(`UPDATE automations SET .* WHERE .*status`).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		// Not an error: a lost race is a normal outcome the caller turns into a 409, and
+		// "automation not found" — what the unconditional Update says — would be a lie.
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, automation, domain.AutomationStatusLive)
+		assert.NoError(t, err)
+		assert.False(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a database error", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+
+		mock.ExpectExec(`UPDATE automations SET`).
+			WillReturnError(errors.New("connection reset"))
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, automation, domain.AutomationStatusLive)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "connection reset")
+		assert.False(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a rows-affected error", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		automation := createTestAutomation("auto-123", workspaceID)
+
+		mock.ExpectExec(`UPDATE automations SET`).
+			WillReturnResult(sqlmock.NewErrorResult(errors.New("driver does not support RowsAffected")))
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, automation, domain.AutomationStatusLive)
+		assert.Error(t, err)
+		assert.False(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// A write that leaves an automation live needs the lists it requires to exist. It locks them in
+// the transaction that writes the row, so a list deletion either finishes first and is seen
+// here, or waits for this write and then sees the automation live.
+func TestAutomationRepository_UpdateIfStatus_RequiredLists(t *testing.T) {
+	ctx := context.Background()
+	workspaceID := "workspace-123"
+
+	const lockQuery = `SELECT id, name, deleted_at IS NOT NULL FROM lists WHERE id = ANY($1) ORDER BY id FOR SHARE`
+	lockColumns := []string{"id", "name", "deleted"}
+
+	// Live, sending email to its own list, triggered by another list's events, and adding
+	// contacts to a third: RequiredListIDs names them in that order.
+	liveAutomation := func() *domain.Automation {
+		listID := "list-watched"
+		automation := createTestAutomation("auto-123", workspaceID)
+		automation.Status = domain.AutomationStatusLive
+		automation.ListID = "list-own"
+		automation.Trigger = &domain.TimelineTriggerConfig{
+			EventKind: "list.subscribed", ListID: &listID, Frequency: domain.TriggerFrequencyEveryTime,
+		}
+		automation.Nodes = []*domain.AutomationNode{
+			{ID: "node-email", AutomationID: "auto-123", Type: domain.NodeTypeEmail, Config: map[string]interface{}{"template_id": "tpl"}},
+			{ID: "node-add", AutomationID: "auto-123", Type: domain.NodeTypeAddToList, Config: map[string]interface{}{"list_id": "list-target", "status": "active"}},
+		}
+		return automation
+	}
+	required := pq.Array([]string{"list-own", "list-watched", "list-target"})
+
+	t.Run("locks the lists it requires and writes in the same transaction", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-own", "Own", false).AddRow("list-target", "Target", false).AddRow("list-watched", "Watched", false))
+		mock.ExpectExec(`UPDATE automations SET .* WHERE .*status`).
+			WithArgs(
+				sqlmock.AnyArg(),            // name
+				domain.AutomationStatusLive, // the status written
+				"list-own",
+				sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+				"auto-123", workspaceID,
+				domain.AutomationStatusPaused, // the status expected
+			).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		require.NoError(t, err)
+		assert.True(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("refuses when a list it requires is deleted, naming it, and writes nothing", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-own", "Own", true).AddRow("list-target", "Target", false).AddRow("list-watched", "Watched", true))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		var refusal *domain.AutomationDeletedListError
+		require.True(t, errors.As(err, &refusal), "got %v", err)
+		assert.Equal(t, "auto-123", refusal.AutomationID)
+		assert.Equal(t, []domain.ListRef{{ID: "list-own", Name: "Own"}, {ID: "list-watched", Name: "Watched"}}, refusal.Lists)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("refuses a list with no row, by its id, as one that does not exist", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).AddRow("list-own", "Own", false).AddRow("list-watched", "Watched", false))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		var refusal *domain.AutomationDeletedListError
+		require.True(t, errors.As(err, &refusal), "got %v", err)
+		assert.Equal(t, []domain.ListRef{{ID: "list-target", Missing: true}}, refusal.Lists)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// The rows come back in id order, the order the locks are taken in; the refusal names the
+	// lists in the order the automation uses them, whether deleted or missing.
+	t.Run("names the lists it refuses in the order the automation uses them", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-target", "Target", true).AddRow("list-watched", "Watched", false))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		var refusal *domain.AutomationDeletedListError
+		require.True(t, errors.As(err, &refusal), "got %v", err)
+		assert.Equal(t, []domain.ListRef{{ID: "list-own", Missing: true}, {ID: "list-target", Name: "Target"}}, refusal.Lists)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("reports false and commits nothing when another transition got there first", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-own", "Own", false).AddRow("list-target", "Target", false).AddRow("list-watched", "Watched", false))
+		mock.ExpectExec(`UPDATE automations SET .* WHERE .*status`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		require.NoError(t, err)
+		assert.False(t, updated)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a failed lock and writes nothing", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).WillReturnError(errors.New("lock timeout"))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lock timeout")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a failed write", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-own", "Own", false).AddRow("list-target", "Target", false).AddRow("list-watched", "Watched", false))
+		mock.ExpectExec(`UPDATE automations SET`).WillReturnError(errors.New("connection reset"))
+		mock.ExpectRollback()
+
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "connection reset")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a failed begin and a failed commit", func(t *testing.T) {
+		db, mock, repo := setupAutomationMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin().WillReturnError(errors.New("too many connections"))
+		updated, err := repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "too many connections")
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(lockQuery)).WithArgs(required).
+			WillReturnRows(sqlmock.NewRows(lockColumns).
+				AddRow("list-own", "Own", false).AddRow("list-target", "Target", false).AddRow("list-watched", "Watched", false))
+		mock.ExpectExec(`UPDATE automations SET`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit().WillReturnError(errors.New("connection reset"))
+		updated, err = repo.UpdateIfStatus(ctx, workspaceID, liveAutomation(), domain.AutomationStatusPaused)
+		assert.False(t, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to commit")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// Pausing, and any change to a paused or draft automation, may name a deleted list: it is
+	// going live again that is refused. Nor does a live automation that requires no list pay
+	// for a lock.
+	t.Run("takes no lock for a write that does not leave the automation live, or requires no list", func(t *testing.T) {
+		paused := liveAutomation()
+		paused.Status = domain.AutomationStatusPaused
+
+		noLists := createTestAutomation("auto-123", workspaceID)
+		noLists.Status = domain.AutomationStatusLive
+		noLists.Nodes = []*domain.AutomationNode{
+			{ID: "node-delay", AutomationID: "auto-123", Type: domain.NodeTypeDelay, Config: map[string]interface{}{"duration": 1, "unit": "days"}},
+		}
+
+		for name, automation := range map[string]*domain.Automation{"paused": paused, "live, requiring no list": noLists} {
+			t.Run(name, func(t *testing.T) {
+				db, mock, repo := setupAutomationMock(t)
+				defer func() { _ = db.Close() }()
+
+				// No Begin, no lock: the write alone.
+				mock.ExpectExec(`UPDATE automations SET .* WHERE .*status`).WillReturnResult(sqlmock.NewResult(0, 1))
+
+				updated, err := repo.UpdateIfStatus(ctx, workspaceID, automation, domain.AutomationStatusLive)
+				require.NoError(t, err)
+				assert.True(t, updated)
+				assert.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
 }

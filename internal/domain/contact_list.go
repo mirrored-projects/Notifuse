@@ -34,6 +34,32 @@ func IsTerminalContactListStatus(status ContactListStatus) bool {
 	return status == ContactListStatusBounced || status == ContactListStatusComplained
 }
 
+// IsOptOutContactListStatus reports whether a status records that the contact must not be
+// mailed on the list: an unsubscribe, a bounce or a complaint. Nothing writes a contact
+// out of one of them implicitly; see ContactListStatusTransitionAllowed.
+func IsOptOutContactListStatus(status ContactListStatus) bool {
+	return status == ContactListStatusUnsubscribed || IsTerminalContactListStatus(status)
+}
+
+// ContactListStatusTransitionAllowed reports whether a plain status change, one that does
+// not ask to re-subscribe, may move a row from one status to another. A row that is not
+// opted out may go anywhere. An opted-out row may only move to a stronger opt-out:
+// unsubscribed to bounced or complained, bounced to complained. A complaint is final.
+// Leaving an opt-out for active is a re-subscription, which only an explicit
+// resubscribe flag performs (ResubscribeContactToList).
+func ContactListStatusTransitionAllowed(from, to ContactListStatus) bool {
+	if from == to || !IsOptOutContactListStatus(from) {
+		return true
+	}
+	switch from {
+	case ContactListStatusUnsubscribed:
+		return IsTerminalContactListStatus(to)
+	case ContactListStatusBounced:
+		return to == ContactListStatusComplained
+	}
+	return false
+}
+
 // ContactList represents the relationship between a contact and a list
 type ContactList struct {
 	Email     string            `json:"email"`
@@ -255,6 +281,10 @@ type UpdateContactListStatusRequest struct {
 	Email       string `json:"email"`
 	ListID      string `json:"list_id"`
 	Status      string `json:"status"`
+	// Resubscribe sets an unsubscribed row back to active, which a plain status change
+	// refuses. Only with status active. A console user may also clear a bounce this
+	// way; an API key may not, and nobody can clear a complaint.
+	Resubscribe bool `json:"resubscribe,omitempty"`
 }
 
 func (r *UpdateContactListStatusRequest) Validate() (workspaceID string, list *ContactList, err error) {
@@ -294,6 +324,10 @@ func (r *UpdateContactListStatusRequest) Validate() (workspaceID string, list *C
 
 	if !validStatus {
 		return "", nil, fmt.Errorf("invalid status: %s", r.Status)
+	}
+
+	if r.Resubscribe && r.Status != string(ContactListStatusActive) {
+		return "", nil, fmt.Errorf("resubscribe requires status %q", ContactListStatusActive)
 	}
 
 	return r.WorkspaceID, &ContactList{
@@ -341,21 +375,42 @@ type ContactListService interface {
 	GetListsByEmail(ctx context.Context, workspaceID string, email string) ([]*ContactList, error)
 
 	// UpdateContactListStatus updates the status of a contact on a list
-	UpdateContactListStatus(ctx context.Context, workspaceID string, email, listID string, status ContactListStatus) (*UpdateContactListStatusResult, error)
+	// A change out of an opt-out returns ErrContactListOptedOut, unless resubscribe
+	// asks for one the caller may make.
+	UpdateContactListStatus(ctx context.Context, workspaceID string, email, listID string, status ContactListStatus, resubscribe bool) (*UpdateContactListStatusResult, error)
 
 	// RemoveContactFromList removes a contact from a list
 	RemoveContactFromList(ctx context.Context, workspaceID string, email, listID string) error
 }
 
 type ContactListRepository interface {
-	// AddContactToList adds a contact to a list
+	// AddContactToList adds a contact to a list. A row that is unsubscribed, bounced or
+	// complained keeps its status: the write is skipped without an error.
 	AddContactToList(ctx context.Context, workspaceID string, contactList *ContactList) error
+
+	// ResubscribeContactToList writes contactList's status over an unsubscribed row, and
+	// over a bounced one when clearBounce is set, never over a complaint. It is the one
+	// way out of an opt-out, for the contact's own subscription and the explicit
+	// resubscribe flag. It reports whether a row was written.
+	ResubscribeContactToList(ctx context.Context, workspaceID string, contactList *ContactList, clearBounce bool) (bool, error)
 
 	// BulkAddContactsToLists adds multiple contacts to multiple lists in a single operation
 	BulkAddContactsToLists(ctx context.Context, workspaceID string, emails []string, listIDs []string, status ContactListStatus) error
 
 	// GetContactListByIDs retrieves a contact list by email and list ID
 	GetContactListByIDs(ctx context.Context, workspaceID string, email, listID string) (*ContactList, error)
+
+	// GetContactListIncludingRemoved retrieves the contact's row on the list even when
+	// they were removed from it (DeletedAt set), for checks that read the status a
+	// removal leaves in place: unsubscribed, bounced or complained
+	GetContactListIncludingRemoved(ctx context.Context, workspaceID string, email, listID string) (*ContactList, error)
+
+	// GetOptOutsRestoredOnInsert returns the rows that inserting the address into
+	// contacts would put back now on the given lists: the unsubscribes, bounces and
+	// complaints a deleted contact left, kept as hashes until the address comes back
+	// (restore_contact_opt_outs). A row of a contact removed from the list has DeletedAt
+	// set. It returns none while the address is a contact, since only an insert restores.
+	GetOptOutsRestoredOnInsert(ctx context.Context, workspaceID string, email string, listIDs []string) ([]*ContactList, error)
 
 	// GetContactsByListID retrieves all contacts for a list
 	GetContactsByListID(ctx context.Context, workspaceID string, listID string) ([]*ContactList, error)
@@ -364,7 +419,18 @@ type ContactListRepository interface {
 	GetListsByEmail(ctx context.Context, workspaceID string, email string) ([]*ContactList, error)
 
 	// UpdateContactListStatus updates the status of a contact on a list
+	// A row that is opted out only moves to a stronger opt-out
+	// (ContactListStatusTransitionAllowed); otherwise ErrContactListOptedOut.
 	UpdateContactListStatus(ctx context.Context, workspaceID string, email, listID string, status ContactListStatus) error
+
+	// MarkContactListUnsubscribed records a contact's opt-out on their row on the list
+	// and reports whether a row took it. A bounced or complained row is kept, and a
+	// removed row stays removed: unlike UpdateContactListStatus it never adds the
+	// contact back. A non-zero unchangedSince also keeps a row whose updated_at is
+	// after it, so an opt-out the provider posts again never overrides a newer
+	// subscription change; zero sets no such condition. It reports false both for a
+	// kept row and for no row at all.
+	MarkContactListUnsubscribed(ctx context.Context, workspaceID string, email, listID string, unchangedSince time.Time) (bool, error)
 
 	// RemoveContactFromList removes a contact from a list
 	RemoveContactFromList(ctx context.Context, workspaceID string, email, listID string) error
@@ -380,6 +446,23 @@ type ErrContactListNotFound struct {
 
 func (e *ErrContactListNotFound) Error() string {
 	return e.Message
+}
+
+// ErrContactListOptedOut is a status change refused because the contact opted out of the
+// list: the row stays in Status. The handler answers 409.
+type ErrContactListOptedOut struct {
+	Status ContactListStatus
+}
+
+func (e *ErrContactListOptedOut) Error() string {
+	switch e.Status {
+	case ContactListStatusUnsubscribed:
+		return "the contact unsubscribed from this list: set resubscribe to true to subscribe them again"
+	case ContactListStatusBounced:
+		return "the contact's address bounced on this list: only a console user can re-subscribe them"
+	default:
+		return fmt.Sprintf("the contact is %s on this list, which cannot be changed", e.Status)
+	}
 }
 
 // UpdateContactListStatusResult represents the result of updating a contact list status

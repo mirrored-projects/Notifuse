@@ -4,6 +4,10 @@
     description: |
       Updates the subscription status of a contact in a specific list. Can set status to active, pending, unsubscribed, bounced, or complained.
 
+      A contact who opted out keeps their opt-out. From `unsubscribed`, the status can only move to `bounced` or `complained`; from `bounced`, only to `complained`; `complained` is final. Other changes return `409` with the stored status.
+
+      To subscribe an `unsubscribed` contact again, send `status: active` with `resubscribe: true`. The audit log records it. An API key can't clear `bounced`; a user signed in to the console can, once the address works again.
+
       **Note:** This endpoint only modifies **existing** list memberships. It does not add a contact to a list. To add a contact to a list, use the `/subscribe` endpoint (for public lists) or the `/api/contacts.import` endpoint (for any list, requires authentication).
     operationId: updateContactListStatus
     security:
@@ -54,9 +58,220 @@
               $ref: '../components/schemas/common.yaml#/ErrorResponse'
             example:
               error: contact list not found
+      '409':
+        description: The contact opted out of the list and the change would undo it
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                error:
+                  type: string
+                  description: What was refused and what would be allowed
+                status:
+                  type: string
+                  enum:
+                    - unsubscribed
+                    - bounced
+                    - complained
+                  description: The status the contact keeps
+            example:
+              error: 'the contact unsubscribed from this list: set resubscribe to true to subscribe them again'
+              status: unsubscribed
       '500':
         description: Internal server error
         content:
           application/json:
             schema:
               $ref: '../components/schemas/common.yaml#/ErrorResponse'
+
+/api/contactLists.getByIDs:
+  get:
+    summary: Get a contact's membership of a list
+    description: |
+      Returns the contact's membership of the list, with its status. A contact never on the list,
+      or removed from it, answers 404. `list_name` is not filled.
+
+      Requires the lists read permission.
+    operationId: getContactListByIDs
+    tags: [Contacts]
+    security:
+      - BearerAuth: []
+    parameters:
+      - name: workspace_id
+        in: query
+        required: true
+        schema:
+          type: string
+        example: ws_1234567890
+      - name: email
+        in: query
+        required: true
+        schema:
+          type: string
+          format: email
+        example: jane@example.com
+      - name: list_id
+        in: query
+        required: true
+        schema:
+          type: string
+        example: newsletter
+    responses:
+      '200':
+        description: The membership
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/contact.yaml#/ContactListResponse'
+      '400':
+        $ref: '../components/responses.yaml#/BadRequest'
+      '401':
+        $ref: '../components/responses.yaml#/Unauthorized'
+      '403':
+        $ref: '../components/responses.yaml#/Forbidden'
+      '404':
+        description: The contact is not on the list
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: Contact list relationship not found
+      '500':
+        $ref: '../components/responses.yaml#/ServerError'
+
+/api/contactLists.getContactsByList:
+  get:
+    summary: List a list's memberships
+    description: |
+      Returns every membership of the list, whatever its status, the most recent first. Contacts
+      removed from the list are left out, and `list_name` is not filled. The response is not paginated: for a large list, use
+      `contacts.list` with its `list_id` filter.
+
+      Requires the lists read and contacts read permissions.
+    operationId: getContactsByList
+    tags: [Contacts]
+    security:
+      - BearerAuth: []
+    parameters:
+      - name: workspace_id
+        in: query
+        required: true
+        schema:
+          type: string
+        example: ws_1234567890
+      - name: list_id
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9]+$'
+        example: newsletter
+    responses:
+      '200':
+        description: The list's memberships
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/contact.yaml#/ContactListsResponse'
+      '400':
+        $ref: '../components/responses.yaml#/BadRequest'
+      '401':
+        $ref: '../components/responses.yaml#/Unauthorized'
+      '403':
+        $ref: '../components/responses.yaml#/Forbidden'
+      '404':
+        description: The list does not exist or was deleted
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+      '500':
+        $ref: '../components/responses.yaml#/ServerError'
+
+/api/contactLists.getListsByContact:
+  get:
+    summary: List a contact's memberships
+    description: |
+      Returns the contact's memberships, whatever their status, the most recent first. Lists the
+      contact was removed from are left out, and `list_name` is not filled.
+
+      Requires the lists read and contacts read permissions.
+    operationId: getListsByContact
+    tags: [Contacts]
+    security:
+      - BearerAuth: []
+    parameters:
+      - name: workspace_id
+        in: query
+        required: true
+        schema:
+          type: string
+        example: ws_1234567890
+      - name: email
+        in: query
+        required: true
+        schema:
+          type: string
+          format: email
+        example: jane@example.com
+    responses:
+      '200':
+        description: The contact's memberships
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/contact.yaml#/ContactListsResponse'
+      '400':
+        $ref: '../components/responses.yaml#/BadRequest'
+      '401':
+        $ref: '../components/responses.yaml#/Unauthorized'
+      '403':
+        $ref: '../components/responses.yaml#/Forbidden'
+      '500':
+        $ref: '../components/responses.yaml#/ServerError'
+
+/api/contactLists.removeContact:
+  post:
+    summary: Remove a contact from a list
+    description: |
+      Takes the contact off the list without unsubscribing them. The membership is removed and
+      keeps its status: it no longer appears in the list's contacts or counts, and it is not
+      counted as an unsubscribe. To record an opt-out, set the status to
+      `unsubscribed` with `contactLists.updateStatus` instead.
+
+      Subscribing the contact again (`lists.subscribe`, `contacts.import`, an automation) brings the
+      membership back, unless its status was `unsubscribed`, `bounced` or `complained`. A contact
+      never on the list answers 404; removing one already removed succeeds.
+
+      Requires the lists write and contacts write permissions.
+    operationId: removeContactFromList
+    tags: [Contacts]
+    security:
+      - BearerAuth: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../components/schemas/contact.yaml#/RemoveContactFromListRequest'
+    responses:
+      '200':
+        $ref: '../components/responses.yaml#/Success'
+      '400':
+        $ref: '../components/responses.yaml#/BadRequest'
+      '401':
+        $ref: '../components/responses.yaml#/Unauthorized'
+      '403':
+        $ref: '../components/responses.yaml#/Forbidden'
+      '404':
+        description: The contact was never on the list
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: contact list not found
+      '500':
+        $ref: '../components/responses.yaml#/ServerError'

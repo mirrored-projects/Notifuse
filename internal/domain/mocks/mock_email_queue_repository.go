@@ -96,6 +96,51 @@ func (mr *MockEmailQueueRepositoryMockRecorder) DeleteBySourceTx(arg0, arg1, arg
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteBySourceTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).DeleteBySourceTx), arg0, arg1, arg2, arg3)
 }
 
+// DeleteForEmail mocks base method.
+func (m *MockEmailQueueRepository) DeleteForEmail(arg0 context.Context, arg1, arg2 string) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteForEmail", arg0, arg1, arg2)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteForEmail indicates an expected call of DeleteForEmail.
+func (mr *MockEmailQueueRepositoryMockRecorder) DeleteForEmail(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteForEmail", reflect.TypeOf((*MockEmailQueueRepository)(nil).DeleteForEmail), arg0, arg1, arg2)
+}
+
+// DeleteTerminallyFailedBySourceTx mocks base method.
+func (m *MockEmailQueueRepository) DeleteTerminallyFailedBySourceTx(arg0 context.Context, arg1 *sql.Tx, arg2 domain.EmailQueueSourceType, arg3 string) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteTerminallyFailedBySourceTx", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteTerminallyFailedBySourceTx indicates an expected call of DeleteTerminallyFailedBySourceTx.
+func (mr *MockEmailQueueRepositoryMockRecorder) DeleteTerminallyFailedBySourceTx(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteTerminallyFailedBySourceTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).DeleteTerminallyFailedBySourceTx), arg0, arg1, arg2, arg3)
+}
+
+// DeleteTerminallyFailedOlderThan mocks base method.
+func (m *MockEmailQueueRepository) DeleteTerminallyFailedOlderThan(arg0 context.Context, arg1 string, arg2 int) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteTerminallyFailedOlderThan", arg0, arg1, arg2)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteTerminallyFailedOlderThan indicates an expected call of DeleteTerminallyFailedOlderThan.
+func (mr *MockEmailQueueRepositoryMockRecorder) DeleteTerminallyFailedOlderThan(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteTerminallyFailedOlderThan", reflect.TypeOf((*MockEmailQueueRepository)(nil).DeleteTerminallyFailedOlderThan), arg0, arg1, arg2)
+}
+
 // Enqueue mocks base method.
 func (m *MockEmailQueueRepository) Enqueue(arg0 context.Context, arg1 string, arg2 []*domain.EmailQueueEntry) error {
 	m.ctrl.T.Helper()
@@ -124,19 +169,34 @@ func (mr *MockEmailQueueRepositoryMockRecorder) EnqueueTx(arg0, arg1, arg2 inter
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnqueueTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).EnqueueTx), arg0, arg1, arg2)
 }
 
-// FetchPending mocks base method.
-func (m *MockEmailQueueRepository) FetchPending(arg0 context.Context, arg1 string, arg2 int) ([]*domain.EmailQueueEntry, error) {
+// FetchPendingForIntegration mocks base method.
+func (m *MockEmailQueueRepository) FetchPendingForIntegration(arg0 context.Context, arg1, arg2 string, arg3 int) ([]*domain.EmailQueueEntry, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "FetchPending", arg0, arg1, arg2)
+	ret := m.ctrl.Call(m, "FetchPendingForIntegration", arg0, arg1, arg2, arg3)
 	ret0, _ := ret[0].([]*domain.EmailQueueEntry)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// FetchPending indicates an expected call of FetchPending.
-func (mr *MockEmailQueueRepositoryMockRecorder) FetchPending(arg0, arg1, arg2 interface{}) *gomock.Call {
+// FetchPendingForIntegration indicates an expected call of FetchPendingForIntegration.
+func (mr *MockEmailQueueRepositoryMockRecorder) FetchPendingForIntegration(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchPending", reflect.TypeOf((*MockEmailQueueRepository)(nil).FetchPending), arg0, arg1, arg2)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchPendingForIntegration", reflect.TypeOf((*MockEmailQueueRepository)(nil).FetchPendingForIntegration), arg0, arg1, arg2, arg3)
+}
+
+// FetchPendingOrphans mocks base method.
+func (m *MockEmailQueueRepository) FetchPendingOrphans(arg0 context.Context, arg1 string, arg2 []string, arg3 int) ([]*domain.EmailQueueEntry, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FetchPendingOrphans", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].([]*domain.EmailQueueEntry)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FetchPendingOrphans indicates an expected call of FetchPendingOrphans.
+func (mr *MockEmailQueueRepositoryMockRecorder) FetchPendingOrphans(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchPendingOrphans", reflect.TypeOf((*MockEmailQueueRepository)(nil).FetchPendingOrphans), arg0, arg1, arg2, arg3)
 }
 
 // GetBySourceID mocks base method.
@@ -154,6 +214,36 @@ func (mr *MockEmailQueueRepositoryMockRecorder) GetBySourceID(arg0, arg1, arg2, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBySourceID", reflect.TypeOf((*MockEmailQueueRepository)(nil).GetBySourceID), arg0, arg1, arg2, arg3)
 }
 
+// GetSourceCounts mocks base method.
+func (m *MockEmailQueueRepository) GetSourceCounts(arg0 context.Context, arg1 string, arg2 domain.EmailQueueSourceType, arg3 string) (*domain.EmailQueueSourceCounts, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSourceCounts", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(*domain.EmailQueueSourceCounts)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSourceCounts indicates an expected call of GetSourceCounts.
+func (mr *MockEmailQueueRepositoryMockRecorder) GetSourceCounts(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSourceCounts", reflect.TypeOf((*MockEmailQueueRepository)(nil).GetSourceCounts), arg0, arg1, arg2, arg3)
+}
+
+// GetSourceCountsTx mocks base method.
+func (m *MockEmailQueueRepository) GetSourceCountsTx(arg0 context.Context, arg1 *sql.Tx, arg2 domain.EmailQueueSourceType, arg3 string) (*domain.EmailQueueSourceCounts, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSourceCountsTx", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(*domain.EmailQueueSourceCounts)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSourceCountsTx indicates an expected call of GetSourceCountsTx.
+func (mr *MockEmailQueueRepositoryMockRecorder) GetSourceCountsTx(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSourceCountsTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).GetSourceCountsTx), arg0, arg1, arg2, arg3)
+}
+
 // GetStats mocks base method.
 func (m *MockEmailQueueRepository) GetStats(arg0 context.Context, arg1 string) (*domain.EmailQueueStats, error) {
 	m.ctrl.T.Helper()
@@ -169,6 +259,21 @@ func (mr *MockEmailQueueRepositoryMockRecorder) GetStats(arg0, arg1 interface{})
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetStats", reflect.TypeOf((*MockEmailQueueRepository)(nil).GetStats), arg0, arg1)
 }
 
+// ListActiveSourcesByIntegration mocks base method.
+func (m *MockEmailQueueRepository) ListActiveSourcesByIntegration(arg0 context.Context, arg1 string, arg2 domain.EmailQueueSourceType, arg3 string) ([]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListActiveSourcesByIntegration", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].([]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListActiveSourcesByIntegration indicates an expected call of ListActiveSourcesByIntegration.
+func (mr *MockEmailQueueRepositoryMockRecorder) ListActiveSourcesByIntegration(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListActiveSourcesByIntegration", reflect.TypeOf((*MockEmailQueueRepository)(nil).ListActiveSourcesByIntegration), arg0, arg1, arg2, arg3)
+}
+
 // MarkAsFailed mocks base method.
 func (m *MockEmailQueueRepository) MarkAsFailed(arg0 context.Context, arg1, arg2, arg3 string, arg4 *time.Time) error {
 	m.ctrl.T.Helper()
@@ -181,6 +286,20 @@ func (m *MockEmailQueueRepository) MarkAsFailed(arg0 context.Context, arg1, arg2
 func (mr *MockEmailQueueRepositoryMockRecorder) MarkAsFailed(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsFailed", reflect.TypeOf((*MockEmailQueueRepository)(nil).MarkAsFailed), arg0, arg1, arg2, arg3, arg4)
+}
+
+// MarkAsPermanentlyFailed mocks base method.
+func (m *MockEmailQueueRepository) MarkAsPermanentlyFailed(arg0 context.Context, arg1, arg2, arg3 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkAsPermanentlyFailed", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MarkAsPermanentlyFailed indicates an expected call of MarkAsPermanentlyFailed.
+func (mr *MockEmailQueueRepositoryMockRecorder) MarkAsPermanentlyFailed(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsPermanentlyFailed", reflect.TypeOf((*MockEmailQueueRepository)(nil).MarkAsPermanentlyFailed), arg0, arg1, arg2, arg3)
 }
 
 // MarkAsProcessing mocks base method.
@@ -241,6 +360,35 @@ func (mr *MockEmailQueueRepositoryMockRecorder) PauseBySourceTx(arg0, arg1, arg2
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PauseBySourceTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).PauseBySourceTx), arg0, arg1, arg2, arg3)
 }
 
+// ReleaseThrottled mocks base method.
+func (m *MockEmailQueueRepository) ReleaseThrottled(arg0 context.Context, arg1, arg2, arg3 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseThrottled", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReleaseThrottled indicates an expected call of ReleaseThrottled.
+func (mr *MockEmailQueueRepositoryMockRecorder) ReleaseThrottled(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseThrottled", reflect.TypeOf((*MockEmailQueueRepository)(nil).ReleaseThrottled), arg0, arg1, arg2, arg3)
+}
+
+// ResetTerminallyFailedBySourceTx mocks base method.
+func (m *MockEmailQueueRepository) ResetTerminallyFailedBySourceTx(arg0 context.Context, arg1 *sql.Tx, arg2 domain.EmailQueueSourceType, arg3, arg4 string) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResetTerminallyFailedBySourceTx", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ResetTerminallyFailedBySourceTx indicates an expected call of ResetTerminallyFailedBySourceTx.
+func (mr *MockEmailQueueRepositoryMockRecorder) ResetTerminallyFailedBySourceTx(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResetTerminallyFailedBySourceTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).ResetTerminallyFailedBySourceTx), arg0, arg1, arg2, arg3, arg4)
+}
+
 // ResumeBySource mocks base method.
 func (m *MockEmailQueueRepository) ResumeBySource(arg0 context.Context, arg1 string, arg2 domain.EmailQueueSourceType, arg3 string) (int64, error) {
 	m.ctrl.T.Helper()
@@ -269,18 +417,4 @@ func (m *MockEmailQueueRepository) ResumeBySourceTx(arg0 context.Context, arg1 *
 func (mr *MockEmailQueueRepositoryMockRecorder) ResumeBySourceTx(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumeBySourceTx", reflect.TypeOf((*MockEmailQueueRepository)(nil).ResumeBySourceTx), arg0, arg1, arg2, arg3)
-}
-
-// SetNextRetry mocks base method.
-func (m *MockEmailQueueRepository) SetNextRetry(arg0 context.Context, arg1, arg2 string, arg3 time.Time) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetNextRetry", arg0, arg1, arg2, arg3)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// SetNextRetry indicates an expected call of SetNextRetry.
-func (mr *MockEmailQueueRepositoryMockRecorder) SetNextRetry(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetNextRetry", reflect.TypeOf((*MockEmailQueueRepository)(nil).SetNextRetry), arg0, arg1, arg2, arg3)
 }

@@ -23,7 +23,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: 'go.mod'
           cache: true
 
       - name: Install dependencies
@@ -40,6 +40,19 @@ jobs:
           # Run unit tests (exclude integration tests)
           go test -race -coverprofile=coverage-unit.txt -covermode=atomic $(go list ./... | grep -v '/tests/integration') -v
 
+      # pkg/license/pubkey_dev.go is compiled only under this tag. Without this step
+      # nothing in CI ever builds it, so the dev signing key could rot unnoticed — and
+      # the end-to-end licence tests would keep running their fail-safe branch instead
+      # of the one that actually verifies a minted grant.
+      - name: Run the licence tests under the dev signing key
+        run: make test-licence-dev
+
+      # telemetry/ is a second Go module: the step above lists packages from the root
+      # module only, so it never reaches it. Its tests are what keep the receiver's
+      # structs in step with the BigQuery schema.
+      - name: Run the telemetry receiver tests
+        run: make test-telemetry
+
       - name: Upload unit test coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
@@ -51,14 +64,26 @@ jobs:
           name: codecov-unit-tests
           flags: unit
 
+
+  # The integration suite is one package whose tests run one after the other, so it
+  # runs as several jobs, each on its own Postgres and Mailpit. Tests cannot share
+  # them: many clear every Mailpit message, and some workspaces have fixed IDs.
+  # tests/shard splits the tests by their measured durations
+  # (tests/integration/testdata/durations.json, rebuilt with
+  # `make integration-durations`); every listed test runs in exactly one job,
+  # including tests the durations file does not know.
   integration-tests:
-    # DISABLED
+    # DISABLED in the fork (needs Postgres + Mailpit shards)
     if: false
-    name: Integration Tests
+    name: Integration Tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ./
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
 
     services:
       postgres:
@@ -91,6 +116,24 @@ jobs:
           - 1025:1025
           - 8025:8025
 
+      # The S3-compatible server the docs offer self-hosters, for the file storage
+      # suite (tests/integration/file_storage_test.go): listings, folder markers and
+      # deletes from the server, and uploads through presigned URLs.
+      selfhost-s3:
+        image: notifuse/selfhost_s3:v1.4
+        env:
+          S3_BUCKET: test-bucket
+          S3_ACCESS_KEY: testkey
+          S3_SECRET_KEY: testsecret
+          S3_REGION: us-east-1
+        options: >-
+          --health-cmd "wget --quiet --tries=1 --spider http://localhost:9000/health || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+        ports:
+          - 9100:9000
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -98,7 +141,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: 'go.mod'
           cache: true
 
       - name: Install dependencies
@@ -106,7 +149,32 @@ jobs:
           go mod download
           go get github.com/DATA-DOG/go-sqlmock
 
-      - name: Run integration tests and generate coverage
+      # -tags integration pulls in the scheduler/dispatch suite. Without the flag
+      # those files build out and the HTTP dispatch branch and the lease reap go
+      # completely untested.
+      #
+      # -tags licdev makes the binary trust the committed dev signing key, so the
+      # enterprise licence the harness mints (tests/testutil/license.go) verifies
+      # and the suite runs with every gate open. A release-keyed build refuses that
+      # licence, degrades to the free tier and fails seven suites on a 402 at the
+      # fourth workspace; the harness detects that build and refuses to start
+      # rather than run degraded.
+      - name: Build the integration test binary
+        run: go test -c -race -tags integration,licdev -o integ.test ./tests/integration
+
+      - name: Pick this shard's tests
+        shell: bash
+        run: |
+          go build -o shard-tool ./tests/shard
+          ./integ.test -test.list '.*' > all-tests.txt
+          ./shard-tool assign -shards 4 -index ${{ matrix.shard }} \
+            -durations tests/integration/testdata/durations.json < all-tests.txt > shard-pattern.txt
+          ./shard-tool assign -shards 4 -index ${{ matrix.shard }} -format names \
+            -durations tests/integration/testdata/durations.json < all-tests.txt > shard-tests.txt
+          echo "$(wc -l < shard-tests.txt) of $(wc -l < all-tests.txt) tests in this shard:"
+          cat shard-tests.txt
+
+      - name: Run integration tests
         env:
           # Enable integration tests
           INTEGRATION_TESTS: true
@@ -124,7 +192,11 @@ jobs:
           DB_NAME: notifuse_test_integration
           DB_PREFIX: notifuse_test
           DB_SSLMODE: disable
+        # Naming the shell is what turns on pipefail: an unnamed shell runs
+        # `bash -e {0}`, where the tee below would hide a failing test.
+        shell: bash
         run: |
+          set -o pipefail
           # Create a test .env file for integration tests
           echo "SECRET_KEY=UayDa4OMDpm3CvIT+iSC39iDyPlsui0pNQYDEZ1pbo1LsIrO4p/aVuCBWz6LiYvzj9pc+gn0gLwRd0CoHV+nxw==" >> .env.test
           echo "ROOT_EMAIL=admin@example.com" >> .env.test
@@ -151,21 +223,147 @@ jobs:
             sleep 2
           done
 
-          # Run integration tests only with more timeout. The -race suite runs
-          # ~10-12m of test time on a good hosted runner but slow runners have
-          # been observed inflating identical tests by 40-125%, pushing a
-          # healthy run past 20m into Go's panic-on-timeout with nothing hung
-          # (the running test at the kill was 1s old). 35m keeps hang
-          # detection while tolerating the runner lottery.
-          go test -race -coverprofile=coverage-integration.txt -covermode=atomic -timeout=35m ./tests/integration/... -v
+          # The binary runs from the package directory, as `go test` would: tests
+          # read testdata/ by relative path. Slow hosted runners have been seen
+          # inflating identical tests by 40-125%; 30m leaves that margin over a
+          # shard's ~8m. pipefail (above) makes a failing test fail the step
+          # through tee.
+          #
+          # No coverage profile: its Codecov upload was already disabled. Turning
+          # it back on needs -test.coverprofile per shard (and -cover at build)
+          # plus a merge of the four profiles.
+          cd tests/integration
+          ../../integ.test -test.run "$(cat ../../shard-pattern.txt)" -test.v -test.timeout 30m 2>&1 | tee ../../shard-output.txt
 
-      # - name: Upload integration test coverage to Codecov
-      #   uses: codecov/codecov-action@v3
-      #   with:
-      #     token: ${{ secrets.CODECOV_TOKEN }}
-      #     slug: Notifuse/notifuse
-      #     file: coverage-integration.txt
-      #     fail_ci_if_error: true
-      #     verbose: true
-      #     name: codecov-integration-tests
-      #     flags: integration
+      # A panic or a timeout stops the binary and every test after it never runs,
+      # which the step above reports only as one failure. This names the tests the
+      # shard was given and did not start, so a run is never read as complete when
+      # it was not.
+      - name: Check every test of the shard ran
+        if: always()
+        shell: bash
+        run: |
+          test -f shard-tests.txt || { echo "the shard's test list was never built"; exit 1; }
+          test -f shard-output.txt || { echo "the tests never ran"; exit 1; }
+          # Not anchored at the start: stderr is merged into the log, and a line
+          # written without a newline can end up in front of a RUN line.
+          grep -oE '=== RUN   Test[A-Za-z0-9_]+$' shard-output.txt | sed 's/^=== RUN   //' | sort -u > ran.txt
+          sort -u shard-tests.txt > expected.txt
+          comm -23 expected.txt ran.txt > not-run.txt
+          if [ -s not-run.txt ]; then
+            echo "$(wc -l < not-run.txt) tests of this shard never started:"
+            cat not-run.txt
+            exit 1
+          fi
+          echo "All $(wc -l < expected.txt) tests of this shard started."
+
+  # The notification center opened in a real browser, on the real server serving the
+  # built widget (tests/integration/notification_center_browser_test.go). Email security
+  # scanners open every link of an email and run its JavaScript, so the test reads the
+  # database to check that opening a link writes nothing until the visitor clicks. It has
+  # its own job because it needs Node to build the widget and Chrome to open it; the
+  # shards above skip it.
+  browser-e2e:
+    name: Browser E2E (notification center)
+    # Pinned to the image that ships Google Chrome, as the console's e2e job is pinned
+    runs-on: ubuntu-24.04
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: notifuse_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U notifuse_test -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5433:5432
+
+      mailpit:
+        image: axllent/mailpit:latest
+        options: >-
+          --health-cmd "wget --quiet --tries=1 --spider http://localhost:8025/ || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 3
+        ports:
+          - 1025:1025
+          - 8025:8025
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: notification_center/package-lock.json
+
+      # The server serves notification_center/dist; the test fails loudly without it
+      - name: Build the notification center
+        working-directory: ./notification_center
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check that Chrome is installed
+        run: google-chrome --version
+
+      - name: Run the browser test
+        env:
+          INTEGRATION_TESTS: true
+          BROWSER_E2E: true
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 5433
+          TEST_DB_USER: notifuse_test
+          TEST_DB_PASSWORD: test_password
+          ENVIRONMENT: test
+          DB_HOST: localhost
+          DB_PORT: 5433
+          DB_USER: notifuse_test
+          DB_PASSWORD: test_password
+          DB_NAME: notifuse_test_integration
+          DB_PREFIX: notifuse_test
+          DB_SSLMODE: disable
+        # A named shell turns on pipefail, so tee does not hide a failure
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "SECRET_KEY=UayDa4OMDpm3CvIT+iSC39iDyPlsui0pNQYDEZ1pbo1LsIrO4p/aVuCBWz6LiYvzj9pc+gn0gLwRd0CoHV+nxw==" >> .env.test
+          echo "ROOT_EMAIL=admin@example.com" >> .env.test
+          for i in {1..30}; do
+            if curl -f http://localhost:8025/ > /dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          go test -tags integration,licdev -count=1 -v -timeout 15m \
+            -run '^TestNotificationCenterLinksBrowserE2E$' ./tests/integration/ 2>&1 | tee browser-e2e.txt
+          # A skipped test passes too: require that it ran and passed
+          grep -q '^--- PASS: TestNotificationCenterLinksBrowserE2E ' browser-e2e.txt
+
+  # One check to read and to require, whatever the number of shards.
+  integration-tests-result:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: [integration-tests, browser-e2e]
+    if: always()
+    steps:
+      - name: Every shard and the browser test passed
+        run: |
+          echo "shards: ${{ needs.integration-tests.result }}"
+          echo "browser test: ${{ needs.browser-e2e.result }}"
+          test "${{ needs.integration-tests.result }}" = "success"
+          test "${{ needs.browser-e2e.result }}" = "success"

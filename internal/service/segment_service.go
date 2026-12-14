@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/Notifuse/notifuse/internal/database"
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/pkg/logger"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // SegmentService handles segment operations
@@ -16,6 +19,7 @@ type SegmentService struct {
 	workspaceRepo domain.WorkspaceRepository
 	taskService   domain.TaskService
 	queryBuilder  *QueryBuilder
+	authService   domain.AuthService
 	logger        logger.Logger
 }
 
@@ -24,23 +28,87 @@ func NewSegmentService(
 	segmentRepo domain.SegmentRepository,
 	workspaceRepo domain.WorkspaceRepository,
 	taskService domain.TaskService,
+	authService domain.AuthService,
 	logger logger.Logger,
 ) *SegmentService {
 	return &SegmentService{
 		segmentRepo:   segmentRepo,
 		workspaceRepo: workspaceRepo,
 		taskService:   taskService,
+		authService:   authService,
 		queryBuilder:  NewQueryBuilder(),
 		logger:        logger,
 	}
 }
 
+// authorize confirms the caller is a member of the workspace they named and holds
+// the segments permission at the requested level.
+//
+// INVARIANT: every method below takes workspace_id from the request, and must
+// call this before touching a repository.
+//
+// Isolation is per-database, but opening a workspace database does not itself
+// establish any right to it — workspace_id selects a database and asserts
+// nothing more. This is what establishes the right.
+//
+// It returns the caller's membership so the two methods that read contact data
+// through a segment query can require contacts:read on top of segments:read.
+//
+// The returned context carries the authenticated user and must be used downstream.
+func (s *SegmentService) authorize(ctx context.Context, workspaceID string, write bool) (context.Context, *domain.UserWorkspace, error) {
+	ctx, _, userWorkspace, err := s.authService.AuthenticateUserForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return ctx, nil, fmt.Errorf("failed to authenticate user: %w", err)
+	}
+
+	permission := domain.PermissionTypeRead
+	access := "read"
+	if write {
+		permission = domain.PermissionTypeWrite
+		access = "write"
+	}
+
+	if !userWorkspace.HasPermission(domain.PermissionResourceSegments, permission) {
+		return ctx, nil, domain.NewPermissionError(
+			domain.PermissionResourceSegments,
+			permission,
+			fmt.Sprintf("Insufficient permissions: %s access to segments required", access),
+		)
+	}
+
+	return ctx, userWorkspace, nil
+}
+
+// requireContactsRead gates the methods that answer questions about contacts
+// rather than about segments.
+//
+// A segment tree compiles against contacts, contact_lists, custom_events_goals and
+// contact_timeline, so segments:read alone would make these an unbounded count
+// oracle over contact attributes, list membership, custom events and message
+// history. contacts:read narrows who can ask; it does not close the oracle — a
+// holder of both can still count contacts by any attribute the compiler accepts.
+func (s *SegmentService) requireContactsRead(userWorkspace *domain.UserWorkspace) error {
+	if !userWorkspace.HasPermission(domain.PermissionResourceContacts, domain.PermissionTypeRead) {
+		return domain.NewPermissionError(
+			domain.PermissionResourceContacts,
+			domain.PermissionTypeRead,
+			"Insufficient permissions: read access to contacts required",
+		)
+	}
+	return nil
+}
+
 // CreateSegment creates a new segment
 func (s *SegmentService) CreateSegment(ctx context.Context, req *domain.CreateSegmentRequest) (*domain.Segment, error) {
+	ctx, _, err := s.authorize(ctx, req.WorkspaceID, true)
+	if err != nil {
+		return nil, err
+	}
+
 	// Validate the request
 	segment, workspaceID, err := req.Validate()
 	if err != nil {
-		return nil, fmt.Errorf("invalid request: %w", err)
+		return nil, domain.NewValidationError(err.Error())
 	}
 
 	// Generate ID if not provided
@@ -60,9 +128,10 @@ func (s *SegmentService) CreateSegment(ctx context.Context, req *domain.CreateSe
 	segment.DBUpdatedAt = now
 
 	// Validate and generate SQL from the tree
+	// The tree is the caller's: a tree the builder cannot compile is bad input, not a fault.
 	sqlQuery, args, err := s.queryBuilder.BuildSQL(segment.Tree)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build SQL from tree: %w", err)
+		return nil, domain.NewValidationError("invalid segment tree: " + err.Error())
 	}
 
 	// Store generated SQL and args for debugging and reuse
@@ -104,7 +173,7 @@ func (s *SegmentService) CreateSegment(ctx context.Context, req *domain.CreateSe
 				SegmentID: segment.ID,
 				Version:   segment.Version,
 				BatchSize: 100,
-				StartedAt: time.Now().Format(time.RFC3339),
+				StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			},
 		},
 		MaxRuntime: 300, // 5 minutes
@@ -123,11 +192,10 @@ func (s *SegmentService) CreateSegment(ctx context.Context, req *domain.CreateSe
 			time.Sleep(100 * time.Millisecond)
 			timeoutAt := time.Now().Add(time.Duration(task.MaxRuntime) * time.Second)
 			if execErr := s.taskService.ExecuteTask(context.Background(), workspaceID, task.ID, timeoutAt); execErr != nil {
-				s.logger.WithFields(map[string]interface{}{
+				logExecutionFailure(s.logger.WithFields(map[string]interface{}{
 					"segment_id": segment.ID,
 					"task_id":    task.ID,
-					"error":      execErr.Error(),
-				}).Error("Failed to trigger immediate task execution after segment creation")
+				}), execErr, "Failed to trigger immediate task execution after segment creation")
 			}
 		}()
 	}
@@ -142,6 +210,11 @@ func (s *SegmentService) CreateSegment(ctx context.Context, req *domain.CreateSe
 
 // GetSegment retrieves a segment by ID
 func (s *SegmentService) GetSegment(ctx context.Context, req *domain.GetSegmentRequest) (*domain.Segment, error) {
+	ctx, userWorkspace, err := s.authorize(ctx, req.WorkspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+
 	if req.WorkspaceID == "" {
 		return nil, fmt.Errorf("workspace_id is required")
 	}
@@ -162,11 +235,17 @@ func (s *SegmentService) GetSegment(ctx context.Context, req *domain.GetSegmentR
 		segment.UsersCount = count
 	}
 
+	redactSegmentsForCaller(userWorkspace, segment)
 	return segment, nil
 }
 
 // ListSegments retrieves all segments for a workspace
 func (s *SegmentService) ListSegments(ctx context.Context, req *domain.GetSegmentsRequest) ([]*domain.Segment, error) {
+	ctx, userWorkspace, err := s.authorize(ctx, req.WorkspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+
 	if req.WorkspaceID == "" {
 		return nil, fmt.Errorf("workspace_id is required")
 	}
@@ -177,15 +256,36 @@ func (s *SegmentService) ListSegments(ctx context.Context, req *domain.GetSegmen
 		return nil, fmt.Errorf("failed to list segments: %w", err)
 	}
 
+	redactSegmentsForCaller(userWorkspace, segments...)
 	return segments, nil
+}
+
+// redactSegmentsForCaller removes from each segment's last error the contact's email, value and
+// the database's message for a caller without contacts:read: get and list only require
+// segments:read, and the error quotes a contact's data. The column, path, type and kind stay, so
+// the caller still learns that the segment failed and on which field.
+func redactSegmentsForCaller(userWorkspace *domain.UserWorkspace, segments ...*domain.Segment) {
+	if userWorkspace != nil && userWorkspace.HasPermission(domain.PermissionResourceContacts, domain.PermissionTypeRead) {
+		return
+	}
+	for _, segment := range segments {
+		if segment != nil {
+			segment.RedactForContactsAccess()
+		}
+	}
 }
 
 // UpdateSegment updates an existing segment
 func (s *SegmentService) UpdateSegment(ctx context.Context, req *domain.UpdateSegmentRequest) (*domain.Segment, error) {
+	ctx, _, err := s.authorize(ctx, req.WorkspaceID, true)
+	if err != nil {
+		return nil, err
+	}
+
 	// Validate the request
 	updates, workspaceID, err := req.Validate()
 	if err != nil {
-		return nil, fmt.Errorf("invalid request: %w", err)
+		return nil, domain.NewValidationError(err.Error())
 	}
 
 	// Fetch the existing segment
@@ -216,7 +316,7 @@ func (s *SegmentService) UpdateSegment(ctx context.Context, req *domain.UpdateSe
 		// Regenerate SQL and args
 		sqlQuery, args, err := s.queryBuilder.BuildSQL(existing.Tree)
 		if err != nil {
-			return nil, fmt.Errorf("failed to build SQL from updated tree: %w", err)
+			return nil, domain.NewValidationError("invalid segment tree: " + err.Error())
 		}
 		existing.GeneratedSQL = &sqlQuery
 		existing.GeneratedArgs = domain.JSONArray(args)
@@ -276,7 +376,7 @@ func (s *SegmentService) UpdateSegment(ctx context.Context, req *domain.UpdateSe
 					SegmentID: existing.ID,
 					Version:   existing.Version,
 					BatchSize: 100,
-					StartedAt: time.Now().Format(time.RFC3339),
+					StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
 				},
 			},
 			MaxRuntime: 300, // 5 minutes
@@ -295,16 +395,22 @@ func (s *SegmentService) UpdateSegment(ctx context.Context, req *domain.UpdateSe
 				time.Sleep(100 * time.Millisecond)
 				timeoutAt := time.Now().Add(time.Duration(task.MaxRuntime) * time.Second)
 				if execErr := s.taskService.ExecuteTask(context.Background(), workspaceID, task.ID, timeoutAt); execErr != nil {
-					s.logger.WithFields(map[string]interface{}{
+					logExecutionFailure(s.logger.WithFields(map[string]interface{}{
 						"segment_id": existing.ID,
 						"task_id":    task.ID,
-						"error":      execErr.Error(),
-					}).Error("Failed to trigger immediate task execution after segment update")
+					}), execErr, "Failed to trigger immediate task execution after segment update")
 				}
 			}()
 		}
 
 		existing.Status = string(domain.SegmentStatusBuilding)
+	}
+
+	// The write cleared the last error with the version bump (see the repository's UpdateSegment):
+	// the segment returned says so.
+	if treeChanged {
+		existing.LastError = nil
+		existing.LastErrorAt = nil
 	}
 
 	s.logger.WithFields(map[string]interface{}{
@@ -318,9 +424,14 @@ func (s *SegmentService) UpdateSegment(ctx context.Context, req *domain.UpdateSe
 
 // DeleteSegment deletes a segment
 func (s *SegmentService) DeleteSegment(ctx context.Context, req *domain.DeleteSegmentRequest) error {
+	ctx, _, err := s.authorize(ctx, req.WorkspaceID, true)
+	if err != nil {
+		return err
+	}
+
 	workspaceID, id, err := req.Validate()
 	if err != nil {
-		return fmt.Errorf("invalid request: %w", err)
+		return domain.NewValidationError(err.Error())
 	}
 
 	if err := s.segmentRepo.DeleteSegment(ctx, workspaceID, id); err != nil {
@@ -337,6 +448,11 @@ func (s *SegmentService) DeleteSegment(ctx context.Context, req *domain.DeleteSe
 
 // RebuildSegment triggers a rebuild of segment membership
 func (s *SegmentService) RebuildSegment(ctx context.Context, workspaceID, segmentID string) error {
+	ctx, _, err := s.authorize(ctx, workspaceID, true)
+	if err != nil {
+		return err
+	}
+
 	if workspaceID == "" {
 		return fmt.Errorf("workspace_id is required")
 	}
@@ -371,7 +487,7 @@ func (s *SegmentService) RebuildSegment(ctx context.Context, workspaceID, segmen
 				SegmentID: segment.ID,
 				Version:   segment.Version,
 				BatchSize: 100,
-				StartedAt: time.Now().Format(time.RFC3339),
+				StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			},
 		},
 		MaxRuntime: 300, // 5 minutes
@@ -388,11 +504,10 @@ func (s *SegmentService) RebuildSegment(ctx context.Context, workspaceID, segmen
 		time.Sleep(100 * time.Millisecond)
 		timeoutAt := time.Now().Add(time.Duration(task.MaxRuntime) * time.Second)
 		if execErr := s.taskService.ExecuteTask(context.Background(), workspaceID, task.ID, timeoutAt); execErr != nil {
-			s.logger.WithFields(map[string]interface{}{
+			logExecutionFailure(s.logger.WithFields(map[string]interface{}{
 				"segment_id": segmentID,
 				"task_id":    task.ID,
-				"error":      execErr.Error(),
-			}).Error("Failed to trigger immediate task execution after segment rebuild")
+			}), execErr, "Failed to trigger immediate task execution after segment rebuild")
 		}
 	}()
 
@@ -408,6 +523,14 @@ func (s *SegmentService) RebuildSegment(ctx context.Context, workspaceID, segmen
 // PreviewSegment executes the segment query and returns a preview of matching contacts
 // This does NOT save the results to the database
 func (s *SegmentService) PreviewSegment(ctx context.Context, workspaceID string, tree *domain.TreeNode, limit int) (*domain.PreviewSegmentResponse, error) {
+	ctx, userWorkspace, err := s.authorize(ctx, workspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireContactsRead(userWorkspace); err != nil {
+		return nil, err
+	}
+
 	if workspaceID == "" {
 		return nil, fmt.Errorf("workspace_id is required")
 	}
@@ -420,13 +543,13 @@ func (s *SegmentService) PreviewSegment(ctx context.Context, workspaceID string,
 
 	// Validate the tree
 	if err := tree.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid tree: %w", err)
+		return nil, domain.NewValidationError("invalid segment tree: " + err.Error())
 	}
 
 	// Build SQL from tree
 	sqlQuery, args, err := s.queryBuilder.BuildSQL(tree)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build SQL: %w", err)
+		return nil, domain.NewValidationError("invalid segment tree: " + err.Error())
 	}
 
 	s.logger.WithFields(map[string]interface{}{
@@ -438,6 +561,9 @@ func (s *SegmentService) PreviewSegment(ctx context.Context, workspaceID string,
 	// Get count using repository method
 	totalCount, err := s.segmentRepo.PreviewSegment(ctx, workspaceID, sqlQuery, args, limit)
 	if err != nil {
+		if valueErr := s.diagnosePreviewError(ctx, workspaceID, tree, err); valueErr != nil {
+			return nil, valueErr
+		}
 		return nil, fmt.Errorf("failed to preview segment: %w", err)
 	}
 
@@ -450,8 +576,39 @@ func (s *SegmentService) PreviewSegment(ctx context.Context, workspaceID string,
 	}, nil
 }
 
+// diagnosePreviewError turns a preview that failed on a value it could not convert into a
+// *domain.SegmentValueError naming the contact and the value, and returns nil for any other
+// failure, or when the tree casts no custom JSON value that could have raised (a bound value that
+// does not convert, for instance). The diagnosis searches every contact, under
+// segmentDiagnosisTimeout; past it the error carries the database's message alone. The caller
+// holds contacts:read, so naming the contact discloses nothing it could not read.
+func (s *SegmentService) diagnosePreviewError(ctx context.Context, workspaceID string, tree *domain.TreeNode, err error) *domain.SegmentValueError {
+	if !database.IsDataConversionError(err) {
+		return nil
+	}
+	var cause *pq.Error
+	if !errors.As(err, &cause) {
+		return nil
+	}
+	workspaceDB, connErr := s.workspaceRepo.GetConnection(ctx, workspaceID)
+	if connErr != nil {
+		return nil
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, segmentDiagnosisTimeout)
+	defer cancel()
+	return diagnoseSegmentValue(diagCtx, workspaceDB, tree, cause, nil)
+}
+
 // GetSegmentContacts retrieves contacts that belong to a segment
 func (s *SegmentService) GetSegmentContacts(ctx context.Context, workspaceID, segmentID string, limit, offset int) ([]string, error) {
+	ctx, userWorkspace, err := s.authorize(ctx, workspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireContactsRead(userWorkspace); err != nil {
+		return nil, err
+	}
+
 	if workspaceID == "" {
 		return nil, fmt.Errorf("workspace_id is required")
 	}
@@ -501,6 +658,47 @@ func (s *SegmentService) GetSegmentContacts(ctx context.Context, workspaceID, se
 	}
 
 	return emails, nil
+}
+
+// GetSegmentContactDetails retrieves the contacts belonging to a segment as whole
+// records, most recently joined first.
+//
+// It reads more about each contact than GetSegmentContacts does, so it carries the
+// same two gates: segments:read to look through the segment, contacts:read for the
+// contact fields it hands back.
+func (s *SegmentService) GetSegmentContactDetails(ctx context.Context, workspaceID, segmentID string, limit, offset int) ([]*domain.SegmentContactDetail, error) {
+	ctx, userWorkspace, err := s.authorize(ctx, workspaceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireContactsRead(userWorkspace); err != nil {
+		return nil, err
+	}
+
+	if workspaceID == "" {
+		return nil, fmt.Errorf("workspace_id is required")
+	}
+	if segmentID == "" {
+		return nil, fmt.Errorf("segment_id is required")
+	}
+	// Same clamps as GetSegmentContacts: a caller that omits a limit gets a page,
+	// and no caller can pull the whole segment in one request.
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	details, err := s.segmentRepo.GetSegmentContactDetails(ctx, workspaceID, segmentID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get segment contact details: %w", err)
+	}
+
+	return details, nil
 }
 
 // calculateNext5AMInTimezone calculates the next occurrence of 5:00 AM in the given timezone

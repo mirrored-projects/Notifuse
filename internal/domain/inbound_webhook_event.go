@@ -14,7 +14,15 @@ import (
 // Permanent (client/config) errors for inbound reply processing. The HTTP handler maps
 // these to 4xx so the provider stops retrying, instead of 5xx (which triggers retries).
 var (
+	// ErrInboundIntegrationNotFound is also the email provider webhook's error for an
+	// integration ID the workspace does not have.
 	ErrInboundIntegrationNotFound = errors.New("inbound: integration not found")
+	// ErrWebhookProviderUnsupported: the email provider webhook names an integration whose
+	// kind sends no delivery events.
+	ErrWebhookProviderUnsupported = errors.New("webhook: the integration is not an email provider that sends events")
+	// ErrWebhookPayloadInvalid wraps the error of a provider's parser that refused the
+	// payload of the email provider webhook.
+	ErrWebhookPayloadInvalid = errors.New("webhook: invalid payload")
 	ErrInboundProviderUnsupported = errors.New("inbound: provider does not support inbound replies")
 	// ErrInboundControlMessage signals that a ReplyParser handled a provider control
 	// message (e.g. an SNS subscription confirmation) rather than a real reply. The caller
@@ -37,6 +45,11 @@ const (
 
 	// EmailEventComplaint indicates a complaint was filed for the email
 	EmailEventComplaint EmailEventType = "complaint"
+
+	// EmailEventUnsubscribe indicates the recipient unsubscribed through the provider,
+	// as Mailjet's "unsub" event reports. It is recorded as the email's own unsubscribe
+	// link records an opt-out.
+	EmailEventUnsubscribe EmailEventType = "unsubscribe"
 
 	// EmailEventReply indicates the contact replied to an email we sent. Unlike the
 	// other (outbound-tracking) event types, a reply is an inbound message: the
@@ -84,6 +97,18 @@ const (
 	// WebhookSourceSendGrid indicates webhook from SendGrid
 	WebhookSourceSendGrid WebhookSource = "sendgrid"
 )
+
+// WebhookSources are the accepted values of the source filter of inboundWebhookEvents.list.
+var WebhookSources = []WebhookSource{
+	WebhookSourceSES,
+	WebhookSourcePostmark,
+	WebhookSourceMailgun,
+	WebhookSourceSparkPost,
+	WebhookSourceMailjet,
+	WebhookSourceSMTP,
+	WebhookSourceSupabase,
+	WebhookSourceSendGrid,
+}
 
 // InboundWebhookEvent represents an event received from an email provider or integration webhook
 type InboundWebhookEvent struct {
@@ -163,6 +188,7 @@ type InboundWebhookEventListParams struct {
 	EventType      EmailEventType `json:"event_type,omitempty"`
 	RecipientEmail string         `json:"recipient_email,omitempty"`
 	MessageID      string         `json:"message_id,omitempty"`
+	Source         WebhookSource  `json:"source,omitempty"`
 
 	// Time range filters
 	TimestampAfter  *time.Time `json:"timestamp_after,omitempty"`
@@ -177,6 +203,7 @@ func (p *InboundWebhookEventListParams) FromQuery(query url.Values) error {
 	p.EventType = EmailEventType(query.Get("event_type"))
 	p.RecipientEmail = query.Get("recipient_email")
 	p.MessageID = query.Get("message_id")
+	p.Source = WebhookSource(query.Get("source"))
 
 	// Parse limit
 	if limitStr := query.Get("limit"); limitStr != "" {
@@ -222,12 +249,19 @@ func (p *InboundWebhookEventListParams) Validate() error {
 			string(EmailEventDelivered),
 			string(EmailEventBounce),
 			string(EmailEventComplaint),
+			string(EmailEventUnsubscribe),
 			string(EmailEventReply),
 			string(EmailEventAutoReply),
+			string(EmailEventAuthEmail),
+			string(EmailEventBeforeUserCreated),
 		}
 		if !govalidator.IsIn(string(p.EventType), validEventTypes...) {
 			return fmt.Errorf("invalid event type: %s", p.EventType)
 		}
+	}
+
+	if p.Source != "" && !isWebhookSource(p.Source) {
+		return fmt.Errorf("invalid source: %s", p.Source)
 	}
 
 	// Validate contact email if provided
@@ -243,6 +277,15 @@ func (p *InboundWebhookEventListParams) Validate() error {
 	}
 
 	return nil
+}
+
+func isWebhookSource(source WebhookSource) bool {
+	for _, s := range WebhookSources {
+		if s == source {
+			return true
+		}
+	}
+	return false
 }
 
 // InboundWebhookEventListResult contains the result of a ListInboundWebhookEvents operation
@@ -272,6 +315,11 @@ type InboundWebhookEventRepository interface {
 	// StoreEvents stores an inbound webhook event in the database
 	StoreEvents(ctx context.Context, workspaceID string, events []*InboundWebhookEvent) error
 
+	// FirstStoredAt returns, for each given event ID already stored, the
+	// created_at of its row: when Notifuse first received the event. IDs with no
+	// row are absent from the map. An empty list runs no query.
+	FirstStoredAt(ctx context.Context, workspaceID string, ids []string) (map[string]time.Time, error)
+
 	// StoreReplyEvent inserts a single inbound reply event, deduplicating on the reply's
 	// Message-ID. Returns inserted=false when an event with the same Message-ID already
 	// exists (a provider retry), so the caller can avoid re-firing side effects.
@@ -280,14 +328,22 @@ type InboundWebhookEventRepository interface {
 	// ListEvents retrieves all inbound webhook events for a workspace
 	ListEvents(ctx context.Context, workspaceID string, params InboundWebhookEventListParams) (*InboundWebhookEventListResult, error)
 
-	// DeleteForEmail deletes all inbound webhook events for a specific email
+	// DeleteForEmail redacts a contact out of every inbound webhook event.
+	//
+	// It does NOT delete the rows, despite the name: the events are provider
+	// facts about deliverability, not contact data, so the address and the raw
+	// payload are cleared and the rows stay.
 	DeleteForEmail(ctx context.Context, workspaceID, email string) error
 
 	// CountConsecutiveSoftBounces returns, for each given recipient email, the
-	// number of countable soft-bounce events recorded since that email's last
-	// successful delivery (or all-time if it has never been delivered to).
-	// Events whose bounce subtype describes a message-level rejection
-	// (MessageTooLarge, ContentRejected, AttachmentRejected) are excluded.
+	// number of emails sent to it with a countable bounce recorded since that
+	// address's last successful delivery (or all-time if it has never been
+	// delivered to); several bounces of one email count once.
+	// Only bounces of emails sent to that address count: an event's message ID
+	// must name a message_history row whose contact_email is the address.
+	// SES message-level rejections (MessageTooLarge, ContentRejected,
+	// AttachmentRejected) and the Postmark reports ClassifyBounce ignores are
+	// excluded.
 	// The returned map only contains entries with a positive count.
 	CountConsecutiveSoftBounces(ctx context.Context, workspaceID string, emails []string) (map[string]int, error)
 }

@@ -52,6 +52,9 @@ func (h *ContactListHandler) handleGetByIDs(w http.ResponseWriter, r *http.Reque
 
 	contactList, err := h.service.GetContactListByIDs(r.Context(), req.WorkspaceID, req.Email, req.ListID)
 	if err != nil {
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
 		if _, ok := err.(*domain.ErrContactListNotFound); ok {
 			WriteJSONError(w, "Contact list relationship not found", http.StatusNotFound)
 			return
@@ -81,6 +84,9 @@ func (h *ContactListHandler) handleGetContactsByList(w http.ResponseWriter, r *h
 
 	contactLists, err := h.service.GetContactsByListID(r.Context(), req.WorkspaceID, req.ListID)
 	if err != nil {
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get contacts by list")
 		WriteJSONError(w, "Failed to get contacts by list", http.StatusInternalServerError)
 		return
@@ -106,6 +112,9 @@ func (h *ContactListHandler) handleGetListsByContact(w http.ResponseWriter, r *h
 
 	contactLists, err := h.service.GetListsByEmail(r.Context(), req.WorkspaceID, req.Email)
 	if err != nil {
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get lists by contact")
 		WriteJSONError(w, "Failed to get lists by contact", http.StatusInternalServerError)
 		return
@@ -117,6 +126,11 @@ func (h *ContactListHandler) handleGetListsByContact(w http.ResponseWriter, r *h
 }
 
 func (h *ContactListHandler) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	// Audited only when a contact who had opted out was subscribed again, which the
+	// service marks; every other call, refusals and malformed requests included, is
+	// data plane and skipped.
+	defer skipAuditUnlessResubscribed(r)
+
 	if r.Method != http.MethodPost {
 		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -136,8 +150,21 @@ func (h *ContactListHandler) handleUpdateStatus(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	result, err := h.service.UpdateContactListStatus(r.Context(), workspaceID, contactList.Email, contactList.ListID, contactList.Status)
+	result, err := h.service.UpdateContactListStatus(r.Context(), workspaceID, contactList.Email, contactList.ListID, contactList.Status, req.Resubscribe)
 	if err != nil {
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
+		// The contact opted out and the change would undo it: the caller's request, not
+		// a fault, and the message says what would be allowed.
+		var optedOut *domain.ErrContactListOptedOut
+		if errors.As(err, &optedOut) {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"error":  optedOut.Error(),
+				"status": optedOut.Status,
+			})
+			return
+		}
 		if _, ok := err.(*domain.ErrContactListNotFound); ok {
 			WriteJSONError(w, err.Error(), http.StatusNotFound)
 			return
@@ -171,6 +198,9 @@ func (h *ContactListHandler) handleRemoveContact(w http.ResponseWriter, r *http.
 
 	err := h.service.RemoveContactFromList(r.Context(), req.WorkspaceID, req.Email, req.ListID)
 	if err != nil {
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
 		h.logger.WithField("error", err.Error()).Error("Failed to remove contact from list")
 		// Surface "not in list" as 404 with the canonical error text so callers
 		// (notably the contacts bulk remove flow) can map it to a "Skipped"
@@ -187,4 +217,13 @@ func (h *ContactListHandler) handleRemoveContact(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success": true,
 	})
+}
+
+// skipAuditUnlessResubscribed drops the audit record of lists.subscribe and
+// contactLists.updateStatus unless the service marked a re-subscription. Deferred at
+// the top of both handlers, so it also covers their early 400 and 405 answers.
+func skipAuditUnlessResubscribed(r *http.Request) {
+	if audit := domain.AuditFromContext(r.Context()); !audit.HasMetadata(domain.AuditResubscribedListIDs) {
+		audit.Skip()
+	}
 }

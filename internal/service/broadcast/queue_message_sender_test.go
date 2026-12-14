@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	bmocks "github.com/Notifuse/notifuse/internal/service/broadcast/mocks"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks"
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
+	"github.com/Notifuse/notifuse/pkg/trackingtoken"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,9 +218,9 @@ func TestQueueMessageSender_SendToRecipient(t *testing.T) {
 		err := sender.SendToRecipient(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-1",
 			"recipient@example.com",
@@ -282,9 +285,9 @@ func TestQueueMessageSender_SendToRecipient(t *testing.T) {
 		err := sender.SendToRecipient(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-1",
 			"recipient@example.com",
@@ -342,9 +345,9 @@ func TestQueueMessageSender_SendToRecipient(t *testing.T) {
 		err := sender.SendToRecipient(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-1",
 			"recipient@example.com",
@@ -434,7 +437,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			"secret-key",
 			"https://api.example.com",
 			"",
-			true,
+			testTrackingPolicy(true), nil,
 			"broadcast-1",
 			recipients,
 			map[string]*domain.Template{"template-1": template},
@@ -476,7 +479,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			"secret-key",
 			"https://api.example.com",
 			"",
-			true,
+			testTrackingPolicy(true), nil,
 			"broadcast-1",
 			[]*domain.ContactWithList{}, // Empty
 			nil,
@@ -553,7 +556,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			"secret-key",
 			"https://api.example.com",
 			"",
-			true,
+			testTrackingPolicy(true), nil,
 			"broadcast-1",
 			recipients,
 			map[string]*domain.Template{"template-1": template},
@@ -564,7 +567,11 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 
 		assert.Error(t, err)
 		assert.Equal(t, 0, sent)
-		assert.Equal(t, 1, failed)
+		// Nothing was written — the enqueue is a single transaction — so the
+		// batch must not be reported as processed. Counting it made the
+		// orchestrator advance its cursor past recipients who never got the
+		// email and never would.
+		assert.Equal(t, 0, failed)
 	})
 
 	t.Run("populates system variables via BuildTemplateData", func(t *testing.T) {
@@ -590,6 +597,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			ID:            "broadcast-1",
 			WorkspaceID:   "workspace-1",
 			Name:          "Weekly Newsletter",
+			Audience:      domain.AudienceSettings{List: "list-123", ExcludeUnsubscribed: true},
 			UTMParameters: &domain.UTMParameters{Source: "newsletter", Medium: "email"},
 		}
 
@@ -599,7 +607,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			Email: &domain.EmailTemplate{
 				SenderID:         emailSender.ID,
 				Subject:          "Test Subject",
-				VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", "<a href=\"{{ unsubscribe_url }}\">Unsubscribe</a> | <a href=\"{{ notification_center_url }}\">Preferences</a>")),
+				VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", "<a href=\"https://shop.example.com/sale\">Sale</a> <a href=\"{{ unsubscribe_url }}\">Unsubscribe</a> | <a href=\"{{ notification_center_url }}\">Preferences</a>")),
 			},
 		}
 
@@ -621,10 +629,15 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 				require.Len(t, entries, 1)
 				entry := entries[0]
 
-				// System variables should be rendered in HTML (not raw Liquid)
-				// URLs are now inside encrypted /r/ tracking tokens
-				assert.Contains(t, entry.Payload.HTMLContent, "/r/",
-					"system URLs should be rendered as encrypted tracking redirects")
+				// System variables should be rendered in HTML (not raw Liquid). The
+				// unsubscribe and preferences links lead to the instance's own pages and
+				// are sent as written; the content link goes through the click redirect.
+				assert.Contains(t, entry.Payload.HTMLContent, `href="https://api.example.com/notification-center?action=unsubscribe&email=`,
+					"the unsubscribe link should be a direct link to the notification center")
+				assert.Contains(t, entry.Payload.HTMLContent, `href="https://api.example.com/notification-center?email=`,
+					"the preferences link should be a direct link to the notification center")
+				assert.Equal(t, 1, strings.Count(entry.Payload.HTMLContent, `href="https://api.example.com/r/`),
+					"only the content link should go through the click redirect")
 				// Tracking pixel should be present with encrypted /t/ path and table wrapper
 				assert.Contains(t, entry.Payload.HTMLContent, "/t/",
 					"tracking pixel should use encrypted /t/ path")
@@ -665,7 +678,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			"test-secret-key",
 			"https://api.example.com",
 			"",
-			true,
+			testTrackingPolicy(true), nil,
 			"broadcast-1",
 			recipients,
 			map[string]*domain.Template{"template-1": template},
@@ -760,7 +773,7 @@ func TestQueueMessageSender_SendBatch(t *testing.T) {
 			"test-secret-key",
 			"https://api.example.com",
 			"",
-			true,
+			testTrackingPolicy(true), nil,
 			"broadcast-1",
 			recipients,
 			map[string]*domain.Template{"template-1": template},
@@ -877,7 +890,7 @@ func TestQueueSendBatch_WithRecipientFeed_Success(t *testing.T) {
 		"secret-key",
 		"https://api.example.com",
 		"",
-		true,
+		testTrackingPolicy(true), nil,
 		"broadcast-1",
 		recipients,
 		map[string]*domain.Template{"template-1": template},
@@ -973,7 +986,7 @@ func TestQueueSendBatch_WithRecipientFeed_FetchError_PausesBroadcast(t *testing.
 		"secret-key",
 		"https://api.example.com",
 		"",
-		true,
+		testTrackingPolicy(true), nil,
 		"broadcast-1",
 		recipients,
 		map[string]*domain.Template{"template-1": template},
@@ -1070,7 +1083,7 @@ func TestQueueSendBatch_WithRecipientFeed_Disabled(t *testing.T) {
 		"secret-key",
 		"https://api.example.com",
 		"",
-		true,
+		testTrackingPolicy(true), nil,
 		"broadcast-1",
 		recipients,
 		map[string]*domain.Template{"template-1": template},
@@ -1161,7 +1174,7 @@ func TestQueueSendBatch_WithRecipientFeed_NilFetcher(t *testing.T) {
 		"secret-key",
 		"https://api.example.com",
 		"",
-		true,
+		testTrackingPolicy(true), nil,
 		"broadcast-1",
 		recipients,
 		map[string]*domain.Template{"template-1": template},
@@ -1296,9 +1309,9 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 		entry, err := qms.buildQueueEntry(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-123",
 			"john@example.com",
@@ -1339,6 +1352,7 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 
 		broadcast := &domain.Broadcast{
 			ID:            "broadcast-1",
+			Audience:      domain.AudienceSettings{List: "list-1", ExcludeUnsubscribed: true},
 			UTMParameters: &domain.UTMParameters{},
 		}
 
@@ -1358,9 +1372,9 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 		entry, err := qms.buildQueueEntry(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-123",
 			"test@example.com",
@@ -1397,9 +1411,9 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 		_, err := qms.buildQueueEntry(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-123",
 			"test@example.com",
@@ -1440,9 +1454,9 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 		entry, err := qms.buildQueueEntry(
 			context.Background(),
 			"workspace-1",
-			"integration-1",
+			"integration-1", "",
 			"https://api.test.com",
-			true,
+			testTrackingDecision(true), nil,
 			broadcast,
 			"msg-123",
 			"test@example.com",
@@ -1457,6 +1471,60 @@ func TestQueueMessageSender_BuildQueueEntry(t *testing.T) {
 		// This assertion should FAIL before the fix
 		assert.Equal(t, "support@example.com", entry.Payload.EmailOptions.ReplyTo,
 			"ReplyTo from template should be preserved in queue entry")
+	})
+
+	t.Run("translated recipient gets the template's sender and reply-to", func(t *testing.T) {
+		defaultSender := domain.NewEmailSender("hello@example.com", "Default")
+		newsletterSender := domain.NewEmailSender("news@example.com", "Newsletter")
+		newsletterSender.IsDefault = false
+		emailProvider := &domain.EmailProvider{
+			Kind:    domain.EmailProviderKindSMTP,
+			Senders: []domain.EmailSender{defaultSender, newsletterSender},
+		}
+
+		broadcast := &domain.Broadcast{
+			ID:            "broadcast-1",
+			UTMParameters: &domain.UTMParameters{},
+		}
+
+		// The translation is saved as the console saves it: no sender, no reply-to.
+		template := &domain.Template{
+			ID: "template-1",
+			Email: &domain.EmailTemplate{
+				SenderID:         newsletterSender.ID,
+				Subject:          "Hello",
+				ReplyTo:          "support@example.com",
+				VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", "Hello")),
+			},
+			Translations: map[string]domain.TemplateTranslation{
+				"it": {Email: &domain.EmailTemplate{
+					Subject:          "Ciao",
+					VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", "Ciao")),
+				}},
+			},
+		}
+
+		entry, err := qms.buildQueueEntry(
+			context.Background(),
+			"workspace-1",
+			"integration-1", "",
+			"https://api.test.com",
+			testTrackingDecision(true), nil,
+			broadcast,
+			"msg-123",
+			"mario@example.com",
+			template,
+			map[string]interface{}{},
+			emailProvider,
+			"it",
+			"en",
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, "Ciao", entry.Payload.Subject)
+		assert.Equal(t, "news@example.com", entry.Payload.FromAddress)
+		assert.Equal(t, "Newsletter", entry.Payload.FromName)
+		assert.Equal(t, "support@example.com", entry.Payload.EmailOptions.ReplyTo)
 	})
 }
 
@@ -1506,12 +1574,12 @@ func TestQueueMessageSender_ABVariantsPerRecipientUTMContent(t *testing.T) {
 	templateA := createTestTemplateWithLink("template-a", emailSender.ID)
 	templateB := createTestTemplateWithLink("template-b", emailSender.ID)
 
-	entryA, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1",
-		endpoint, true, broadcast, "msg-1", "recipient1@example.com", templateA,
+	entryA, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1", "",
+		endpoint, testTrackingDecision(true), nil, broadcast, "msg-1", "recipient1@example.com", templateA,
 		map[string]interface{}{}, emailProvider, "", "")
 	require.NoError(t, err)
-	entryB, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1",
-		endpoint, true, broadcast, "msg-2", "recipient2@example.com", templateB,
+	entryB, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1", "",
+		endpoint, testTrackingDecision(true), nil, broadcast, "msg-2", "recipient2@example.com", templateB,
 		map[string]interface{}{}, emailProvider, "", "")
 	require.NoError(t, err)
 
@@ -1565,10 +1633,464 @@ func TestQueueMessageSender_BuildQueueEntry_NilUTMParameters(t *testing.T) {
 
 	template := createTestTemplateWithLink("template-1", emailSender.ID)
 
-	entry, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1",
-		"https://api.test.com", true, broadcast, "msg-1", "recipient@example.com", template,
+	entry, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1", "",
+		"https://api.test.com", testTrackingDecision(true), nil, broadcast, "msg-1", "recipient@example.com", template,
 		map[string]interface{}{}, emailProvider, "", "")
 	require.NoError(t, err)
 	require.NotNil(t, entry)
 	assert.Nil(t, broadcast.UTMParameters, "nil UTM parameters must stay nil on the shared broadcast")
+}
+
+// enqueueBatchTrackedLinks runs one broadcast through the queue sender and
+// returns, per recipient in enqueue order, the query string of the destination
+// URL that recipient's tracked link points at.
+func enqueueBatchTrackedLinks(t *testing.T, secretKey string, webAnalytics *domain.WebAnalyticsSettings, emails []string) []url.Values {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockQueueRepo := mocks.NewMockEmailQueueRepository(ctrl)
+	mockBroadcastRepo := mocks.NewMockBroadcastRepository(ctrl)
+	mockMessageHistoryRepo := mocks.NewMockMessageHistoryRepository(ctrl)
+	mockTemplateRepo := mocks.NewMockTemplateRepository(ctrl)
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+
+	workspaceID := "workspace-1"
+	broadcastID := "broadcast-1"
+	endpoint := "https://api.test.com"
+
+	emailSender := domain.NewEmailSender("sender@example.com", "Test Sender")
+	emailProvider := &domain.EmailProvider{
+		Kind:    domain.EmailProviderKindSMTP,
+		Senders: []domain.EmailSender{emailSender},
+	}
+
+	broadcast := &domain.Broadcast{
+		ID:            broadcastID,
+		WorkspaceID:   workspaceID,
+		Name:          "Test Broadcast",
+		Audience:      domain.AudienceSettings{List: "list-1"},
+		UTMParameters: &domain.UTMParameters{Source: "newsletter", Medium: "email"},
+	}
+	templates := map[string]*domain.Template{
+		"template-a": createTestTemplateWithLink("template-a", emailSender.ID),
+	}
+
+	recipients := make([]*domain.ContactWithList, 0, len(emails))
+	for _, email := range emails {
+		recipients = append(recipients, &domain.ContactWithList{
+			Contact:  &domain.Contact{Email: email},
+			ListID:   "list-1",
+			ListName: "Test List",
+		})
+	}
+
+	mockBroadcastRepo.EXPECT().GetBroadcast(gomock.Any(), workspaceID, broadcastID).Return(broadcast, nil)
+
+	var enqueued []*domain.EmailQueueEntry
+	mockQueueRepo.EXPECT().Enqueue(gomock.Any(), workspaceID, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, entries []*domain.EmailQueueEntry) error {
+			enqueued = entries
+			return nil
+		})
+
+	sender := NewQueueMessageSender(
+		mockQueueRepo,
+		mockBroadcastRepo,
+		mockMessageHistoryRepo,
+		mockTemplateRepo,
+		nil,
+		mockLogger,
+		nil,
+		"https://api.example.com",
+	)
+
+	sent, failed, err := sender.SendBatch(
+		context.Background(),
+		workspaceID,
+		"integration-1",
+		secretKey,
+		endpoint,
+		"",
+		testTrackingPolicy(true), webAnalytics,
+		broadcastID,
+		recipients,
+		templates,
+		emailProvider,
+		time.Now().Add(5*time.Minute),
+		"",
+	)
+	require.NoError(t, err)
+	require.Equal(t, len(emails), sent)
+	require.Equal(t, 0, failed)
+	require.Len(t, enqueued, len(emails))
+
+	queries := make([]url.Values, 0, len(enqueued))
+	for _, entry := range enqueued {
+		queries = append(queries, extractTrackedLinkUTMParams(t, entry.Payload.HTMLContent, endpoint))
+	}
+	return queries
+}
+
+// TestQueueMessageSender_SendBatch_WebIdentityTokenIsPerRecipient is the queue
+// path's copy of the assertion that matters: the entry enqueued for the second
+// contact must not carry the first contact's identity. As on the direct path,
+// each token is decrypted back to the contact it names — two ciphertexts of the
+// same address differ too, so comparing them proves nothing.
+func TestQueueMessageSender_SendBatch_WebIdentityTokenIsPerRecipient(t *testing.T) {
+	webAnalytics := &domain.WebAnalyticsSettings{
+		Enabled:                true,
+		AllowedDomains:         []string{"example.com"}, // the host createTestTemplateWithLink links to
+		IdentifyFromEmailLinks: true,
+	}
+
+	queries := enqueueBatchTrackedLinks(t, webIdentityTestSecret, webAnalytics,
+		[]string{"recipient1@example.com", "recipient2@example.com"})
+
+	assertIdentifies(t, queries[0].Get(domain.WebIdentifyQueryParam), "recipient1@example.com")
+	assertIdentifies(t, queries[1].Get(domain.WebIdentifyQueryParam), "recipient2@example.com")
+}
+
+// TestQueueMessageSender_SendBatch_WebIdentityGateClosed mirrors the direct
+// sender's gate coverage, including the empty allowlist that would otherwise
+// match every host on the internet.
+func TestQueueMessageSender_SendBatch_WebIdentityGateClosed(t *testing.T) {
+	testCases := []struct {
+		name         string
+		webAnalytics *domain.WebAnalyticsSettings
+	}{
+		{"workspace does not use web analytics", nil},
+		{"web analytics configured but disabled", &domain.WebAnalyticsSettings{Enabled: false, AllowedDomains: []string{"example.com"}}},
+		{"enabled with no allowed domain", &domain.WebAnalyticsSettings{Enabled: true}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := enqueueBatchTrackedLinks(t, webIdentityTestSecret, tc.webAnalytics, []string{"recipient1@example.com"})
+
+			assert.Empty(t, queries[0].Get(domain.WebIdentifyQueryParam), "no identity token may be appended")
+			assert.Equal(t, "newsletter", queries[0].Get("utm_source"))
+		})
+	}
+}
+
+// TestQueueMessageSender_SendToRecipient_SignsTrackedLinks pins that a queued broadcast
+// email's tracked links are signed with the key derived from the workspace secret
+// SendToRecipient is handed.
+func TestQueueMessageSender_SendToRecipient_SignsTrackedLinks(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const secretKey = "workspace-secret-key-for-signing"
+	key := domain.TrackingSigningKey(secretKey)
+	require.NotEmpty(t, key)
+
+	mockQueueRepo := mocks.NewMockEmailQueueRepository(ctrl)
+	mockBroadcastRepo := mocks.NewMockBroadcastRepository(ctrl)
+	mockMessageHistoryRepo := mocks.NewMockMessageHistoryRepository(ctrl)
+	mockTemplateRepo := mocks.NewMockTemplateRepository(ctrl)
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+
+	emailSender := domain.NewEmailSender("sender@example.com", "Test Sender")
+	emailProvider := &domain.EmailProvider{
+		Kind:    domain.EmailProviderKindSMTP,
+		Senders: []domain.EmailSender{emailSender},
+		SMTP:    &domain.SMTPSettings{Host: "smtp.example.com", Port: 587},
+	}
+
+	broadcast := &domain.Broadcast{
+		ID:            "broadcast-1",
+		WorkspaceID:   "workspace-1",
+		Name:          "Test Broadcast",
+		UTMParameters: &domain.UTMParameters{},
+	}
+
+	template := &domain.Template{
+		ID: "template-1",
+		Email: &domain.EmailTemplate{
+			SenderID:         emailSender.ID,
+			Subject:          "Test Subject",
+			VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", `Visit <a href="https://example.com/promo">our shop</a>`)),
+		},
+	}
+
+	var html string
+	mockQueueRepo.EXPECT().Enqueue(gomock.Any(), "workspace-1", gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, entries []*domain.EmailQueueEntry) error {
+			require.Len(t, entries, 1)
+			html = entries[0].Payload.HTMLContent
+			return nil
+		})
+
+	sender := NewQueueMessageSender(
+		mockQueueRepo,
+		mockBroadcastRepo,
+		mockMessageHistoryRepo,
+		mockTemplateRepo,
+		nil,
+		mockLogger,
+		nil,
+		"https://api.example.com",
+	)
+
+	endpoint := "https://api.test.com"
+	err := sender.SendToRecipient(
+		context.Background(),
+		"workspace-1",
+		"integration-1", secretKey,
+		endpoint,
+		testTrackingDecision(true), nil,
+		broadcast,
+		"msg-1",
+		"recipient@example.com",
+		template,
+		map[string]interface{}{"contact": map[string]interface{}{"email": "recipient@example.com"}},
+		emailProvider,
+		time.Now().Add(5*time.Minute),
+		"", "",
+	)
+	require.NoError(t, err)
+
+	tok := parseFirstClickToken(t, html, endpoint)
+	assert.Equal(t, "workspace-1", tok.WorkspaceID)
+	assert.Equal(t, "msg-1", tok.MessageID)
+	assert.NotEmpty(t, tok.Tag, "the tracked link must carry a signature")
+	assert.True(t, tok.Verify(key, trackingtoken.PurposeClick), "the tracked link must verify under the workspace's tracking key")
+}
+
+// A broadcast that keeps the list's unsubscribed contacts is a notice every member must
+// receive (issue #484): its queued emails carry no List-Unsubscribe URL, so no provider adds
+// the List-Unsubscribe headers, while the template keeps its unsubscribe variables.
+func TestQueueMessageSender_ListUnsubscribeHeaderFollowsExcludeUnsubscribed(t *testing.T) {
+	emailSender := domain.NewEmailSender("sender@example.com", "Test Sender")
+	emailProvider := &domain.EmailProvider{
+		Kind:    domain.EmailProviderKindSMTP,
+		Senders: []domain.EmailSender{emailSender},
+	}
+	template := &domain.Template{
+		ID: "template-1",
+		Email: &domain.EmailTemplate{
+			SenderID:         emailSender.ID,
+			Subject:          "Security notice",
+			VisualEditorTree: createQueueValidTestTree(createQueueTestTextBlock("txt1", "<a href=\"{{ unsubscribe_url }}\">Unsubscribe</a>")),
+		},
+	}
+	broadcastFor := func(excludeUnsubscribed bool) *domain.Broadcast {
+		return &domain.Broadcast{
+			ID:            "broadcast-1",
+			WorkspaceID:   "workspace-1",
+			Name:          "Security notice",
+			Audience:      domain.AudienceSettings{List: "list-123", ExcludeUnsubscribed: excludeUnsubscribed},
+			UTMParameters: &domain.UTMParameters{},
+		}
+	}
+
+	t.Run("buildQueueEntry", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                string
+			excludeUnsubscribed bool
+			wantURL             string
+		}{
+			{"excludes unsubscribed contacts: URL kept", true, "https://example.com/unsubscribe-oneclick?x=1"},
+			{"includes unsubscribed contacts: no URL", false, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
+				sender := NewQueueMessageSender(
+					mocks.NewMockEmailQueueRepository(ctrl),
+					mocks.NewMockBroadcastRepository(ctrl),
+					mocks.NewMockMessageHistoryRepository(ctrl),
+					mocks.NewMockTemplateRepository(ctrl),
+					nil,
+					pkgmocks.NewMockLogger(ctrl),
+					nil,
+					"https://api.example.com",
+				).(*queueMessageSender)
+
+				data := map[string]interface{}{
+					"oneclick_unsubscribe_url": "https://example.com/unsubscribe-oneclick?x=1",
+				}
+				entry, err := sender.buildQueueEntry(
+					context.Background(), "workspace-1", "integration-1", "", "https://api.example.com",
+					testTrackingDecision(true), nil, broadcastFor(tc.excludeUnsubscribed), "msg-1", "user@example.com",
+					template, data, emailProvider, "", "",
+				)
+
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantURL, entry.Payload.EmailOptions.ListUnsubscribeURL)
+				// The template data, stored in message history, is left as it was.
+				assert.Equal(t, "https://example.com/unsubscribe-oneclick?x=1",
+					entry.Payload.TemplateData["oneclick_unsubscribe_url"])
+			})
+		}
+	})
+
+	t.Run("SendBatch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                string
+			excludeUnsubscribed bool
+			trackingMode        string
+			wantURL             bool
+		}{
+			{"excludes unsubscribed contacts: URL enqueued", true, "", true},
+			{"includes unsubscribed contacts: no URL enqueued", false, "", false},
+			// The one-click URL is not a tracked link: tracking off keeps the header.
+			{"tracking off: URL enqueued", true, domain.BroadcastTrackingModeNoTracking, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
+
+				mockQueueRepo := mocks.NewMockEmailQueueRepository(ctrl)
+				mockBroadcastRepo := mocks.NewMockBroadcastRepository(ctrl)
+				mockLogger := pkgmocks.NewMockLogger(ctrl)
+				mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+				mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+
+				broadcast := broadcastFor(tc.excludeUnsubscribed)
+				broadcast.TrackingMode = tc.trackingMode
+				mockBroadcastRepo.EXPECT().GetBroadcast(gomock.Any(), "workspace-1", "broadcast-1").
+					Return(broadcast, nil)
+
+				var enqueued []*domain.EmailQueueEntry
+				mockQueueRepo.EXPECT().Enqueue(gomock.Any(), "workspace-1", gomock.Any()).
+					DoAndReturn(func(_ context.Context, _ string, entries []*domain.EmailQueueEntry) error {
+						enqueued = entries
+						return nil
+					})
+
+				sender := NewQueueMessageSender(
+					mockQueueRepo,
+					mockBroadcastRepo,
+					mocks.NewMockMessageHistoryRepository(ctrl),
+					mocks.NewMockTemplateRepository(ctrl),
+					nil,
+					mockLogger,
+					nil,
+					"https://api.example.com",
+				)
+
+				recipients := []*domain.ContactWithList{{
+					Contact:  &domain.Contact{Email: "user@example.com"},
+					ListID:   "list-123",
+					ListName: "Customers",
+				}}
+				sent, failed, err := sender.SendBatch(
+					context.Background(), "workspace-1", "integration-1", "test-secret-key",
+					"https://api.example.com", "", testTrackingPolicy(true), nil, "broadcast-1", recipients,
+					map[string]*domain.Template{"template-1": template}, emailProvider,
+					time.Now().Add(5*time.Minute), "",
+				)
+
+				require.NoError(t, err)
+				assert.Equal(t, 1, sent)
+				assert.Equal(t, 0, failed)
+				require.Len(t, enqueued, 1)
+				entry := enqueued[0]
+				if tc.trackingMode == domain.BroadcastTrackingModeNoTracking {
+					require.NotNil(t, entry.Payload.OpensTracked)
+					require.NotNil(t, entry.Payload.ClicksTracked)
+					assert.False(t, *entry.Payload.OpensTracked, "the row is sent with tracking off")
+					assert.False(t, *entry.Payload.ClicksTracked, "the row is sent with tracking off")
+				}
+				if tc.wantURL {
+					assert.Contains(t, entry.Payload.EmailOptions.ListUnsubscribeURL, "/unsubscribe-oneclick?")
+				} else {
+					assert.Empty(t, entry.Payload.EmailOptions.ListUnsubscribeURL)
+				}
+				// The unsubscribe variables stay available to the template either way.
+				assert.Contains(t, entry.Payload.TemplateData["oneclick_unsubscribe_url"], "/unsubscribe-oneclick?")
+				assert.NotEmpty(t, entry.Payload.TemplateData["unsubscribe_url"])
+			})
+		}
+	})
+}
+
+// A translation's own sender wins over the template's for a contact in its language; a
+// translation without one keeps the template's. Neither is the integration's default, so a
+// fall back to the default shows.
+func TestQueueMessageSender_BuildQueueEntry_TranslationSender(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	sender := NewQueueMessageSender(
+		mocks.NewMockEmailQueueRepository(ctrl),
+		mocks.NewMockBroadcastRepository(ctrl),
+		mocks.NewMockMessageHistoryRepository(ctrl),
+		mocks.NewMockTemplateRepository(ctrl),
+		nil,
+		pkgmocks.NewMockLogger(ctrl),
+		nil,
+		"https://api.example.com",
+	)
+	qms := sender.(*queueMessageSender)
+	defaultSender := domain.NewEmailSender("default@example.com", "Default")
+	templateSender := domain.NewEmailSender("news@example.com", "Newsletter")
+	templateSender.IsDefault = false
+	frenchSender := domain.NewEmailSender("bonjour@example.com", "France")
+	frenchSender.IsDefault = false
+	emailProvider := &domain.EmailProvider{Kind: domain.EmailProviderKindSMTP,
+		Senders: []domain.EmailSender{defaultSender, templateSender, frenchSender}}
+	broadcast := &domain.Broadcast{ID: "broadcast-1", WorkspaceID: "workspace-1"}
+
+	template := createTestTemplateWithLink("template-1", templateSender.ID)
+	french := *template.Email
+	french.SenderID = frenchSender.ID
+	german := *template.Email
+	german.SenderID = ""
+	template.Translations = map[string]domain.TemplateTranslation{"fr": {Email: &french}, "de": {Email: &german}}
+
+	for contactLanguage, want := range map[string]domain.EmailSender{"fr": frenchSender, "de": templateSender, "": templateSender} {
+		entry, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1", "",
+			"https://api.test.com", testTrackingDecision(true), nil, broadcast, "msg-1", "recipient@example.com", template,
+			map[string]interface{}{}, emailProvider, contactLanguage, "en")
+		require.NoError(t, err, contactLanguage)
+		assert.Equal(t, want.Email, entry.Payload.FromAddress, "contact language %q", contactLanguage)
+		assert.Equal(t, want.Name, entry.Payload.FromName, "contact language %q", contactLanguage)
+	}
+}
+
+// The queue entry records the translation it was rendered in, "" for the base content,
+// so the web version shows the email that was sent whatever the languages become.
+func TestQueueMessageSender_BuildQueueEntry_RecordsTheRenderedLanguage(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	sender := NewQueueMessageSender(
+		mocks.NewMockEmailQueueRepository(ctrl),
+		mocks.NewMockBroadcastRepository(ctrl),
+		mocks.NewMockMessageHistoryRepository(ctrl),
+		mocks.NewMockTemplateRepository(ctrl),
+		nil,
+		pkgmocks.NewMockLogger(ctrl),
+		nil,
+		"https://api.example.com",
+	)
+	qms := sender.(*queueMessageSender)
+	emailSender := domain.NewEmailSender("sender@example.com", "Sender")
+	emailProvider := &domain.EmailProvider{Kind: domain.EmailProviderKindSMTP, Senders: []domain.EmailSender{emailSender}}
+	broadcast := &domain.Broadcast{ID: "broadcast-1", WorkspaceID: "workspace-1"}
+
+	template := createTestTemplateWithLink("template-1", emailSender.ID)
+	french := *template.Email
+	french.Subject = "Bonjour"
+	template.Translations = map[string]domain.TemplateTranslation{"fr": {Email: &french}}
+
+	for contactLanguage, want := range map[string]string{"fr": "fr", "de": "", "": "", "en": ""} {
+		entry, err := qms.buildQueueEntry(context.Background(), "workspace-1", "integration-1", "",
+			"https://api.test.com", testTrackingDecision(true), nil, broadcast, "msg-1", "recipient@example.com", template,
+			map[string]interface{}{}, emailProvider, contactLanguage, "en")
+		require.NoError(t, err, contactLanguage)
+		require.NotNil(t, entry.Payload.RenderedLanguage, contactLanguage)
+		assert.Equal(t, want, *entry.Payload.RenderedLanguage, contactLanguage)
+	}
 }

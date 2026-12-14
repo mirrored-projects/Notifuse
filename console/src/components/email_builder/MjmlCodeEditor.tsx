@@ -1,17 +1,17 @@
 import { useState, useCallback, useRef, useEffect, forwardRef, useImperativeHandle } from 'react'
 import { Splitter, Segmented, Tabs, Button, App, Space, Dropdown } from 'antd'
 import type { MenuProps } from 'antd'
-import {
-  DesktopOutlined,
-  MobileOutlined,
-  ExclamationCircleOutlined
-} from '@ant-design/icons'
-import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faChevronDown, faQuestion } from '@fortawesome/free-solid-svg-icons'
+import { ExclamationCircleOutlined } from '@ant-design/icons'
+import { ChevronDown, CircleHelp, Monitor, Smartphone } from 'lucide-react'
 import Editor, { type OnMount, type BeforeMount } from '@monaco-editor/react'
 import type { editor as MonacoEditor } from 'monaco-editor'
+import { i18n } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
 import type { MjmlCompileError } from '../../services/api/template'
+import { TextVersionPanel } from './panels/TextVersionPanel'
+import type { CustomTextVersion } from './panels/TextVersionPanel'
+import { COMMON_TEMPLATE_VARIABLES } from './templateVariables'
 
 interface MjmlCodeEditorProps {
   mjmlSource: string
@@ -23,16 +23,22 @@ interface MjmlCodeEditorProps {
     html: string
     mjml: string
     error?: MjmlCompileError
+    text?: string
   }>
   testData?: Record<string, unknown>
   onTestDataChange: (testData: Record<string, unknown>) => void
   height?: string | number
   templateId?: string
+  // With `custom`, the text version tab lets the text be written by hand.
+  textVersion?: { custom?: CustomTextVersion }
 }
 
 export interface MjmlCodeEditorRef {
   clearDraft: () => void
 }
+
+/** monaco.KeyCode value for the "S" key (KEY_S in monaco <= 0.30, KeyS after) */
+const KEY_CODE_S = 49
 
 const STARTER_TEMPLATE = `<mjml>
   <mj-head>
@@ -90,127 +96,127 @@ const MJML_TAGS = [
     label: 'mj-section',
     insertText:
       '<mj-section>\n\t<mj-column>\n\t\t<mj-text>Content</mj-text>\n\t</mj-column>\n</mj-section>',
-    detail: 'Section with column'
+    detail: msg`Section with column`
   },
   {
     label: 'mj-column',
     insertText: '<mj-column>\n\t$0\n</mj-column>',
-    detail: 'Column container'
+    detail: msg`Column container`
   },
   {
     label: 'mj-text',
     insertText: '<mj-text>$0</mj-text>',
-    detail: 'Text block'
+    detail: msg`Text block`
   },
   {
     label: 'mj-image',
     insertText: '<mj-image src="$1" alt="$2" />',
-    detail: 'Image block'
+    detail: msg`Image block`
   },
   {
     label: 'mj-button',
     insertText: '<mj-button href="$1">$2</mj-button>',
-    detail: 'Button block'
+    detail: msg`Button block`
   },
   {
     label: 'mj-divider',
     insertText: '<mj-divider border-color="#cccccc" />',
-    detail: 'Horizontal divider'
+    detail: msg`Horizontal divider`
   },
   {
     label: 'mj-spacer',
     insertText: '<mj-spacer height="20px" />',
-    detail: 'Vertical spacer'
+    detail: msg`Vertical spacer`
   },
   {
     label: 'mj-wrapper',
     insertText: '<mj-wrapper>\n\t$0\n</mj-wrapper>',
-    detail: 'Wrapper container'
+    detail: msg`Wrapper container`
   },
   {
     label: 'mj-hero',
     insertText:
       '<mj-hero background-color="#ffffff" background-url="$1">\n\t<mj-text>$2</mj-text>\n</mj-hero>',
-    detail: 'Hero section'
+    detail: msg`Hero section`
   },
   {
     label: 'mj-navbar',
     insertText:
       '<mj-navbar>\n\t<mj-navbar-link href="$1">$2</mj-navbar-link>\n</mj-navbar>',
-    detail: 'Navigation bar'
+    detail: msg`Navigation bar`
   },
   {
     label: 'mj-social',
     insertText:
       '<mj-social>\n\t<mj-social-element name="facebook" href="$1" />\n</mj-social>',
-    detail: 'Social icons'
+    detail: msg`Social icons`
   },
   {
     label: 'mj-table',
     insertText:
       '<mj-table>\n\t<tr>\n\t\t<td>$0</td>\n\t</tr>\n</mj-table>',
-    detail: 'HTML table'
+    detail: msg`HTML table`
   },
   {
     label: 'mj-raw',
     insertText: '<mj-raw>\n\t$0\n</mj-raw>',
-    detail: 'Raw HTML'
+    detail: msg`Raw HTML`
   },
   {
     label: 'mj-liquid',
     insertText: '{% for item in $1 %}\n\t$0\n{% endfor %}',
-    detail: 'Liquid template block'
+    detail: msg`Liquid template block`
   },
   {
     label: 'mj-head',
     insertText: '<mj-head>\n\t$0\n</mj-head>',
-    detail: 'Head section'
+    detail: msg`Head section`
   },
   {
     label: 'mj-attributes',
     insertText: '<mj-attributes>\n\t<mj-all font-family="$1" />\n</mj-attributes>',
-    detail: 'Default attributes'
+    detail: msg`Default attributes`
   },
   {
     label: 'mj-breakpoint',
     insertText: '<mj-breakpoint width="$1" />',
-    detail: 'Responsive breakpoint'
+    detail: msg`Responsive breakpoint`
   },
   {
     label: 'mj-font',
     insertText: '<mj-font name="$1" href="$2" />',
-    detail: 'Custom font'
+    detail: msg`Custom font`
   },
   {
     label: 'mj-style',
     insertText: '<mj-style>\n\t$0\n</mj-style>',
-    detail: 'Inline CSS styles'
+    detail: msg`Inline CSS styles`
   },
   {
     label: 'mj-preview',
     insertText: '<mj-preview>$0</mj-preview>',
-    detail: 'Preview text'
+    detail: msg`Preview text`
   },
   {
     label: 'mj-title',
     insertText: '<mj-title>$0</mj-title>',
-    detail: 'Email title'
+    detail: msg`Email title`
   },
   {
     label: 'mj-class',
     insertText: '<mj-class name="$1" $2 />',
-    detail: 'Reusable class'
+    detail: msg`Reusable class`
   },
   {
     label: 'mj-html-attributes',
     insertText:
       '<mj-html-attributes>\n\t<mj-selector path="$1">\n\t\t<mj-html-attribute name="$2">$3</mj-html-attribute>\n\t</mj-selector>\n</mj-html-attributes>',
-    detail: 'HTML attributes override'
+    detail: msg`HTML attributes override`
   },
   {
     label: 'mj-all',
     insertText: '<mj-all $0 />',
-    detail: 'Global defaults'
+    detail: msg`Global defaults`
   }
 ]
 
@@ -221,7 +227,8 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
   testData,
   onTestDataChange,
   height = 'calc(100vh - 200px)',
-  templateId
+  templateId,
+  textVersion
 }, ref) => {
   const { t } = useLingui()
   const { message } = App.useApp()
@@ -238,6 +245,8 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
     testData ? JSON.stringify(testData, null, 2) : '{}'
   )
   const [htmlOutput, setHtmlOutput] = useState<string>('')
+  // null until the first compile returns
+  const [textOutput, setTextOutput] = useState<string | null>(null)
   const [testDataDirty, setTestDataDirty] = useState(false)
 
   // Draft storage key
@@ -246,10 +255,28 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
     ? `mjml-draft-${templateId}`
     : `mjml-draft-new-${draftUniqueId}`
 
+  const clearErrorMarkers = () => {
+    if (monacoRef.current && editorRef.current) {
+      const monaco = monacoRef.current as typeof import('monaco-editor')
+      const model = editorRef.current.getModel()
+      if (model) {
+        monaco.editor.setModelMarkers(model, 'mjml', [])
+      }
+    }
+  }
+
   // Compile function
   const doCompile = useCallback(
     async (source: string) => {
-      if (!source.trim()) return
+      // Nothing to compile: the email is empty, rather than waiting for a compile or showing the last one
+      if (!source.trim()) {
+        setPreviewHtml('')
+        setHtmlOutput('')
+        setTextOutput('')
+        setCompileErrors(undefined)
+        clearErrorMarkers()
+        return
+      }
       setIsCompiling(true)
       try {
         let parsedTestData: Record<string, unknown> | undefined
@@ -263,6 +290,7 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
           setCompileErrors(result.error)
           setPreviewHtml('')
           setHtmlOutput('')
+          setTextOutput('')
           // Set error markers in editor
           if (monacoRef.current && editorRef.current) {
             const monaco = monacoRef.current as typeof import('monaco-editor')
@@ -282,15 +310,9 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
         } else {
           setPreviewHtml(result.html)
           setHtmlOutput(result.html)
+          setTextOutput(result.text ?? '')
           setCompileErrors(undefined)
-          // Clear error markers
-          if (monacoRef.current && editorRef.current) {
-            const monaco = monacoRef.current as typeof import('monaco-editor')
-            const model = editorRef.current.getModel()
-            if (model) {
-              monaco.editor.setModelMarkers(model, 'mjml', [])
-            }
-          }
+          clearErrorMarkers()
         }
       } catch (err) {
         setCompileErrors({
@@ -328,11 +350,9 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
     }
   }, [])
 
-  // Initial compile
+  // Initial compile; an empty source compiles to nothing, without a call
   useEffect(() => {
-    if (mjmlSource) {
-      doCompile(mjmlSource)
-    }
+    doCompile(mjmlSource || '')
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Intentional mount-only compile
   }, [])
 
@@ -419,7 +439,7 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
           kind: monaco.languages.CompletionItemKind.Snippet,
           insertText: tag.insertText,
           insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-          detail: tag.detail,
+          detail: i18n._(tag.detail),
           range
         }))
 
@@ -470,27 +490,13 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
         }
         extractKeys(parsedData, '')
 
-        // Add common template variables
-        const commonVars = [
-          'contact.email',
-          'contact.first_name',
-          'contact.last_name',
-          'contact.external_id',
-          'workspace.base_url',
-          'unsubscribe_url',
-          'notification_center_url',
-          'confirm_subscription_url',
-          'message_id',
-          'tracking_opens_url'
-        ]
-
-        const allKeys = [...new Set([...keys, ...commonVars])]
+        const allKeys = [...new Set([...keys, ...COMMON_TEMPLATE_VARIABLES])]
 
         const suggestions = allKeys.map((key) => ({
           label: key,
           kind: monaco.languages.CompletionItemKind.Variable,
           insertText: textUntilPosition.includes('{{') ? `${key} }}` : key,
-          detail: 'Template variable',
+          detail: i18n._(msg`Template variable`),
           range
         }))
 
@@ -505,7 +511,16 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
         insertSpaces: true,
         wrapLineLength: 120,
         wrapAttributes: 'auto',
-        indentInnerHtml: true
+        indentInnerHtml: true,
+        // HTMLFormatConfiguration requires every key; the values below are the
+        // ones the formatter already falls back to when a key is omitted.
+        unformatted: '',
+        contentUnformatted: 'pre,textarea',
+        preserveNewLines: true,
+        maxPreserveNewLines: 32786,
+        indentHandlebars: false,
+        endWithNewline: false,
+        extraLiners: 'head,body,/html'
       },
       suggest: {
         html5: true
@@ -517,8 +532,12 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
     editorRef.current = editor
     monacoRef.current = monaco
 
-    // Add Cmd/Ctrl+S shortcut
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+    // Add Cmd/Ctrl+S shortcut.
+    // The monaco-editor typings installed here are 0.25 (KeyCode.KEY_S) while
+    // @monaco-editor/react loads a much newer monaco at runtime, where the same
+    // member is spelled KeyCode.KeyS. Either spelling resolves to key code 49,
+    // so binding by value keeps the shortcut working against both enums.
+    editor.addCommand(monaco.KeyMod.CtrlCmd | KEY_CODE_S, () => {
       doCompile(editor.getValue())
     })
   }
@@ -672,35 +691,47 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
             )
           },
           { key: 'testdata', label: t`Test Data` },
-          { key: 'html', label: t`Generated HTML` }
+          { key: 'html', label: t`Generated HTML` },
+          { key: 'text', label: t`Text version` }
         ]}
         tabBarExtraContent={
           <Space size="small">
             <Segmented
-              size="small"
               value={viewport}
               onChange={(v) => setViewport(v as 'desktop' | 'mobile')}
+              // The label has the item's height: centring in it puts the icon in the middle.
+              styles={{ label: { display: 'flex', alignItems: 'center', justifyContent: 'center' } }}
               options={[
-                { value: 'desktop', icon: <DesktopOutlined /> },
-                { value: 'mobile', icon: <MobileOutlined /> }
+                {
+                  value: 'desktop',
+                  label: (
+                    <span className="flex items-center justify-center">
+                      <Monitor size={14} aria-hidden="true" />
+                      <span className="sr-only">{t`Desktop`}</span>
+                    </span>
+                  ),
+                  title: t`Desktop`
+                },
+                {
+                  value: 'mobile',
+                  label: (
+                    <span className="flex items-center justify-center">
+                      <Smartphone size={14} aria-hidden="true" />
+                      <span className="sr-only">{t`Mobile`}</span>
+                    </span>
+                  ),
+                  title: t`Mobile`
+                }
               ]}
             />
             <div style={{ width: 300 }} />
             <Dropdown menu={{ items: importExportMenuItems }} placement="bottomRight" trigger={['click']}>
-              <Button size="small" type="primary" ghost>
-                <span>{t`Import / Export`}</span>
-                <FontAwesomeIcon icon={faChevronDown} className="ml-1" size="sm" />
+              <Button icon={<ChevronDown size={14} aria-hidden="true" />} iconPlacement="end">
+                {t`Import / Export`}
               </Button>
             </Dropdown>
             <Dropdown menu={{ items: helpMenuItems }} placement="bottomRight" trigger={['click']}>
-              <Button
-                size="small"
-                type="primary"
-                ghost
-                icon={<FontAwesomeIcon icon={faQuestion} size="sm" />}
-              >
-                {t`Help`}
-              </Button>
+              <Button icon={<CircleHelp size={14} aria-hidden="true" />}>{t`Help`}</Button>
             </Dropdown>
             {isCompiling && (
               <span style={{ fontSize: 12, color: '#999' }}>{t`Compiling...`}</span>
@@ -762,7 +793,7 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
                       >
                         {detail.line > 0 && (
                           <span style={{ color: '#999', marginRight: 8 }}>
-                            Line {detail.line}
+                            {i18n._(msg`Line ${{ line: detail.line }}`)}
                           </span>
                         )}
                         {detail.tagName && (
@@ -818,6 +849,15 @@ const MjmlCodeEditor = forwardRef<MjmlCodeEditorRef, MjmlCodeEditorProps>(({
                 }}
               />
               </>
+            )}
+            {activeTab === 'text' && (
+              <TextVersionPanel
+                compact
+                text={textOutput ?? undefined}
+                errors={compileErrors ? [{ message: compileErrors.message }] : undefined}
+                loading={textOutput === null && !compileErrors}
+                custom={textVersion?.custom}
+              />
             )}
             {activeTab === 'html' && (
               <Editor

@@ -75,6 +75,38 @@ ContactInput:
       nullable: true
       description: Job title of the contact
       example: Software Engineer
+    tracking_opens_consent:
+      type: string
+      nullable: true
+      enum: [granted, denied, null]
+      description: |
+        The contact's own choice about open tracking. `granted` or `denied` override the
+        workspace's rule for contacts without a recorded choice; `null` (or absent on
+        create) means unknown. Opens are tracked only when the workspace tracks them and
+        this choice allows it.
+      example: denied
+    tracking_clicks_consent:
+      type: string
+      nullable: true
+      enum: [granted, denied, null]
+      description: The contact's own choice about click tracking, with the same rules as `tracking_opens_consent`.
+      example: granted
+    tracking_consent_updated_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: |
+        When the tracking choice changed. Set by the server when a consent value changes and
+        this field is not given.
+    tracking_consent_source:
+      type: string
+      nullable: true
+      maxLength: 50
+      description: |
+        Where the change came from. Defaults to `api` for an API key and `console` for a
+        console user; an import uses `import`. Known values: api, console, import,
+        notification_center, email_link, subscribe_form.
+      example: api
     custom_string_1:
       type: string
       nullable: true
@@ -149,29 +181,28 @@ ContactInput:
       nullable: true
       description: Custom datetime field 5
     custom_json_1:
-      type: object
-      nullable: true
-      description: Custom JSON field 1 (must be a JSON object or array)
+      # Deliberately untyped: the column is jsonb and takes any JSON value, so any
+      # `type` here would be narrower than what the endpoint accepts. An untyped
+      # schema already permits null, which is how a slot is cleared.
+      description: >-
+        Custom JSON field 1. Any JSON value the jsonb column can hold — an object,
+        an array, a string, a number, a boolean, or null to clear it.
       example:
         preferences:
           theme: dark
           notifications: true
     custom_json_2:
-      type: object
-      nullable: true
-      description: Custom JSON field 2 (must be a JSON object or array)
+      description: >-
+        Custom JSON field 2. Any JSON value the jsonb column can hold.
     custom_json_3:
-      type: object
-      nullable: true
-      description: Custom JSON field 3 (must be a JSON object or array)
+      description: >-
+        Custom JSON field 3. Any JSON value the jsonb column can hold.
     custom_json_4:
-      type: object
-      nullable: true
-      description: Custom JSON field 4 (must be a JSON object or array)
+      description: >-
+        Custom JSON field 4. Any JSON value the jsonb column can hold.
     custom_json_5:
-      type: object
-      nullable: true
-      description: Custom JSON field 5 (must be a JSON object or array)
+      description: >-
+        Custom JSON field 5. Any JSON value the jsonb column can hold.
 
 # Contact is used for response objects (GET requests)
 # It includes read-only fields like timestamps, contact_lists, and contact_segments
@@ -250,6 +281,25 @@ Contact:
       nullable: true
       description: Job title of the contact
       example: Software Engineer
+    tracking_opens_consent:
+      type: string
+      nullable: true
+      enum: [granted, denied, null]
+      description: The contact's own choice about open tracking; `null` means unknown.
+    tracking_clicks_consent:
+      type: string
+      nullable: true
+      enum: [granted, denied, null]
+      description: The contact's own choice about click tracking; `null` means unknown.
+    tracking_consent_updated_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: When a tracking choice last changed.
+    tracking_consent_source:
+      type: string
+      nullable: true
+      description: Where the last tracking choice came from (api, console, import, notification_center, email_link, subscribe_form).
     custom_string_1:
       type: string
       nullable: true
@@ -324,29 +374,19 @@ Contact:
       nullable: true
       description: Custom datetime field 5
     custom_json_1:
-      type: object
-      nullable: true
-      description: Custom JSON field 1
+      description: Custom JSON field 1. Any JSON value, or null.
       example:
         preferences:
           theme: dark
           notifications: true
     custom_json_2:
-      type: object
-      nullable: true
-      description: Custom JSON field 2
+      description: Custom JSON field 2. Any JSON value, or null.
     custom_json_3:
-      type: object
-      nullable: true
-      description: Custom JSON field 3
+      description: Custom JSON field 3. Any JSON value, or null.
     custom_json_4:
-      type: object
-      nullable: true
-      description: Custom JSON field 4
+      description: Custom JSON field 4. Any JSON value, or null.
     custom_json_5:
-      type: object
-      nullable: true
-      description: Custom JSON field 5
+      description: Custom JSON field 5. Any JSON value, or null.
     created_at:
       type: string
       format: date-time
@@ -361,6 +401,7 @@ Contact:
       example: '2023-04-22T15:45:00Z'
     contact_lists:
       type: array
+      nullable: true
       readOnly: true
       description: Lists the contact is subscribed to (read-only, included in GET responses only)
       items:
@@ -375,6 +416,7 @@ Contact:
           deleted_at: null
     contact_segments:
       type: array
+      nullable: true
       readOnly: true
       description: Segments the contact belongs to (read-only, included in GET responses only)
       items:
@@ -473,6 +515,18 @@ SubscribeToListsRequest:
         - newsletter
         - product_updates
       minItems: 1
+    resubscribe:
+      type: boolean
+      default: false
+      description: Set to `true` to subscribe a contact who unsubscribed from a list again. They become `active` with no confirmation email. Without it they stay `unsubscribed`. It never changes `bounced` or `complained`, and the public `/subscribe` endpoint ignores it.
+    honeypot:
+      type: string
+      description: The value of a form field hidden from people. A request where it is filled is answered as a success and nothing is written. Read by the public `/subscribe` endpoint only.
+      example: ''
+    bot_protection_token:
+      type: string
+      description: A Cloudflare Turnstile token, required by the public `/subscribe` endpoint for a request without `email_hmac` when the workspace protects its sign-ups. The script Notifuse adds to blog pages sends it. Read by `/subscribe` only.
+      example: 0.zrSnRHO7h0HwSjSCU8oyzbjEtD8p...
 
 SubscriptionContact:
   type: object
@@ -553,6 +607,16 @@ SubscriptionContact:
       nullable: true
       description: Job title of the contact
       example: Software Engineer
+    tracking_opens_consent:
+      type: string
+      enum: [granted, denied]
+      description: |
+        The visitor's choice about open tracking, for example from a checkbox on your form.
+        Recorded with source `subscribe_form` on a public request.
+    tracking_clicks_consent:
+      type: string
+      enum: [granted, denied]
+      description: The visitor's choice about click tracking, recorded like `tracking_opens_consent`.
     custom_string_1:
       type: string
       nullable: true
@@ -701,6 +765,10 @@ DeleteContactRequest:
       format: email
       description: Email address of the contact to delete
       example: user@example.com
+    forget_opt_outs:
+      type: boolean
+      default: false
+      description: Also forget the lists the contact unsubscribed from, bounced on or complained about, which are otherwise kept as a hash for 3 years and put back if the address returns. For test data, or when the person asked that nothing remain.
 
 BatchImportContactsRequest:
   type: object
@@ -801,6 +869,10 @@ UpdateContactListStatusRequest:
         - complained
       description: New subscription status
       example: active
+    resubscribe:
+      type: boolean
+      default: false
+      description: With `status` set to `active`, subscribes an `unsubscribed` contact again. A user signed in to the console can also clear `bounced`; an API key can't. `complained` never changes.
 
 UpdateContactListStatusResponse:
   type: object
@@ -839,3 +911,35 @@ CountContactsResponse:
       type: integer
       description: Total number of contacts in the workspace
       example: 1523
+
+RemoveContactFromListRequest:
+  type: object
+  properties:
+    workspace_id:
+      type: string
+      example: ws_1234567890
+    email:
+      type: string
+      format: email
+      example: jane@example.com
+    list_id:
+      type: string
+      example: vip
+  required:
+    - workspace_id
+    - email
+    - list_id
+
+ContactListResponse:
+  type: object
+  properties:
+    contact_list:
+      $ref: '#/ContactList'
+
+ContactListsResponse:
+  type: object
+  properties:
+    contact_lists:
+      type: array
+      items:
+        $ref: '#/ContactList'

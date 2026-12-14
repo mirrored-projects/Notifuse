@@ -210,7 +210,7 @@ func (r *TaskRepository) GetTx(ctx context.Context, tx *sql.Tx, workspace, id st
 
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("task not found")
+			return nil, domain.ErrTaskNotFound
 		}
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
@@ -334,7 +334,7 @@ func (r *TaskRepository) UpdateTx(ctx context.Context, tx *sql.Tx, workspace str
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		return domain.ErrTaskNotFound
 	}
 
 	return nil
@@ -354,10 +354,26 @@ func (r *TaskRepository) Delete(ctx context.Context, workspace, id string) error
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		return domain.ErrTaskNotFound
 	}
 
 	return nil
+}
+
+// DeleteBroadcastTasksTx removes every send_broadcast task of a broadcast within a
+// transaction. By broadcast rather than by id: nothing stops two tasks for one broadcast, and a
+// broadcast sent back to draft must keep none that could still run.
+func (r *TaskRepository) DeleteBroadcastTasksTx(ctx context.Context, tx *sql.Tx, workspace, broadcastID string) (int64, error) {
+	query := `DELETE FROM tasks WHERE workspace_id = $1 AND broadcast_id = $2 AND type = 'send_broadcast'`
+	result, err := tx.ExecContext(ctx, query, workspace, broadcastID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete the broadcast's tasks: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	return deleted, nil
 }
 
 // List retrieves tasks with optional filtering
@@ -552,6 +568,8 @@ func (r *TaskRepository) GetNextBatch(ctx context.Context, limit int) ([]*domain
 	// 1. Pending and ready to run (next_run_after is null or in the past)
 	// 2. Paused but ready to resume (next_run_after in the past)
 	// 3. Running but have timed out (timeout_after in the past)
+	// A pending or paused task with a live lease is left out, as MarkAsRunningTx
+	// would refuse it.
 	query := psql.Select(
 		"id", "workspace_id", "type", "status", "progress", "state",
 		"error_message", "created_at", "updated_at", "last_run_at",
@@ -567,10 +585,12 @@ func (r *TaskRepository) GetNextBatch(ctx context.Context, limit int) ([]*domain
 					sq.Eq{"next_run_after": nil},
 					sq.LtOrEq{"next_run_after": now},
 				},
+				leaseFree(now),
 			},
 			sq.And{
 				sq.Eq{"status": string(domain.TaskStatusPaused)},
 				sq.LtOrEq{"next_run_after": now},
+				leaseFree(now),
 			},
 			sq.And{
 				sq.Eq{"status": string(domain.TaskStatusRunning)},
@@ -699,26 +719,39 @@ func (r *TaskRepository) SaveStateTx(ctx context.Context, tx *sql.Tx, workspace,
 	now := time.Now().UTC()
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
+	where := sq.And{
+		sq.Eq{
+			"id":           id,
+			"workspace_id": workspace,
+			"status":       domain.TaskStatusRunning,
+		},
+	}
+	// The run's own lease: a run that outlived it, whose task another execution now holds,
+	// writes nothing over that execution's state.
+	if lease, ok := domain.TaskLeaseFrom(ctx); ok {
+		where = append(where, sq.Eq{"timeout_after": lease.UTC()})
+	}
 	query := psql.Update("tasks").
 		Set("progress", progress).
 		Set("state", stateJSON).
 		Set("updated_at", now).
-		Where(sq.And{
-			sq.Eq{
-				"id":           id,
-				"workspace_id": workspace,
-				"status":       domain.TaskStatusRunning,
-			},
-		})
+		Where(where)
 
 	sqlQuery, args, err := query.ToSql()
 	if err != nil {
 		return fmt.Errorf("failed to build update query: %w", err)
 	}
 
-	_, err = tx.ExecContext(ctx, sqlQuery, args...)
+	result, err := tx.ExecContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return fmt.Errorf("failed to save task state: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return domain.ErrTaskNotRunning
 	}
 
 	return nil
@@ -732,7 +765,7 @@ func (r *TaskRepository) MarkAsRunning(ctx context.Context, workspace, id string
 }
 
 // MarkAsRunningTx marks a task as running and sets timeout within a transaction.
-// Accepts tasks in pending/paused status, OR running status whose timeout has
+// Accepts tasks in pending/paused status with no live lease, OR running status whose timeout has
 // already elapsed (stale-running reap — if a prior execution died without
 // calling MarkAsPending/Completed/Failed, the row stays "running" forever.
 // GetNextBatch would keep re-dispatching it, but MarkAsRunningTx used to only
@@ -750,17 +783,20 @@ func (r *TaskRepository) MarkAsRunningTx(ctx context.Context, tx *sql.Tx, worksp
 		Set("updated_at", now).
 		Set("last_run_at", now).
 		Set("timeout_after", timeoutAfter).
+		// Clear the reason the previous attempt stopped. ReleaseTask records an
+		// interruption reason on every interrupted run, and MarkAsPendingTx —
+		// which runs after every successful slice — does not touch this column,
+		// so without this a single restart left a stale error on display for the
+		// rest of a broadcast that was in fact sending fine. The reason still
+		// survives while the task sits pending, where it explains the wait.
+		Set("error_message", nil).
 		Where(sq.And{
 			sq.Eq{"id": id},
 			sq.Eq{"workspace_id": workspace},
-			sq.Or{
+			notHeld(now, sq.Or{
 				sq.Eq{"status": string(domain.TaskStatusPending)},
 				sq.Eq{"status": string(domain.TaskStatusPaused)},
-				sq.And{
-					sq.Eq{"status": string(domain.TaskStatusRunning)},
-					sq.LtOrEq{"timeout_after": now},
-				},
-			},
+			}),
 		})
 
 	sqlQuery, args, err := query.ToSql()
@@ -833,7 +869,7 @@ func (r *TaskRepository) MarkAsCompletedTx(ctx context.Context, tx *sql.Tx, work
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		return domain.ErrTaskNotFound
 	}
 
 	return nil
@@ -858,9 +894,14 @@ func (r *TaskRepository) MarkAsFailedTx(ctx context.Context, tx *sql.Tx, workspa
 	newStatus := domain.TaskStatusFailed
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-	// Handle retries if applicable
+	// Handle retries if applicable. A permanent task is never given up: failed, it would
+	// stay failed for good, since nothing runs it again (see domain.PermanentTaskTypes).
 	var nextRunAfter *time.Time
-	if task.RetryCount < task.MaxRetries {
+	if domain.IsPermanentTaskType(task.Type) {
+		retryTime := now.Add(task.RetryDelay())
+		nextRunAfter = &retryTime
+		newStatus = domain.TaskStatusPending
+	} else if task.HasRetriesLeft() {
 		// Calculate next retry time
 		retryTime := now.Add(time.Duration(task.RetryInterval) * time.Second)
 		nextRunAfter = &retryTime
@@ -895,43 +936,52 @@ func (r *TaskRepository) MarkAsFailedTx(ctx context.Context, tx *sql.Tx, workspa
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		return domain.ErrTaskNotFound
 	}
 
 	return nil
 }
 
 // MarkAsPaused marks a task as paused and sets the next run time
-func (r *TaskRepository) MarkAsPaused(ctx context.Context, workspace, id string, nextRunAfter time.Time, progress float64, state *domain.TaskState) error {
+func (r *TaskRepository) MarkAsPaused(ctx context.Context, workspace, id string, nextRunAfter time.Time) error {
 	return r.WithTransaction(ctx, func(tx *sql.Tx) error {
-		return r.MarkAsPausedTx(ctx, tx, workspace, id, nextRunAfter, progress, state)
+		return r.MarkAsPausedTx(ctx, tx, workspace, id, nextRunAfter)
 	})
 }
 
-// MarkAsPausedTx marks a task as paused and sets the next run time within a transaction
-func (r *TaskRepository) MarkAsPausedTx(ctx context.Context, tx *sql.Tx, workspace, id string, nextRunAfter time.Time, progress float64, state *domain.TaskState) error {
+// MarkAsPausedTx marks a task as paused and sets the next run time within a transaction.
+// It returns ErrTaskAlreadyRunning, and changes nothing, for a task an
+// execution holds and for a completed one.
+func (r *TaskRepository) MarkAsPausedTx(ctx context.Context, tx *sql.Tx, workspace, id string, nextRunAfter time.Time) error {
 	now := time.Now().UTC()
-
-	// Convert state to JSON
-	stateJSON, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("failed to marshal state: %w", err)
-	}
-
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-	// Update task with the provided progress and state
+	// The state and the progress are left as the last run saved them. The
+	// caller read the task before this write, and a run that ended its slice
+	// in between saved a later cursor: writing back what was read made the next
+	// run resend the batch that run had enqueued last.
+	//
+	// retry_count is deliberately untouched: pausing is a user action (a paused
+	// broadcast routes here through handleBroadcastPaused), not a failed
+	// attempt. Counting it burned the retry budget of a perfectly healthy
+	// broadcast — three pause/resume cycles left it one hiccup from being
+	// marked failed for good.
 	query := psql.Update("tasks").
 		Set("status", domain.TaskStatusPaused).
-		Set("progress", progress). // Use the provided progress
-		Set("state", stateJSON).   // Use the provided state
 		Set("updated_at", now).
 		Set("next_run_after", nextRunAfter).
 		Set("timeout_after", nil).
-		Set("retry_count", sq.Expr("retry_count + 1")). // Increment retry count
-		Where(sq.Eq{
-			"id":           id,
-			"workspace_id": workspace,
+		Where(sq.And{
+			sq.Eq{
+				"id":           id,
+				"workspace_id": workspace,
+			},
+			// A task its run holds is left to that run, which sees the pause
+			// before its next batch. Clearing its lease here let a resume a
+			// moment later hand the task to a second execution. A completed
+			// task stays completed: its run may have finished since the caller
+			// read it, and a resume would otherwise run the broadcast again.
+			notHeld(now, wakeableStatuses()),
 		})
 
 	sqlQuery, args, err := query.ToSql()
@@ -950,7 +1000,14 @@ func (r *TaskRepository) MarkAsPausedTx(ctx context.Context, tx *sql.Tx, workspa
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		exists, err := r.taskExistsTx(ctx, tx, workspace, id)
+		if err != nil {
+			return fmt.Errorf("failed to look up task: %w", err)
+		}
+		if !exists {
+			return domain.ErrTaskNotFound
+		}
+		return &domain.ErrTaskAlreadyRunning{TaskID: id}
 	}
 
 	return nil
@@ -975,7 +1032,15 @@ func (r *TaskRepository) MarkAsPendingTx(ctx context.Context, tx *sql.Tx, worksp
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-	// Update task with the provided progress and state
+	// Update task with the provided progress and state.
+	//
+	// retry_count is reset because reaching this point means the run succeeded:
+	// the processor completed a slice of work and asked to continue. max_retries
+	// is therefore a consecutive-failure budget, not a lifetime one — a
+	// broadcast that legitimately spans dozens of slices used to accumulate
+	// retries that were never repaid, so three transient failures hours apart
+	// killed it. The failure path builds its own UPDATE in MarkAsFailedTx and is
+	// unaffected.
 	query := psql.Update("tasks").
 		Set("status", domain.TaskStatusPending).
 		Set("progress", progress).
@@ -983,6 +1048,7 @@ func (r *TaskRepository) MarkAsPendingTx(ctx context.Context, tx *sql.Tx, worksp
 		Set("updated_at", now).
 		Set("next_run_after", nextRunAfter).
 		Set("timeout_after", nil).
+		Set("retry_count", 0).
 		Where(sq.Eq{
 			"id":           id,
 			"workspace_id": workspace,
@@ -1004,7 +1070,7 @@ func (r *TaskRepository) MarkAsPendingTx(ctx context.Context, tx *sql.Tx, worksp
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("task not found")
+		return domain.ErrTaskNotFound
 	}
 
 	return nil
@@ -1072,7 +1138,7 @@ func (r *TaskRepository) GetTaskByBroadcastIDTx(ctx context.Context, tx *sql.Tx,
 
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("task not found for broadcast ID %s", broadcastID)
+			return nil, fmt.Errorf("%w for broadcast ID %s", domain.ErrTaskNotFound, broadcastID)
 		}
 		return nil, fmt.Errorf("failed to get task by broadcast ID: %w", err)
 	}
@@ -1118,6 +1184,302 @@ func (r *TaskRepository) GetTaskByBroadcastIDTx(ctx context.Context, tx *sql.Tx,
 	}
 
 	return &task, nil
+}
+
+// ReleaseTask returns an interrupted task to the pending queue without
+// consuming its retry budget.
+//
+// Used when an execution was cut short by something that is not the task's
+// fault — the server shutting down, or a dispatcher hanging up mid-run. The
+// work already done is preserved and the task is simply re-queued; counting
+// such an interruption as a failed attempt is what let three deploys (or three
+// proxy timeouts) permanently kill a broadcast.
+//
+// nextRunAfter is a parameter rather than "now" because GetNextBatch picks up
+// any pending task whose next_run_after has elapsed: a caller whose processor
+// goroutine may still be unwinding must leave a gap, or a second execution can
+// start alongside the first.
+//
+// Deliberately writes neither retry_count nor progress/state — it can run while
+// the processor goroutine is still alive, and marshalling the shared TaskState
+// from here would race with it.
+func (r *TaskRepository) ReleaseTask(ctx context.Context, workspace, id string, reason string, nextRunAfter time.Time) error {
+	return r.WithTransaction(ctx, func(tx *sql.Tx) error {
+		return r.ReleaseTaskTx(ctx, tx, workspace, id, reason, nextRunAfter)
+	})
+}
+
+// ReleaseTaskTx re-queues an interrupted task within an existing transaction.
+func (r *TaskRepository) ReleaseTaskTx(ctx context.Context, tx *sql.Tx, workspace, id string, reason string, nextRunAfter time.Time) error {
+	now := time.Now().UTC()
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+
+	query := psql.Update("tasks").
+		Set("status", domain.TaskStatusPending).
+		Set("error_message", reason).
+		Set("updated_at", now).
+		Set("next_run_after", nextRunAfter).
+		Set("timeout_after", nil).
+		Where(sq.And{
+			sq.Eq{"id": id},
+			sq.Eq{"workspace_id": workspace},
+			// Only an execution that still owns the row may hand it back.
+			// Without this, a release racing a concurrent terminal write —
+			// cancelling a broadcast marks its task failed — would resurrect
+			// the task to pending and undo that decision.
+			sq.Eq{"status": string(domain.TaskStatusRunning)},
+		})
+
+	sqlQuery, args, err := query.ToSql()
+	if err != nil {
+		return fmt.Errorf("failed to build release query: %w", err)
+	}
+
+	result, err := tx.ExecContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return fmt.Errorf("failed to release task: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		// Either the task is gone or something else already moved it on. Both
+		// mean "not ours to re-queue"; the caller decides how loud to be.
+		return domain.ErrTaskNotRunning
+	}
+
+	return nil
+}
+
+// RequeueTask hands a running task back for a later run; see domain.TaskRepository.
+func (r *TaskRepository) RequeueTask(ctx context.Context, workspace, id string, status domain.TaskStatus, nextRunAfter time.Time, progress float64, state *domain.TaskState) error {
+	if status != domain.TaskStatusPending && status != domain.TaskStatusPaused {
+		return fmt.Errorf("a task can only be requeued as pending or paused, not %s", status)
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("failed to marshal state: %w", err)
+	}
+
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	sqlQuery, args, err := psql.Update("tasks").
+		Set("status", status).
+		Set("progress", progress).
+		Set("state", stateJSON).
+		Set("updated_at", time.Now().UTC()).
+		Set("next_run_after", nextRunAfter.UTC()).
+		Set("timeout_after", nil).
+		Where(sq.And{
+			sq.Eq{"id": id},
+			sq.Eq{"workspace_id": workspace},
+			// Only the execution that holds the task hands it back, as in ReleaseTaskTx.
+			sq.Eq{"status": string(domain.TaskStatusRunning)},
+		}).
+		ToSql()
+	if err != nil {
+		return fmt.Errorf("failed to build requeue query: %w", err)
+	}
+
+	result, err := r.systemDB.ExecContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return fmt.Errorf("failed to requeue task: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return domain.ErrTaskNotRunning
+	}
+	return nil
+}
+
+// ResetBroadcastTaskTx starts a broadcast's task over for a new schedule; see
+// domain.TaskRepository.
+func (r *TaskRepository) ResetBroadcastTaskTx(ctx context.Context, tx *sql.Tx, workspace, id string, state *domain.TaskState, nextRunAfter time.Time) error {
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("failed to marshal state: %w", err)
+	}
+
+	now := time.Now().UTC()
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	sqlQuery, args, err := psql.Update("tasks").
+		Set("status", domain.TaskStatusPending).
+		Set("progress", 0).
+		Set("state", stateJSON).
+		Set("error_message", nil).
+		Set("retry_count", 0).
+		Set("next_run_after", nextRunAfter.UTC()).
+		Set("timeout_after", nil).
+		Set("completed_at", nil).
+		Set("created_at", now).
+		Set("updated_at", now).
+		Where(sq.And{
+			sq.Eq{"id": id},
+			sq.Eq{"workspace_id": workspace},
+			notHeld(now, sq.NotEq{"status": string(domain.TaskStatusRunning)}),
+		}).
+		ToSql()
+	if err != nil {
+		return fmt.Errorf("failed to build reset query: %w", err)
+	}
+
+	result, err := tx.ExecContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return fmt.Errorf("failed to reset task: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return &domain.ErrTaskAlreadyRunning{TaskID: id}
+	}
+	return nil
+}
+
+// WakeTask puts a waiting task back in the queue without overtaking an execution
+// that holds it; see domain.TaskRepository. PostgreSQL re-evaluates the WHERE of
+// an UPDATE that waited on the row lock, so a wake and a launch never both win.
+func (r *TaskRepository) WakeTask(ctx context.Context, workspace, id string, nextRunAfter time.Time) (bool, error) {
+	woken := false
+	err := r.WithTransaction(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC()
+		psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+
+		query := psql.Update("tasks").
+			Set("status", domain.TaskStatusPending).
+			Set("next_run_after", nextRunAfter.UTC()).
+			Set("retry_count", 0).
+			Set("error_message", nil).
+			Set("timeout_after", nil).
+			Set("updated_at", now).
+			Where(sq.And{
+				sq.Eq{"id": id},
+				sq.Eq{"workspace_id": workspace},
+				notHeld(now, wakeableStatuses()),
+			})
+
+		sqlQuery, args, err := query.ToSql()
+		if err != nil {
+			return fmt.Errorf("failed to build wake query: %w", err)
+		}
+
+		result, err := tx.ExecContext(ctx, sqlQuery, args...)
+		if err != nil {
+			return fmt.Errorf("failed to wake task: %w", err)
+		}
+
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected: %w", err)
+		}
+		if rowsAffected > 0 {
+			woken = true
+			return nil
+		}
+
+		exists, err := r.taskExistsTx(ctx, tx, workspace, id)
+		if err != nil {
+			return fmt.Errorf("failed to look up task: %w", err)
+		}
+		if !exists {
+			return domain.ErrTaskNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return woken, nil
+}
+
+// ResetRetryBudget gives a task a fresh retry budget without touching anything
+// its run owns; see domain.TaskRepository.
+func (r *TaskRepository) ResetRetryBudget(ctx context.Context, workspace, id string) error {
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	sqlQuery, args, err := psql.Update("tasks").
+		Set("retry_count", 0).
+		Set("updated_at", time.Now().UTC()).
+		Where(sq.And{
+			sq.Eq{"id": id},
+			sq.Eq{"workspace_id": workspace},
+			sq.NotEq{"status": string(domain.TaskStatusCompleted)},
+		}).
+		ToSql()
+	if err != nil {
+		return fmt.Errorf("failed to build retry budget query: %w", err)
+	}
+
+	if _, err := r.systemDB.ExecContext(ctx, sqlQuery, args...); err != nil {
+		return fmt.Errorf("failed to reset retry budget: %w", err)
+	}
+	return nil
+}
+
+// taskExistsTx tells a missing task from one a conditional write left alone
+// because of its status.
+func (r *TaskRepository) taskExistsTx(ctx context.Context, tx *sql.Tx, workspace, id string) (bool, error) {
+	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+	sqlQuery, args, err := psql.Select("1").
+		From("tasks").
+		Where(sq.Eq{"id": id, "workspace_id": workspace}).
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("failed to build lookup query: %w", err)
+	}
+
+	var found int
+	err = tx.QueryRowContext(ctx, sqlQuery, args...).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// leaseFree matches a task no execution holds a lease on: none was set, or it
+// has expired. Every end-of-run write clears the lease, so only a write made
+// during a run leaves a live one on a pending or paused task.
+func leaseFree(now time.Time) sq.Or {
+	return sq.Or{
+		sq.Eq{"timeout_after": nil},
+		sq.LtOrEq{"timeout_after": now},
+	}
+}
+
+// wakeableStatuses are the waiting statuses a wake and a pause may take a task
+// from. A completed task is not one of them: its run may have finished since
+// the caller read it. The wake and the pause share them so that they agree on
+// which tasks they leave alone.
+func wakeableStatuses() sq.Eq {
+	return sq.Eq{"status": []string{
+		string(domain.TaskStatusPending),
+		string(domain.TaskStatusPaused),
+		string(domain.TaskStatusFailed),
+	}}
+}
+
+// notHeld matches a task no execution holds: one in a status that waiting
+// selects, with no live lease, or a running one whose lease has expired, which
+// MarkAsRunningTx reaps as a dead run's. A waiting task with a live lease was
+// set back to waiting by a write made during its run, which is still going; a
+// running task with no lease gives no proof that its run has ended. Both are
+// held. The launch gate, the wake and the pause all use this one rule, so none
+// of them can hand a held task to another.
+func notHeld(now time.Time, waiting sq.Sqlizer) sq.Or {
+	return sq.Or{
+		sq.And{waiting, leaseFree(now)},
+		sq.And{
+			sq.Eq{"status": string(domain.TaskStatusRunning)},
+			sq.LtOrEq{"timeout_after": now},
+		},
+	}
 }
 
 // GetTaskByIntegrationID retrieves an active task by integration ID

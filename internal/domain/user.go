@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -12,10 +13,9 @@ import (
 type contextKey string
 
 const (
-	UserIDKey        contextKey = "user_id"
-	SessionIDKey     contextKey = "session_id"
-	UserTypeKey      contextKey = "type"
-	UserWorkspaceKey contextKey = "user_workspace"
+	UserIDKey    contextKey = "user_id"
+	SessionIDKey contextKey = "session_id"
+	UserTypeKey  contextKey = "type"
 )
 
 type UserType string
@@ -28,6 +28,14 @@ const (
 // WorkspaceUserKey creates a context key for storing a workspace-specific user
 func WorkspaceUserKey(workspaceID string) contextKey {
 	return contextKey("workspace_user_" + workspaceID)
+}
+
+// WorkspaceMembershipKey creates the context key under which
+// AuthenticateUserForWorkspace caches the caller's membership of one workspace.
+// Keyed by workspace like WorkspaceUserKey, so a context that authenticated
+// against several workspaces returns each one's own membership.
+func WorkspaceMembershipKey(workspaceID string) contextKey {
+	return contextKey("workspace_membership_" + workspaceID)
 }
 
 // User represents a user in the system
@@ -49,6 +57,21 @@ type Session struct {
 	CreatedAt        time.Time  `json:"created_at" db:"created_at"`
 	MagicCode        *string    `json:"magic_code,omitempty" db:"magic_code"`
 	MagicCodeExpires *time.Time `json:"magic_code_expires,omitempty" db:"magic_code_expires_at"`
+
+	// How the session was opened and the second factor it passed (45.0). Empty for a
+	// session opened before.
+	AuthMethod      AuthMethod   `json:"-" db:"auth_method"`
+	SecondFactor    SecondFactor `json:"-" db:"second_factor"`
+	SecondFactorAt  *time.Time   `json:"-" db:"second_factor_at"`
+	AuthenticatedAt *time.Time   `json:"-" db:"authenticated_at"`
+
+	// A pending sign-in challenge: the session waits for its second factor and is not
+	// usable while ChallengeHash is set. PendingInvitationID is the invitation to accept
+	// when the challenge succeeds.
+	ChallengeHash       *string    `json:"-" db:"challenge_hash"`
+	ChallengeExpiresAt  *time.Time `json:"-" db:"challenge_expires_at"`
+	ChallengeAttempts   int        `json:"-" db:"challenge_attempts"`
+	PendingInvitationID *string    `json:"-" db:"pending_invitation_id"`
 }
 
 type SignInInput struct {
@@ -71,6 +94,13 @@ type AuthResponse struct {
 	Token     string    `json:"token"`
 	User      User      `json:"user"`
 	ExpiresAt time.Time `json:"expires_at"`
+
+	// Challenge replaces the token when the account has two-factor authentication: the
+	// handler then answers the challenge alone, never Token, User nor ExpiresAt.
+	Challenge *TwoFactorChallenge `json:"-"`
+	// InvitationStatus is set when a sign-in challenge carried an invitation: accepted,
+	// team_member_limit or invitation_unavailable.
+	InvitationStatus string `json:"invitation_status,omitempty"`
 }
 
 // UserServiceInterface defines the interface for user operations
@@ -151,3 +181,28 @@ type ErrSessionNotFound struct {
 func (e *ErrSessionNotFound) Error() string {
 	return e.Message
 }
+
+// ErrSessionAuthFailed wraps every session-verification failure that means the
+// caller is not authenticated: an unknown, expired, or mismatched session. It
+// deliberately does NOT cover a lookup that could not be answered, such as a
+// database error.
+//
+// Handlers must answer the two cases differently. The console discards the stored
+// token and leaves the current page on any 401, so reporting a transient database
+// failure that way signs the user out and throws away the URL they were on.
+var ErrSessionAuthFailed = errors.New("session authentication failed")
+
+// ErrAPIKeyRevoked reports that a bearer token authenticated, but the API-key
+// user it names no longer exists.
+//
+// It is the only shape a revoked key can take. An API key's token lives ten
+// years, carries no jti and has no denylist, so revoking one deletes its user
+// row and nothing else — the signature keeps verifying forever. Without a typed
+// error for it, every endpoint answered a revoked key with 500, which reads as
+// "the server is broken" to any client and specifically stops Zapier raising the
+// reconnect prompt that a 401 triggers.
+//
+// Distinct from ErrSessionAuthFailed for the same reason that one exists: only a
+// proven authentication failure may answer 401, never a database that could not
+// answer the lookup.
+var ErrAPIKeyRevoked = errors.New("api key has been revoked")

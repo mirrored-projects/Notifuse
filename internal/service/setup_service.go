@@ -10,6 +10,7 @@ import (
 	appconfig "github.com/Notifuse/notifuse/config"
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/pkg/logger"
+	"github.com/asaskevich/govalidator"
 	"github.com/google/uuid"
 	"github.com/wneessen/go-mail"
 )
@@ -93,7 +94,6 @@ type EnvironmentConfig struct {
 	SMTPBridgePort          int
 	SMTPBridgeTLSCertBase64 string
 	SMTPBridgeTLSKeyBase64  string
-	SMTPBridgeTLSMode       string // "off", "starttls", "implicit", or ""
 
 	// OIDC env values (Enabled/AutoCreateUsers are tri-state strings).
 	OIDCEnabled         string
@@ -105,6 +105,11 @@ type EnvironmentConfig struct {
 	OIDCButtonLabel     string
 	OIDCAutoCreateUsers string
 	OIDCAllowedDomains  string
+
+	// Telemetry and CheckForUpdates are "true"/"false" when TELEMETRY /
+	// CHECK_FOR_UPDATES is set, "" when unset.
+	Telemetry       string
+	CheckForUpdates string
 }
 
 // NewSetupService creates a new setup service
@@ -230,9 +235,6 @@ func (s *SetupService) GetEnvOverrides() map[string]bool {
 	if s.envConfig.SMTPBridgeTLSKeyBase64 != "" {
 		result["smtp_bridge_tls_key_base64"] = true
 	}
-	if s.envConfig.SMTPBridgeTLSMode != "" {
-		result["smtp_bridge_tls_mode"] = true
-	}
 
 	// OIDC overrides (keys match the settings keys so the UI can lock fields).
 	if s.envConfig.OIDCEnabled != "" {
@@ -263,35 +265,108 @@ func (s *SetupService) GetEnvOverrides() map[string]bool {
 		result["oidc_allowed_domains"] = true
 	}
 
+	if s.envConfig.Telemetry != "" {
+		result["telemetry_enabled"] = true
+	}
+	if s.envConfig.CheckForUpdates != "" {
+		result["check_for_updates"] = true
+	}
+
 	return result
 }
 
-// ValidateSetupConfig validates the setup configuration, only checking user-provided fields
-func (s *SetupService) ValidateSetupConfig(config *SetupConfig) error {
-	status := s.GetConfigurationStatus()
+// applyEnvValues replaces, in place, every field of config whose environment variable
+// is set, the way the runtime config does at boot (a non-empty env var wins, field by
+// field). The setup wizard leaves a field set by the environment out of its request, so
+// validation and storage must see the value the instance will actually run with. It is
+// idempotent. Initialize stores the result for every group, set by the environment or not.
+func (s *SetupService) applyEnvValues(config *SetupConfig) {
+	env := s.envConfig
+	if env == nil {
+		return
+	}
+	str := func(field *string, value string) {
+		if value != "" {
+			*field = value
+		}
+	}
+	tri := func(field *bool, value string) {
+		if value != "" {
+			*field = value == "true"
+		}
+	}
 
-	// Validate root_email if not configured via env
-	if !status.RootEmailConfigured && config.RootEmail == "" {
+	str(&config.RootEmail, env.RootEmail)
+	str(&config.APIEndpoint, env.APIEndpoint)
+
+	str(&config.SMTPHost, env.SMTPHost)
+	if env.SMTPPort > 0 {
+		config.SMTPPort = env.SMTPPort
+	}
+	str(&config.SMTPUsername, env.SMTPUsername)
+	str(&config.SMTPPassword, env.SMTPPassword)
+	str(&config.SMTPFromEmail, env.SMTPFromEmail)
+	str(&config.SMTPFromName, env.SMTPFromName)
+	if env.SMTPUseTLS != "" {
+		config.SMTPUseTLS = env.SMTPUseTLS != "false"
+	}
+	str(&config.SMTPEHLOHostname, env.SMTPEHLOHostname)
+
+	tri(&config.SMTPBridgeEnabled, env.SMTPBridgeEnabled)
+	str(&config.SMTPBridgeDomain, env.SMTPBridgeDomain)
+	if env.SMTPBridgePort > 0 {
+		config.SMTPBridgePort = env.SMTPBridgePort
+	}
+	str(&config.SMTPBridgeTLSCertBase64, env.SMTPBridgeTLSCertBase64)
+	str(&config.SMTPBridgeTLSKeyBase64, env.SMTPBridgeTLSKeyBase64)
+
+	tri(&config.OIDCEnabled, env.OIDCEnabled)
+	str(&config.OIDCIssuerURL, env.OIDCIssuerURL)
+	str(&config.OIDCClientID, env.OIDCClientID)
+	str(&config.OIDCClientSecret, env.OIDCClientSecret)
+	str(&config.OIDCRedirectURI, env.OIDCRedirectURI)
+	str(&config.OIDCScopes, env.OIDCScopes)
+	str(&config.OIDCButtonLabel, env.OIDCButtonLabel)
+	tri(&config.OIDCAutoCreateUsers, env.OIDCAutoCreateUsers)
+	str(&config.OIDCAllowedDomains, env.OIDCAllowedDomains)
+
+	tri(&config.TelemetryEnabled, env.Telemetry)
+	tri(&config.CheckForUpdates, env.CheckForUpdates)
+}
+
+// ValidateSetupConfig applies the environment to config (applyEnvValues), then checks
+// the result for every group: Initialize stores it whether or not a group is set by the
+// environment, so a value the request adds to an env-set group is checked too.
+func (s *SetupService) ValidateSetupConfig(config *SetupConfig) error {
+	s.applyEnvValues(config)
+
+	// One or more root emails, separated as ROOT_EMAIL is (commas, semicolons or spaces).
+	rootEmails := appconfig.ParseRootEmails(config.RootEmail)
+	if len(rootEmails) == 0 {
 		return fmt.Errorf("root_email is required")
 	}
-
-	// Validate SMTP if not configured via env
-	if !status.SMTPConfigured {
-		if config.SMTPHost == "" {
-			return fmt.Errorf("smtp_host is required")
-		}
-
-		if config.SMTPPort == 0 {
-			config.SMTPPort = 587 // Default
-		}
-
-		if config.SMTPFromEmail == "" {
-			return fmt.Errorf("smtp_from_email is required")
+	for _, email := range rootEmails {
+		if !govalidator.IsEmail(email) {
+			return fmt.Errorf("root_email contains an invalid email: %s", email)
 		}
 	}
 
-	// Validate OIDC when the user enables it in the wizard (and it's not env-configured).
-	if !status.OIDCConfigured && config.OIDCEnabled {
+	if config.SMTPHost == "" {
+		return fmt.Errorf("smtp_host is required")
+	}
+	if config.SMTPPort == 0 {
+		config.SMTPPort = 587 // Default
+	}
+	if config.SMTPFromEmail == "" {
+		return fmt.Errorf("smtp_from_email is required")
+	}
+	if err := s.ValidateSMTPCredentials(config.SMTPUsername, config.SMTPPassword); err != nil {
+		return err
+	}
+
+	// The checks the boot makes (config.OIDCConfig.Validate), so that an incomplete SSO is
+	// refused here rather than by a server that then fails to start.
+	if config.OIDCEnabled {
 		if config.OIDCIssuerURL == "" {
 			return fmt.Errorf("oidc_issuer_url is required when OIDC is enabled")
 		}
@@ -316,134 +391,62 @@ func (s *SetupService) Initialize(ctx context.Context, config *SetupConfig) erro
 		return err
 	}
 
-	status := s.GetConfigurationStatus()
-
-	// Merge configuration: env vars always win
-	finalConfig := &SetupConfig{
-		RootEmail:   config.RootEmail,
-		APIEndpoint: config.APIEndpoint,
-	}
-
-	// Override with env values if configured
-	if status.RootEmailConfigured {
-		finalConfig.RootEmail = s.envConfig.RootEmail
-	}
-	if status.APIEndpointConfigured {
-		finalConfig.APIEndpoint = s.envConfig.APIEndpoint
-	}
-
-	// Sanitize API endpoint
-	finalConfig.APIEndpoint = strings.TrimRight(finalConfig.APIEndpoint, "/")
-
-	// Handle SMTP configuration
-	var smtpHost, smtpUsername, smtpPassword, smtpFromEmail, smtpFromName, smtpEHLOHostname string
-	var smtpPort int
-	var smtpUseTLS bool
-
-	if status.SMTPConfigured {
-		// Use env-configured SMTP
-		smtpHost = s.envConfig.SMTPHost
-		smtpPort = s.envConfig.SMTPPort
-		smtpUsername = s.envConfig.SMTPUsername
-		smtpPassword = s.envConfig.SMTPPassword
-		smtpFromEmail = s.envConfig.SMTPFromEmail
-		smtpFromName = s.envConfig.SMTPFromName
-		// TLS defaults to true unless explicitly set to false via env var
-		smtpUseTLS = s.envConfig.SMTPUseTLS != "false"
-		smtpEHLOHostname = s.envConfig.SMTPEHLOHostname
-	} else {
-		// Use user-provided SMTP
-		smtpHost = config.SMTPHost
-		smtpPort = config.SMTPPort
-		smtpUsername = config.SMTPUsername
-		smtpPassword = config.SMTPPassword
-		smtpFromEmail = config.SMTPFromEmail
-		smtpFromName = config.SMTPFromName
-		smtpUseTLS = config.SMTPUseTLS
-		smtpEHLOHostname = config.SMTPEHLOHostname
-	}
-
-	// Handle SMTP Bridge configuration
-	var smtpBridgeEnabled bool
-	var smtpBridgeDomain, smtpBridgeTLSCertBase64, smtpBridgeTLSKeyBase64 string
-	var smtpBridgePort int
-
-	if status.SMTPBridgeConfigured {
-		// Use env-configured SMTP Bridge (parse string to bool)
-		smtpBridgeEnabled = s.envConfig.SMTPBridgeEnabled == "true"
-		smtpBridgeDomain = s.envConfig.SMTPBridgeDomain
-		smtpBridgePort = s.envConfig.SMTPBridgePort
-		smtpBridgeTLSCertBase64 = s.envConfig.SMTPBridgeTLSCertBase64
-		smtpBridgeTLSKeyBase64 = s.envConfig.SMTPBridgeTLSKeyBase64
-	} else {
-		// Use user-provided SMTP Bridge
-		smtpBridgeEnabled = config.SMTPBridgeEnabled
-		smtpBridgeDomain = config.SMTPBridgeDomain
-		smtpBridgePort = config.SMTPBridgePort
-		smtpBridgeTLSCertBase64 = config.SMTPBridgeTLSCertBase64
-		smtpBridgeTLSKeyBase64 = config.SMTPBridgeTLSKeyBase64
-	}
-
-	// Handle OIDC configuration (env wins, else user-provided).
-	var oidcEnabled, oidcAutoCreate bool
-	var oidcIssuerURL, oidcClientID, oidcClientSecret, oidcRedirectURI, oidcScopes, oidcButtonLabel, oidcAllowedDomains string
-	if status.OIDCConfigured {
-		oidcEnabled = s.envConfig.OIDCEnabled == "true"
-		oidcIssuerURL = s.envConfig.OIDCIssuerURL
-		oidcClientID = s.envConfig.OIDCClientID
-		oidcClientSecret = s.envConfig.OIDCClientSecret
-		oidcRedirectURI = s.envConfig.OIDCRedirectURI
-		oidcScopes = s.envConfig.OIDCScopes
-		oidcButtonLabel = s.envConfig.OIDCButtonLabel
-		oidcAutoCreate = s.envConfig.OIDCAutoCreateUsers == "true"
-		oidcAllowedDomains = s.envConfig.OIDCAllowedDomains
-	} else {
-		oidcEnabled = config.OIDCEnabled
-		oidcIssuerURL = config.OIDCIssuerURL
-		oidcClientID = config.OIDCClientID
-		oidcClientSecret = config.OIDCClientSecret
-		oidcRedirectURI = config.OIDCRedirectURI
-		oidcScopes = config.OIDCScopes
-		oidcButtonLabel = config.OIDCButtonLabel
-		oidcAutoCreate = config.OIDCAutoCreateUsers
-		oidcAllowedDomains = config.OIDCAllowedDomains
-	}
+	// config now holds what the instance will run with: the environment applied field
+	// by field (a non-empty variable wins, as at boot), the request filling the rest,
+	// whether or not a whole group is set by the environment. ValidateSetupConfig
+	// applies it too; applying it again changes nothing.
+	s.applyEnvValues(config)
+	apiEndpoint := strings.TrimRight(config.APIEndpoint, "/")
+	oidcScopes := config.OIDCScopes
 	// Canonicalize before persisting: empty/token-less input becomes the full
 	// default (see NormalizeScopesForStorage — a stored bare value would override
 	// the richer default at boot), "openid" is always forced in.
-	if oidcEnabled {
+	if config.OIDCEnabled {
 		oidcScopes = appconfig.NormalizeScopesForStorage(oidcScopes)
 	}
 
 	// Store system settings
 	systemConfig := &SystemConfig{
 		IsInstalled:             true,
-		RootEmail:               finalConfig.RootEmail,
-		APIEndpoint:             finalConfig.APIEndpoint,
-		SMTPHost:                smtpHost,
-		SMTPPort:                smtpPort,
-		SMTPUsername:            smtpUsername,
-		SMTPPassword:            smtpPassword,
-		SMTPFromEmail:           smtpFromEmail,
-		SMTPFromName:            smtpFromName,
-		SMTPUseTLS:              smtpUseTLS,
-		SMTPEHLOHostname:        smtpEHLOHostname,
+		AuditLogsRetentionDays:  domain.DefaultAuditLogRetentionDays,
+		RootEmail:               config.RootEmail,
+		APIEndpoint:             apiEndpoint,
+		SMTPHost:                config.SMTPHost,
+		SMTPPort:                config.SMTPPort,
+		SMTPUsername:            config.SMTPUsername,
+		SMTPPassword:            config.SMTPPassword,
+		SMTPFromEmail:           config.SMTPFromEmail,
+		SMTPFromName:            config.SMTPFromName,
+		SMTPUseTLS:              config.SMTPUseTLS,
+		SMTPEHLOHostname:        config.SMTPEHLOHostname,
 		TelemetryEnabled:        config.TelemetryEnabled,
 		CheckForUpdates:         config.CheckForUpdates,
-		SMTPBridgeEnabled:       smtpBridgeEnabled,
-		SMTPBridgeDomain:        smtpBridgeDomain,
-		SMTPBridgePort:          smtpBridgePort,
-		SMTPBridgeTLSCertBase64: smtpBridgeTLSCertBase64,
-		SMTPBridgeTLSKeyBase64:  smtpBridgeTLSKeyBase64,
-		OIDCEnabled:             oidcEnabled,
-		OIDCIssuerURL:           oidcIssuerURL,
-		OIDCClientID:            oidcClientID,
-		OIDCClientSecret:        oidcClientSecret,
-		OIDCRedirectURI:         oidcRedirectURI,
+		SMTPBridgeEnabled:       config.SMTPBridgeEnabled,
+		SMTPBridgeDomain:        config.SMTPBridgeDomain,
+		SMTPBridgePort:          config.SMTPBridgePort,
+		SMTPBridgeTLSCertBase64: config.SMTPBridgeTLSCertBase64,
+		SMTPBridgeTLSKeyBase64:  config.SMTPBridgeTLSKeyBase64,
+		OIDCEnabled:             config.OIDCEnabled,
+		OIDCIssuerURL:           config.OIDCIssuerURL,
+		OIDCClientID:            config.OIDCClientID,
+		OIDCClientSecret:        config.OIDCClientSecret,
+		OIDCRedirectURI:         config.OIDCRedirectURI,
 		OIDCScopes:              oidcScopes,
-		OIDCButtonLabel:         oidcButtonLabel,
-		OIDCAutoCreateUsers:     oidcAutoCreate,
-		OIDCAllowedDomains:      oidcAllowedDomains,
+		OIDCButtonLabel:         config.OIDCButtonLabel,
+		OIDCAutoCreateUsers:     config.OIDCAutoCreateUsers,
+		OIDCAllowedDomains:      config.OIDCAllowedDomains,
+	}
+
+	// The wizard has no branding fields. A wizard run again on a database that holds a brand
+	// must not erase it: a readable brand is carried over, an unreadable row is left untouched.
+	if stored, err := s.settingService.GetInstanceBranding(ctx); err == nil {
+		systemConfig.BrandingName = stored.Name
+		systemConfig.BrandingLogoURL = stored.LogoURL
+		systemConfig.BrandingIconURL = stored.IconURL
+		systemConfig.BrandingHideHelpMenu = stored.HideHelpMenu
+		systemConfig.BrandingBackgroundURL = stored.BackgroundURL
+	} else {
+		systemConfig.KeepStoredBranding = true
 	}
 
 	if err := s.settingService.SetSystemConfig(ctx, systemConfig, s.secretKey); err != nil {
@@ -454,7 +457,7 @@ func (s *SetupService) Initialize(ctx context.Context, config *SetupConfig) erro
 	// email is the primary; additional roots are created on startup by
 	// InitializeDatabase. Using the raw list string here would create a user
 	// with an invalid comma-joined email.
-	primaryRootEmail := appconfig.PrimaryRootEmail(finalConfig.RootEmail)
+	primaryRootEmail := appconfig.PrimaryRootEmail(config.RootEmail)
 	rootUser := &domain.User{
 		ID:        uuid.New().String(),
 		Email:     primaryRootEmail,
@@ -497,6 +500,13 @@ func (s *SetupService) TestSMTPConnection(ctx context.Context, config *SMTPTestC
 		return fmt.Errorf("SMTP port is required")
 	}
 
+	// Test the credentials the mailer will use, not just the ones typed: an env-provided
+	// password the form cannot show would otherwise make a working pair look half-filled.
+	username, password := s.effectiveSMTPCredentials(config.Username, config.Password)
+	if err := ValidateSMTPCredentialPair(username, password); err != nil {
+		return err
+	}
+
 	// Determine TLS policy based on config
 	tlsPolicy := mail.TLSMandatory
 	if !config.UseTLS {
@@ -517,10 +527,10 @@ func (s *SetupService) TestSMTPConnection(ctx context.Context, config *SMTPTestC
 
 	// Only add authentication if username and password are provided
 	// This allows for unauthenticated SMTP servers (e.g., local relays, port 25)
-	if config.Username != "" && config.Password != "" {
+	if username != "" && password != "" {
 		clientOptions = append(clientOptions,
-			mail.WithUsername(config.Username),
-			mail.WithPassword(config.Password),
+			mail.WithUsername(username),
+			mail.WithPassword(password),
 			mail.WithSMTPAuth(mail.SMTPAuthAutoDiscover),
 		)
 	}
@@ -546,5 +556,41 @@ func (s *SetupService) TestSMTPConnection(ctx context.Context, config *SMTPTestC
 		s.logger.WithField("error", err).Warn("Failed to close SMTP connection gracefully")
 	}
 
+	return nil
+}
+
+// ValidateSMTPCredentials rejects a half-filled SMTP username/password pair, judged on the
+// credentials the mailer will actually use once env overrides are applied.
+func (s *SetupService) ValidateSMTPCredentials(username, password string) error {
+	return ValidateSMTPCredentialPair(s.effectiveSMTPCredentials(username, password))
+}
+
+// effectiveSMTPCredentials applies env overrides field by field, as config.go does when it
+// builds the runtime SMTP config: a non-empty env var wins over the stored or typed value.
+func (s *SetupService) effectiveSMTPCredentials(username, password string) (string, string) {
+	if s.envConfig == nil {
+		return username, password
+	}
+	if s.envConfig.SMTPUsername != "" {
+		username = s.envConfig.SMTPUsername
+	}
+	if s.envConfig.SMTPPassword != "" {
+		password = s.envConfig.SMTPPassword
+	}
+	return username, password
+}
+
+// ValidateSMTPCredentialPair rejects a username without a password, or the reverse.
+//
+// The mailer only authenticates when both are set, so a half-filled pair silently connects
+// anonymously: a connection test passes, then the server refuses the first real send.
+// Both empty stays valid — that is how a relay that needs no login is configured.
+func ValidateSMTPCredentialPair(username, password string) error {
+	if username != "" && password == "" {
+		return fmt.Errorf("SMTP password is required when a username is set: without it, this instance connects without logging in and the server can refuse to send. Leave both empty only if your server needs no login")
+	}
+	if username == "" && password != "" {
+		return fmt.Errorf("SMTP username is required when a password is set: without it, this instance connects without logging in and the server can refuse to send")
+	}
 	return nil
 }

@@ -3,7 +3,10 @@ package domain
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -569,6 +572,28 @@ func TestMessageListParams_FromQuery(t *testing.T) {
 				ContactEmail: "contact@example.com",
 				BroadcastID:  "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
 				TemplateID:   "7a8b9c0d-1e2f-3a4b-5c6d-7e8f9a0b1c2d",
+				Limit:        20, // Default limit
+			},
+			wantErr: false,
+		},
+		{
+			name: "with transactional_notification_id filter",
+			queryData: map[string][]string{
+				"transactional_notification_id": {"password_reset"},
+			},
+			want: MessageListParams{
+				TransactionalNotificationID: "password_reset",
+				Limit:                       20, // Default limit
+			},
+			wantErr: false,
+		},
+		{
+			name: "with automation_id filter",
+			queryData: map[string][]string{
+				"automation_id": {"auto-welcome"},
+			},
+			want: MessageListParams{
+				AutomationID: "auto-welcome",
 				Limit:        20, // Default limit
 			},
 			wantErr: false,
@@ -1452,5 +1477,117 @@ func TestChannelOptions_Scan_SQLErrors(t *testing.T) {
 
 		assert.Error(t, err)
 		assert.Equal(t, sql.ErrNoRows, err)
+	})
+}
+
+// clicked_url lists the emails of a broadcast whose clicked_links hold that exact URL: the
+// drill-down from a row of the broadcast's per-link statistics.
+func TestMessageListParams_ClickedURL(t *testing.T) {
+	t.Run("FromQuery reads it verbatim", func(t *testing.T) {
+		const link = "https://shop.example.com/a?b=1&c=%20d#top"
+		var p MessageListParams
+		require.NoError(t, p.FromQuery(url.Values{"broadcast_id": {"bc-1"}, "clicked_url": {link}}))
+		assert.Equal(t, link, p.ClickedURL)
+	})
+
+	t.Run("Validate requires a broadcast", func(t *testing.T) {
+		p := MessageListParams{ClickedURL: "https://shop.example.com/a"}
+		err := p.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "broadcast_id")
+
+		p.BroadcastID = "bc-1"
+		assert.NoError(t, p.Validate())
+	})
+
+	t.Run("Validate bounds it like the URLs clicks record", func(t *testing.T) {
+		p := MessageListParams{BroadcastID: "bc-1", ClickedURL: strings.Repeat("a", MaxClickedURLLength)}
+		assert.NoError(t, p.Validate())
+		p.ClickedURL += "a"
+		assert.Error(t, p.Validate())
+	})
+}
+
+// The message names the key, and the error survives wrapping for the service to find.
+func TestErrExternalIDTaken(t *testing.T) {
+	err := fmt.Errorf("failed to create message history: %w", &ErrExternalIDTaken{ExternalID: "order-981"})
+	var taken *ErrExternalIDTaken
+	require.True(t, errors.As(err, &taken))
+	assert.Equal(t, "order-981", taken.ExternalID)
+	assert.Equal(t, `external_id "order-981" is already held by another message`, taken.Error())
+	// The transactional.send handler answers 400 to any error saying "not found".
+	assert.NotContains(t, err.Error(), "not found")
+}
+
+func TestMessageListParams_Order(t *testing.T) {
+	t.Run("FromQuery reads order_by and order", func(t *testing.T) {
+		var p MessageListParams
+		require.NoError(t, p.FromQuery(url.Values{"broadcast_id": {"b1"}, "order_by": {"opened_at"}, "order": {"asc"}}))
+		assert.Equal(t, "opened_at", p.OrderBy)
+		assert.Equal(t, "asc", p.Order)
+	})
+
+	t.Run("Validate leaves empty values empty, EffectiveOrder resolves them", func(t *testing.T) {
+		p := MessageListParams{}
+		require.NoError(t, p.Validate())
+		assert.Equal(t, "", p.OrderBy)
+		assert.Equal(t, "", p.Order)
+		column, desc, err := p.EffectiveOrder()
+		require.NoError(t, err)
+		assert.Equal(t, "created_at", column)
+		assert.True(t, desc)
+		assert.True(t, p.DefaultOrder())
+	})
+
+	t.Run("one of the two given, the other takes its default", func(t *testing.T) {
+		column, desc, err := MessageListParams{OrderBy: "clicked_at"}.EffectiveOrder()
+		require.NoError(t, err)
+		assert.Equal(t, "clicked_at", column)
+		assert.True(t, desc)
+
+		column, desc, err = MessageListParams{Order: "asc"}.EffectiveOrder()
+		require.NoError(t, err)
+		assert.Equal(t, "created_at", column)
+		assert.False(t, desc)
+		assert.False(t, MessageListParams{Order: "asc"}.DefaultOrder())
+	})
+
+	t.Run("every column is accepted with an indexed filter", func(t *testing.T) {
+		for _, column := range MessageOrderColumns {
+			for _, order := range []string{"asc", "desc"} {
+				p := MessageListParams{BroadcastID: "b1", OrderBy: column, Order: order}
+				assert.NoError(t, p.Validate(), column+" "+order)
+			}
+		}
+	})
+
+	t.Run("unknown values are refused", func(t *testing.T) {
+		p := MessageListParams{BroadcastID: "b1", OrderBy: "opened_at;drop table message_history"}
+		assert.ErrorContains(t, p.Validate(), "invalid order_by")
+		_, _, err := p.EffectiveOrder()
+		assert.ErrorContains(t, err, "invalid order_by")
+
+		p = MessageListParams{BroadcastID: "b1", Order: "sideways"}
+		assert.ErrorContains(t, p.Validate(), "invalid order")
+	})
+
+	t.Run("an order other than the default needs a bound", func(t *testing.T) {
+		p := MessageListParams{OrderBy: "opened_at"}
+		assert.ErrorContains(t, p.Validate(), "order_by and order need created_after or an indexed filter")
+
+		p = MessageListParams{Order: "asc"}
+		assert.ErrorContains(t, p.Validate(), "order_by and order need created_after or an indexed filter")
+
+		after := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+		p = MessageListParams{OrderBy: "opened_at", CreatedAfter: &after}
+		assert.NoError(t, p.Validate())
+
+		p = MessageListParams{OrderBy: "opened_at", ContactEmail: "ana@example.com"}
+		assert.NoError(t, p.Validate())
+	})
+
+	t.Run("the default order needs no bound", func(t *testing.T) {
+		assert.NoError(t, (&MessageListParams{OrderBy: "created_at", Order: "desc"}).Validate())
+		assert.NoError(t, (&MessageListParams{}).Validate())
 	})
 }

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -26,6 +27,30 @@ func InitializeDatabase(db *sql.DB, rootEmails []string) error {
 	for _, query := range schema.GetMigrationStatements() {
 		if _, err := db.Exec(query); err != nil {
 			return fmt.Errorf("failed to run migration: %w", err)
+		}
+	}
+
+	// Audit log: system database only, shared verbatim with the v41 migration
+	// so a fresh install and an upgraded one run identical DDL.
+	for _, query := range schema.AuditLogsTableDefinitions() {
+		if _, err := db.Exec(query); err != nil {
+			return fmt.Errorf("failed to create audit_logs: %w", err)
+		}
+	}
+
+	// Two-factor authentication: system database only, shared verbatim with the v45
+	// migration. It alters user_sessions, so it runs after TableDefinitions.
+	for _, query := range schema.TwoFactorTableDefinitions() {
+		if _, err := db.Exec(query); err != nil {
+			return fmt.Errorf("failed to create two-factor authentication tables: %w", err)
+		}
+	}
+
+	// The OAuth authorization server of /mcp: system database only, shared
+	// verbatim with the v45 migration.
+	for _, query := range schema.OAuthTableDefinitions() {
+		if _, err := db.Exec(query); err != nil {
+			return fmt.Errorf("failed to create the OAuth tables: %w", err)
 		}
 	}
 
@@ -76,8 +101,74 @@ func InitializeDatabase(db *sql.DB, rootEmails []string) error {
 	return nil
 }
 
-// InitializeWorkspaceDatabase creates the necessary tables for a workspace database
+// InitializeWorkspaceDatabase creates the necessary tables for a workspace database, in
+// one transaction: a failure partway leaves no partial schema. Running it again over a
+// complete schema is harmless (every statement is IF NOT EXISTS, CREATE OR REPLACE, or
+// a DROP TRIGGER IF EXISTS before its CREATE TRIGGER).
 func InitializeWorkspaceDatabase(db *sql.DB) error {
+	return InitializeWorkspaceDatabaseContext(context.Background(), db)
+}
+
+// InitializeWorkspaceDatabaseContext is InitializeWorkspaceDatabase under ctx, which
+// bounds the whole initialisation.
+func InitializeWorkspaceDatabaseContext(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin workspace schema transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// A role-level statement_timeout or transaction_timeout would otherwise apply to
+	// the whole initialisation; the bound is ctx. transaction_timeout exists from
+	// PostgreSQL 17 only, hence the guard.
+	for _, statement := range workspaceSchemaTransactionSettings {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("failed to prepare workspace schema transaction: %w", err)
+		}
+	}
+
+	if err := runWorkspaceSchema(ctx, tx); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit workspace schema: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+var workspaceSchemaTransactionSettings = []string{
+	`SET LOCAL statement_timeout = 0`,
+	`SELECT set_config('transaction_timeout', '0', true) WHERE current_setting('transaction_timeout', true) IS NOT NULL`,
+}
+
+// workspaceSchemaGroup is a run of workspace schema statements sharing an error message.
+type workspaceSchemaGroup struct {
+	failure    string
+	statements []string
+}
+
+// runWorkspaceSchema runs every workspace schema statement on tx.
+func runWorkspaceSchema(ctx context.Context, tx *sql.Tx) error {
+	for _, group := range workspaceSchemaGroups(time.Now()) {
+		for _, query := range group.statements {
+			if _, err := tx.ExecContext(ctx, query); err != nil {
+				return fmt.Errorf("%s: %w", group.failure, err)
+			}
+		}
+	}
+	return nil
+}
+
+// workspaceSchemaGroups lists the workspace schema statements in the order they run,
+// with the web analytics partitions of now's month and the next.
+func workspaceSchemaGroups(now time.Time) []workspaceSchemaGroup {
 	// Create workspace tables
 	queries := []string{
 		`CREATE TABLE IF NOT EXISTS contacts (
@@ -118,7 +209,11 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			db_created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			db_updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+			db_updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			tracking_opens_consent VARCHAR(10),
+			tracking_clicks_consent VARCHAR(10),
+			tracking_consent_updated_at TIMESTAMPTZ,
+			tracking_consent_source VARCHAR(50)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_contacts_external_id ON contacts(external_id)`,
 		`CREATE TABLE IF NOT EXISTS lists (
@@ -175,6 +270,7 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			winner_sent_at TIMESTAMP WITH TIME ZONE,
 			test_phase_recipient_count INTEGER DEFAULT 0,
 			winner_phase_recipient_count INTEGER DEFAULT 0,
+			` + schema.BroadcastTestPausedSecondsColumn + `,
 			enqueued_count INTEGER DEFAULT 0,
 			created_at TIMESTAMP WITH TIME ZONE NOT NULL,
 			updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
@@ -184,6 +280,7 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			paused_at TIMESTAMP WITH TIME ZONE,
 			pause_reason TEXT,
 			data_feed JSONB,
+			tracking_mode VARCHAR(20),
 			PRIMARY KEY (id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS message_history (
@@ -211,6 +308,8 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			bounced_at TIMESTAMP WITH TIME ZONE,
 			complained_at TIMESTAMP WITH TIME ZONE,
 			unsubscribed_at TIMESTAMP WITH TIME ZONE,
+			opens_tracked BOOLEAN,
+			clicks_tracked BOOLEAN,
 			created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
@@ -221,6 +320,12 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_message_history_template_id ON message_history(template_id, template_version)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_history_created_at_id ON message_history(created_at DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_history_smtp_message_id ON message_history(smtp_message_id) WHERE smtp_message_id IS NOT NULL`,
+		// The latest failed, bounced and complained messages, in messages.list order.
+		`CREATE INDEX IF NOT EXISTS idx_message_history_failed_recent ON message_history(created_at DESC, id DESC) WHERE failed_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_message_history_bounced_recent ON message_history(created_at DESC, id DESC) WHERE bounced_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_message_history_complained_recent ON message_history(created_at DESC, id DESC) WHERE complained_at IS NOT NULL`,
+		// The key transactional.send deduplicates on, unique among the messages that carry one.
+		schema.MessageHistoryExternalIDIndex,
 		`CREATE TABLE IF NOT EXISTS transactional_notifications (
 			id VARCHAR(32) NOT NULL PRIMARY KEY,
 			name VARCHAR(255) NOT NULL,
@@ -259,7 +364,10 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			email VARCHAR(255) NOT NULL,
 			operation VARCHAR(20) NOT NULL,
 			entity_type VARCHAR(50) NOT NULL,
-			kind VARCHAR(50) NOT NULL DEFAULT '',
+			-- Wide enough for the longest kind the triggers build: 'custom_event.' plus an
+			-- event_name of up to 100 chars. VARCHAR(50) truncated nothing — it aborted the
+			-- custom_events insert outright, since the timeline writer is an AFTER INSERT trigger.
+			kind VARCHAR(150) NOT NULL DEFAULT '',
 			changes JSONB,
 			entity_id VARCHAR(255),
 			created_at TIMESTAMP WITH TIME ZONE NOT NULL,
@@ -280,7 +388,9 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			generated_args JSONB,
 			recompute_after TIMESTAMP WITH TIME ZONE,
 			db_created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			db_updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+			db_updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			` + schema.SegmentLastErrorColumn + `,
+			` + schema.SegmentLastErrorAtColumn + `
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_segments_status ON segments(status)`,
 		`CREATE TABLE IF NOT EXISTS contact_segments (
@@ -372,12 +482,29 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			secret VARCHAR(64) NOT NULL,
 			settings JSONB NOT NULL DEFAULT '{}'::jsonb,
 			enabled BOOLEAN DEFAULT true,
+			-- NULL means a user created this by hand; a value names the
+			-- integration that created it, so the console can label the row and
+			-- a dead endpoint can be deleted rather than merely disabled.
+			source VARCHAR(32),
+			-- Back-to-back delivery failures, reset by the first success. The
+			-- only garbage collector for a dead endpoint that does not depend on
+			-- that endpoint telling us it is dead.
+			consecutive_failures INT NOT NULL DEFAULT 0,
+			-- When the current run of failures started. The counter alone cannot
+			-- retire an endpoint: a hundred deliveries go out per poll, so a
+			-- receiver that is restarting can fail twenty of them in ten seconds.
+			-- The threshold is only allowed to act once this shows the endpoint
+			-- has been failing for longer than one delivery's own retry ladder.
+			failing_since TIMESTAMPTZ,
+			disabled_reason TEXT,
 			created_at TIMESTAMPTZ DEFAULT NOW(),
 			updated_at TIMESTAMPTZ DEFAULT NOW(),
 			last_delivery_at TIMESTAMPTZ
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_enabled ON webhook_subscriptions(enabled) WHERE enabled = true`,
-		// Webhook deliveries table
+		// Webhook deliveries table. Declared after webhook_subscriptions because
+		// the foreign key below needs the referenced table to already exist, and
+		// these statements run in slice order.
 		`CREATE TABLE IF NOT EXISTS webhook_deliveries (
 			id VARCHAR(36) PRIMARY KEY,
 			subscription_id VARCHAR(32) NOT NULL,
@@ -392,11 +519,28 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			last_response_status INT,
 			last_response_body TEXT,
 			last_error TEXT,
-			created_at TIMESTAMPTZ DEFAULT NOW()
+			-- When a worker took the row. Doubles as the lease clock: a row still
+			-- in 'delivering' well past the HTTP timeout belongs to a worker that
+			-- died mid-flight and must be returned to 'pending'.
+			claimed_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ DEFAULT NOW(),
+			-- Named explicitly rather than left to PostgreSQL's auto-naming: the
+			-- v39 migration adds the same constraint to existing workspaces and
+			-- looks it up by name to stay idempotent, so the two must agree.
+			-- Without the cascade, deleting a subscription strands its queued
+			-- deliveries, and every one of them keeps matching the pending
+			-- predicate for the whole retention window.
+			CONSTRAINT webhook_deliveries_subscription_id_fkey
+				FOREIGN KEY (subscription_id) REFERENCES webhook_subscriptions(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending ON webhook_deliveries(next_attempt_at) WHERE status IN ('pending', 'failed') AND attempts < max_attempts`,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subscription ON webhook_deliveries(subscription_id, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status ON webhook_deliveries(status)`,
+		// Claimed rows leave the partial index above (their status becomes
+		// 'delivering'), so the reclaim sweep needs its own entry point. Kept
+		// partial so it stays roughly the size of the in-flight batch rather
+		// than the size of the retention window.
+		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_claimed ON webhook_deliveries(claimed_at) WHERE status = 'delivering'`,
 		// Automation tables (nodes embedded as JSONB in automations)
 		`CREATE TABLE IF NOT EXISTS automations (
 			id VARCHAR(36) PRIMARY KEY,
@@ -487,189 +631,29 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_email_queue_integration ON email_queue(integration_id, status)`,
 	}
 
-	// Run all table creation queries
-	for _, query := range queries {
-		if _, err := db.Exec(query); err != nil {
-			return fmt.Errorf("failed to create workspace table: %w", err)
+	// The current and next monthly web analytics partitions, so ingestion works
+	// immediately; the maintenance worker keeps creating them afterwards.
+	var partitions []string
+	for _, month := range schema.WebAnalyticsCurrentAndNextMonth(now) {
+		for _, table := range schema.WebAnalyticsTableNames {
+			partitions = append(partitions, schema.WebAnalyticsPartitionDDL(table, month))
 		}
 	}
 
 	// Create trigger functions and triggers for contact timeline
 	triggerQueries := []string{
-		// Contact changes trigger function
-		`CREATE OR REPLACE FUNCTION track_contact_changes()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			changes_json JSONB := '{}'::jsonb;
-			op VARCHAR(20);
-		BEGIN
-			IF TG_OP = 'INSERT' THEN
-				op := 'insert';
-				changes_json := NULL;
-			ELSIF TG_OP = 'UPDATE' THEN
-				op := 'update';
-				IF OLD.external_id IS DISTINCT FROM NEW.external_id THEN changes_json := changes_json || jsonb_build_object('external_id', jsonb_build_object('old', OLD.external_id, 'new', NEW.external_id)); END IF;
-				IF OLD.timezone IS DISTINCT FROM NEW.timezone THEN changes_json := changes_json || jsonb_build_object('timezone', jsonb_build_object('old', OLD.timezone, 'new', NEW.timezone)); END IF;
-				IF OLD.language IS DISTINCT FROM NEW.language THEN changes_json := changes_json || jsonb_build_object('language', jsonb_build_object('old', OLD.language, 'new', NEW.language)); END IF;
-				IF OLD.first_name IS DISTINCT FROM NEW.first_name THEN changes_json := changes_json || jsonb_build_object('first_name', jsonb_build_object('old', OLD.first_name, 'new', NEW.first_name)); END IF;
-				IF OLD.last_name IS DISTINCT FROM NEW.last_name THEN changes_json := changes_json || jsonb_build_object('last_name', jsonb_build_object('old', OLD.last_name, 'new', NEW.last_name)); END IF;
-				IF OLD.full_name IS DISTINCT FROM NEW.full_name THEN changes_json := changes_json || jsonb_build_object('full_name', jsonb_build_object('old', OLD.full_name, 'new', NEW.full_name)); END IF;
-				IF OLD.phone IS DISTINCT FROM NEW.phone THEN changes_json := changes_json || jsonb_build_object('phone', jsonb_build_object('old', OLD.phone, 'new', NEW.phone)); END IF;
-				IF OLD.address_line_1 IS DISTINCT FROM NEW.address_line_1 THEN changes_json := changes_json || jsonb_build_object('address_line_1', jsonb_build_object('old', OLD.address_line_1, 'new', NEW.address_line_1)); END IF;
-				IF OLD.address_line_2 IS DISTINCT FROM NEW.address_line_2 THEN changes_json := changes_json || jsonb_build_object('address_line_2', jsonb_build_object('old', OLD.address_line_2, 'new', NEW.address_line_2)); END IF;
-				IF OLD.country IS DISTINCT FROM NEW.country THEN changes_json := changes_json || jsonb_build_object('country', jsonb_build_object('old', OLD.country, 'new', NEW.country)); END IF;
-				IF OLD.postcode IS DISTINCT FROM NEW.postcode THEN changes_json := changes_json || jsonb_build_object('postcode', jsonb_build_object('old', OLD.postcode, 'new', NEW.postcode)); END IF;
-				IF OLD.state IS DISTINCT FROM NEW.state THEN changes_json := changes_json || jsonb_build_object('state', jsonb_build_object('old', OLD.state, 'new', NEW.state)); END IF;
-				IF OLD.job_title IS DISTINCT FROM NEW.job_title THEN changes_json := changes_json || jsonb_build_object('job_title', jsonb_build_object('old', OLD.job_title, 'new', NEW.job_title)); END IF;
-				IF OLD.custom_string_1 IS DISTINCT FROM NEW.custom_string_1 THEN changes_json := changes_json || jsonb_build_object('custom_string_1', jsonb_build_object('old', OLD.custom_string_1, 'new', NEW.custom_string_1)); END IF;
-				IF OLD.custom_string_2 IS DISTINCT FROM NEW.custom_string_2 THEN changes_json := changes_json || jsonb_build_object('custom_string_2', jsonb_build_object('old', OLD.custom_string_2, 'new', NEW.custom_string_2)); END IF;
-				IF OLD.custom_string_3 IS DISTINCT FROM NEW.custom_string_3 THEN changes_json := changes_json || jsonb_build_object('custom_string_3', jsonb_build_object('old', OLD.custom_string_3, 'new', NEW.custom_string_3)); END IF;
-				IF OLD.custom_string_4 IS DISTINCT FROM NEW.custom_string_4 THEN changes_json := changes_json || jsonb_build_object('custom_string_4', jsonb_build_object('old', OLD.custom_string_4, 'new', NEW.custom_string_4)); END IF;
-				IF OLD.custom_string_5 IS DISTINCT FROM NEW.custom_string_5 THEN changes_json := changes_json || jsonb_build_object('custom_string_5', jsonb_build_object('old', OLD.custom_string_5, 'new', NEW.custom_string_5)); END IF;
-				IF OLD.custom_number_1 IS DISTINCT FROM NEW.custom_number_1 THEN changes_json := changes_json || jsonb_build_object('custom_number_1', jsonb_build_object('old', OLD.custom_number_1, 'new', NEW.custom_number_1)); END IF;
-				IF OLD.custom_number_2 IS DISTINCT FROM NEW.custom_number_2 THEN changes_json := changes_json || jsonb_build_object('custom_number_2', jsonb_build_object('old', OLD.custom_number_2, 'new', NEW.custom_number_2)); END IF;
-				IF OLD.custom_number_3 IS DISTINCT FROM NEW.custom_number_3 THEN changes_json := changes_json || jsonb_build_object('custom_number_3', jsonb_build_object('old', OLD.custom_number_3, 'new', NEW.custom_number_3)); END IF;
-				IF OLD.custom_number_4 IS DISTINCT FROM NEW.custom_number_4 THEN changes_json := changes_json || jsonb_build_object('custom_number_4', jsonb_build_object('old', OLD.custom_number_4, 'new', NEW.custom_number_4)); END IF;
-				IF OLD.custom_number_5 IS DISTINCT FROM NEW.custom_number_5 THEN changes_json := changes_json || jsonb_build_object('custom_number_5', jsonb_build_object('old', OLD.custom_number_5, 'new', NEW.custom_number_5)); END IF;
-				IF OLD.custom_datetime_1 IS DISTINCT FROM NEW.custom_datetime_1 THEN changes_json := changes_json || jsonb_build_object('custom_datetime_1', jsonb_build_object('old', OLD.custom_datetime_1, 'new', NEW.custom_datetime_1)); END IF;
-				IF OLD.custom_datetime_2 IS DISTINCT FROM NEW.custom_datetime_2 THEN changes_json := changes_json || jsonb_build_object('custom_datetime_2', jsonb_build_object('old', OLD.custom_datetime_2, 'new', NEW.custom_datetime_2)); END IF;
-				IF OLD.custom_datetime_3 IS DISTINCT FROM NEW.custom_datetime_3 THEN changes_json := changes_json || jsonb_build_object('custom_datetime_3', jsonb_build_object('old', OLD.custom_datetime_3, 'new', NEW.custom_datetime_3)); END IF;
-				IF OLD.custom_datetime_4 IS DISTINCT FROM NEW.custom_datetime_4 THEN changes_json := changes_json || jsonb_build_object('custom_datetime_4', jsonb_build_object('old', OLD.custom_datetime_4, 'new', NEW.custom_datetime_4)); END IF;
-				IF OLD.custom_datetime_5 IS DISTINCT FROM NEW.custom_datetime_5 THEN changes_json := changes_json || jsonb_build_object('custom_datetime_5', jsonb_build_object('old', OLD.custom_datetime_5, 'new', NEW.custom_datetime_5)); END IF;
-				IF OLD.custom_json_1 IS DISTINCT FROM NEW.custom_json_1 THEN changes_json := changes_json || jsonb_build_object('custom_json_1', jsonb_build_object('old', OLD.custom_json_1, 'new', NEW.custom_json_1)); END IF;
-				IF OLD.custom_json_2 IS DISTINCT FROM NEW.custom_json_2 THEN changes_json := changes_json || jsonb_build_object('custom_json_2', jsonb_build_object('old', OLD.custom_json_2, 'new', NEW.custom_json_2)); END IF;
-				IF OLD.custom_json_3 IS DISTINCT FROM NEW.custom_json_3 THEN changes_json := changes_json || jsonb_build_object('custom_json_3', jsonb_build_object('old', OLD.custom_json_3, 'new', NEW.custom_json_3)); END IF;
-				IF OLD.custom_json_4 IS DISTINCT FROM NEW.custom_json_4 THEN changes_json := changes_json || jsonb_build_object('custom_json_4', jsonb_build_object('old', OLD.custom_json_4, 'new', NEW.custom_json_4)); END IF;
-				IF OLD.custom_json_5 IS DISTINCT FROM NEW.custom_json_5 THEN changes_json := changes_json || jsonb_build_object('custom_json_5', jsonb_build_object('old', OLD.custom_json_5, 'new', NEW.custom_json_5)); END IF;
-				IF changes_json = '{}'::jsonb THEN RETURN NEW; END IF;
-			END IF;
-		IF TG_OP = 'INSERT' THEN
-			INSERT INTO contact_timeline (email, operation, entity_type, kind, changes, created_at)
-			VALUES (NEW.email, op, 'contact', 'contact.created', changes_json, NEW.created_at);
-		ELSE
-			INSERT INTO contact_timeline (email, operation, entity_type, kind, changes, created_at)
-			VALUES (NEW.email, op, 'contact', 'contact.updated', changes_json, NEW.updated_at);
-		END IF;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;`,
-		// Contact list changes trigger function - uses semantic event kinds (list.subscribed, list.confirmed, etc.)
-		`CREATE OR REPLACE FUNCTION track_contact_list_changes()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			changes_json JSONB := '{}'::jsonb;
-			op VARCHAR(20);
-			kind_value VARCHAR(50);
-		BEGIN
-			IF TG_OP = 'INSERT' THEN
-				op := 'insert';
-
-				-- Map initial status to semantic event kind (dotted format)
-				kind_value := CASE NEW.status
-					WHEN 'active' THEN 'list.subscribed'
-					WHEN 'pending' THEN 'list.pending'
-					WHEN 'unsubscribed' THEN 'list.unsubscribed'
-					WHEN 'bounced' THEN 'list.bounced'
-					WHEN 'complained' THEN 'list.complained'
-					ELSE 'list.subscribed'
-				END;
-
-				changes_json := jsonb_build_object(
-					'list_id', jsonb_build_object('new', NEW.list_id),
-					'status', jsonb_build_object('new', NEW.status)
-				);
-
-			ELSIF TG_OP = 'UPDATE' THEN
-				op := 'update';
-
-				-- Handle soft delete
-				IF OLD.deleted_at IS DISTINCT FROM NEW.deleted_at AND NEW.deleted_at IS NOT NULL THEN
-					kind_value := 'list.removed';
-					changes_json := jsonb_build_object(
-						'deleted_at', jsonb_build_object('old', OLD.deleted_at, 'new', NEW.deleted_at)
-					);
-
-				-- Handle status transitions
-				ELSIF OLD.status IS DISTINCT FROM NEW.status THEN
-					kind_value := CASE
-						WHEN OLD.status = 'pending' AND NEW.status = 'active' THEN 'list.confirmed'
-						WHEN OLD.status IN ('unsubscribed', 'bounced', 'complained') AND NEW.status = 'active' THEN 'list.resubscribed'
-						WHEN NEW.status = 'unsubscribed' THEN 'list.unsubscribed'
-						WHEN NEW.status = 'bounced' THEN 'list.bounced'
-						WHEN NEW.status = 'complained' THEN 'list.complained'
-						WHEN NEW.status = 'pending' THEN 'list.pending'
-						WHEN NEW.status = 'active' THEN 'list.subscribed'
-						ELSE 'list.status_changed'
-					END;
-
-					changes_json := jsonb_build_object(
-						'status', jsonb_build_object('old', OLD.status, 'new', NEW.status)
-					);
-				ELSE
-					RETURN NEW;
-				END IF;
-			END IF;
-
-			INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at)
-			VALUES (NEW.email, op, 'contact_list', kind_value, NEW.list_id, changes_json, CURRENT_TIMESTAMP);
-
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;`,
-		// Message history changes trigger function
-		`CREATE OR REPLACE FUNCTION track_message_history_changes()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			changes_json JSONB := '{}'::jsonb;
-			op VARCHAR(20);
-			kind_value VARCHAR(50);
-		BEGIN
-			IF TG_OP = 'INSERT' THEN
-				op := 'insert';
-				changes_json := jsonb_build_object('template_id', jsonb_build_object('new', NEW.template_id), 'template_version', jsonb_build_object('new', NEW.template_version), 'channel', jsonb_build_object('new', NEW.channel), 'broadcast_id', jsonb_build_object('new', NEW.broadcast_id), 'sent_at', jsonb_build_object('new', NEW.sent_at));
-				INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-				VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.sent', NEW.id, changes_json, NEW.updated_at);
-			ELSIF TG_OP = 'UPDATE' THEN
-				op := 'update';
-				-- Handle engagement events separately with specific kinds
-				IF OLD.opened_at IS DISTINCT FROM NEW.opened_at AND NEW.opened_at IS NOT NULL THEN
-					changes_json := jsonb_build_object('opened_at', jsonb_build_object('old', OLD.opened_at, 'new', NEW.opened_at));
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.opened', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-				IF OLD.clicked_at IS DISTINCT FROM NEW.clicked_at AND NEW.clicked_at IS NOT NULL THEN
-					changes_json := jsonb_build_object('clicked_at', jsonb_build_object('old', OLD.clicked_at, 'new', NEW.clicked_at));
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.clicked', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-				IF OLD.bounced_at IS DISTINCT FROM NEW.bounced_at AND NEW.bounced_at IS NOT NULL THEN
-					changes_json := jsonb_build_object('bounced_at', jsonb_build_object('old', OLD.bounced_at, 'new', NEW.bounced_at));
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.bounced', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-				IF OLD.complained_at IS DISTINCT FROM NEW.complained_at AND NEW.complained_at IS NOT NULL THEN
-					changes_json := jsonb_build_object('complained_at', jsonb_build_object('old', OLD.complained_at, 'new', NEW.complained_at));
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.complained', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-				IF OLD.unsubscribed_at IS DISTINCT FROM NEW.unsubscribed_at AND NEW.unsubscribed_at IS NOT NULL THEN
-					changes_json := jsonb_build_object('unsubscribed_at', jsonb_build_object('old', OLD.unsubscribed_at, 'new', NEW.unsubscribed_at));
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.unsubscribed', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-				-- Handle other updates (delivered, failed, status_info) as generic updates
-				changes_json := '{}'::jsonb;
-				IF OLD.delivered_at IS DISTINCT FROM NEW.delivered_at THEN changes_json := changes_json || jsonb_build_object('delivered_at', jsonb_build_object('old', OLD.delivered_at, 'new', NEW.delivered_at)); END IF;
-				IF OLD.failed_at IS DISTINCT FROM NEW.failed_at THEN changes_json := changes_json || jsonb_build_object('failed_at', jsonb_build_object('old', OLD.failed_at, 'new', NEW.failed_at)); END IF;
-				IF OLD.status_info IS DISTINCT FROM NEW.status_info THEN changes_json := changes_json || jsonb_build_object('status_info', jsonb_build_object('old', OLD.status_info, 'new', NEW.status_info)); END IF;
-				IF changes_json != '{}'::jsonb THEN
-					INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-					VALUES (NEW.contact_email, op, 'message_history', NEW.channel || '.updated', NEW.id, changes_json, NEW.updated_at);
-				END IF;
-			END IF;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;`,
+		// Contact changes trigger function, shared with the v43 migration so a
+		// fresh workspace and an upgraded one record the same changes.
+		schema.TrackContactChangesFunction(),
+		// Contact list changes trigger function - uses semantic event kinds (list.subscribed, list.confirmed, etc.),
+		// shared with the v42 migration so a fresh workspace and an upgraded one record the same events.
+		schema.TrackContactListChangesFunction(),
+		// Complaint and hard bounce list status, then the message history changes trigger
+		// function that applies it before writing the timeline. The first is shared with the
+		// v42 migration, the second with v44, so a fresh workspace and an upgraded one record
+		// the same statuses and the same link clicks.
+		schema.ApplyMessageStatusToContactListsFunction(),
+		schema.TrackMessageHistoryChangesFunction(),
 		// Inbound webhook event changes trigger function
 		`CREATE OR REPLACE FUNCTION track_inbound_webhook_event_changes()
 		RETURNS TRIGGER AS $$
@@ -701,31 +685,8 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;`,
-		// Contact segment changes trigger function
-		`CREATE OR REPLACE FUNCTION track_contact_segment_changes()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			changes_json JSONB := '{}'::jsonb;
-			op VARCHAR(20);
-			kind_value VARCHAR(50);
-		BEGIN
-			IF TG_OP = 'INSERT' THEN
-				op := 'insert';
-				kind_value := 'segment.joined';
-				changes_json := jsonb_build_object('segment_id', jsonb_build_object('new', NEW.segment_id), 'version', jsonb_build_object('new', NEW.version), 'matched_at', jsonb_build_object('new', NEW.matched_at));
-			ELSIF TG_OP = 'DELETE' THEN
-				op := 'delete';
-				kind_value := 'segment.left';
-				changes_json := jsonb_build_object('segment_id', jsonb_build_object('old', OLD.segment_id), 'version', jsonb_build_object('old', OLD.version));
-				INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-				VALUES (OLD.email, op, 'contact_segment', kind_value, OLD.segment_id, changes_json, CURRENT_TIMESTAMP);
-				RETURN OLD;
-			END IF;
-			INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at) 
-			VALUES (NEW.email, op, 'contact_segment', kind_value, NEW.segment_id, changes_json, CURRENT_TIMESTAMP);
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;`,
+		// Contact segment changes trigger function (a retention purge writes nothing)
+		schema.TrackContactSegmentChangesFunction(),
 		// Contact timeline queue trigger function
 		`CREATE OR REPLACE FUNCTION queue_contact_for_segment_recomputation()
 		RETURNS TRIGGER AS $$
@@ -746,38 +707,6 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 			INSERT INTO contact_segment_queue (email, queued_at)
 			VALUES (NEW.email, CURRENT_TIMESTAMP)
 			ON CONFLICT (email) DO UPDATE SET queued_at = EXCLUDED.queued_at;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;`,
-		// Contact list status update on bounce/complaint trigger function
-		`CREATE OR REPLACE FUNCTION update_contact_lists_on_status_change()
-		RETURNS TRIGGER AS $$
-		BEGIN
-			-- Handle complaint events (worst status - can upgrade from any status)
-			IF NEW.complained_at IS NOT NULL AND OLD.complained_at IS NULL THEN
-				IF NEW.list_id IS NOT NULL THEN
-					UPDATE contact_lists
-					SET status = 'complained',
-						updated_at = NEW.complained_at
-					WHERE email = NEW.contact_email
-					AND list_id = NEW.list_id
-					AND status != 'complained';
-				END IF;
-			END IF;
-
-			-- Handle bounce events (ONLY HARD BOUNCES - can only update if not already complained or bounced)
-			-- Note: Application layer should only set bounced_at for hard/permanent bounces
-			IF NEW.bounced_at IS NOT NULL AND OLD.bounced_at IS NULL THEN
-				IF NEW.list_id IS NOT NULL THEN
-					UPDATE contact_lists
-					SET status = 'bounced',
-						updated_at = NEW.bounced_at
-					WHERE email = NEW.contact_email
-					AND list_id = NEW.list_id
-					AND status NOT IN ('complained', 'bounced');
-				END IF;
-			END IF;
-
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;`,
@@ -870,448 +799,88 @@ func InitializeWorkspaceDatabase(db *sql.DB) error {
 		`CREATE TRIGGER contact_segment_changes_trigger AFTER INSERT OR DELETE ON contact_segments FOR EACH ROW EXECUTE FUNCTION track_contact_segment_changes()`,
 		`DROP TRIGGER IF EXISTS contact_timeline_queue_trigger ON contact_timeline`,
 		`CREATE TRIGGER contact_timeline_queue_trigger AFTER INSERT ON contact_timeline FOR EACH ROW EXECUTE FUNCTION queue_contact_for_segment_recomputation()`,
-		`DROP TRIGGER IF EXISTS message_history_status_trigger ON message_history`,
-		`CREATE TRIGGER message_history_status_trigger AFTER UPDATE ON message_history FOR EACH ROW EXECUTE FUNCTION update_contact_lists_on_status_change()`,
 		`DROP TRIGGER IF EXISTS custom_event_timeline_trigger ON custom_events`,
 		`CREATE TRIGGER custom_event_timeline_trigger AFTER INSERT OR UPDATE ON custom_events FOR EACH ROW EXECUTE FUNCTION track_custom_event_timeline()`,
 		// Webhook trigger functions for outgoing webhooks
 		// Trigger 1: contacts table - contact.created, contact.updated, contact.deleted
-		`CREATE OR REPLACE FUNCTION webhook_contacts_trigger()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			sub RECORD;
-			event_kind VARCHAR(50);
-			payload JSONB;
-			contact_record RECORD;
-		BEGIN
-			-- Determine event kind and which record to use
-			IF TG_OP = 'INSERT' THEN
-				event_kind := 'contact.created';
-				contact_record := NEW;
-			ELSIF TG_OP = 'UPDATE' THEN
-				event_kind := 'contact.updated';
-				contact_record := NEW;
-				-- Skip if nothing changed (compare all relevant fields)
-				IF NEW.external_id IS NOT DISTINCT FROM OLD.external_id AND
-				   NEW.timezone IS NOT DISTINCT FROM OLD.timezone AND
-				   NEW.language IS NOT DISTINCT FROM OLD.language AND
-				   NEW.first_name IS NOT DISTINCT FROM OLD.first_name AND
-				   NEW.last_name IS NOT DISTINCT FROM OLD.last_name AND
-				   NEW.full_name IS NOT DISTINCT FROM OLD.full_name AND
-				   NEW.phone IS NOT DISTINCT FROM OLD.phone AND
-				   NEW.address_line_1 IS NOT DISTINCT FROM OLD.address_line_1 AND
-				   NEW.address_line_2 IS NOT DISTINCT FROM OLD.address_line_2 AND
-				   NEW.country IS NOT DISTINCT FROM OLD.country AND
-				   NEW.postcode IS NOT DISTINCT FROM OLD.postcode AND
-				   NEW.state IS NOT DISTINCT FROM OLD.state AND
-				   NEW.job_title IS NOT DISTINCT FROM OLD.job_title AND
-				   NEW.custom_string_1 IS NOT DISTINCT FROM OLD.custom_string_1 AND
-				   NEW.custom_string_2 IS NOT DISTINCT FROM OLD.custom_string_2 AND
-				   NEW.custom_string_3 IS NOT DISTINCT FROM OLD.custom_string_3 AND
-				   NEW.custom_string_4 IS NOT DISTINCT FROM OLD.custom_string_4 AND
-				   NEW.custom_string_5 IS NOT DISTINCT FROM OLD.custom_string_5 AND
-				   NEW.custom_number_1 IS NOT DISTINCT FROM OLD.custom_number_1 AND
-				   NEW.custom_number_2 IS NOT DISTINCT FROM OLD.custom_number_2 AND
-				   NEW.custom_number_3 IS NOT DISTINCT FROM OLD.custom_number_3 AND
-				   NEW.custom_number_4 IS NOT DISTINCT FROM OLD.custom_number_4 AND
-				   NEW.custom_number_5 IS NOT DISTINCT FROM OLD.custom_number_5 AND
-				   NEW.custom_datetime_1 IS NOT DISTINCT FROM OLD.custom_datetime_1 AND
-				   NEW.custom_datetime_2 IS NOT DISTINCT FROM OLD.custom_datetime_2 AND
-				   NEW.custom_datetime_3 IS NOT DISTINCT FROM OLD.custom_datetime_3 AND
-				   NEW.custom_datetime_4 IS NOT DISTINCT FROM OLD.custom_datetime_4 AND
-				   NEW.custom_datetime_5 IS NOT DISTINCT FROM OLD.custom_datetime_5 AND
-				   NEW.custom_json_1 IS NOT DISTINCT FROM OLD.custom_json_1 AND
-				   NEW.custom_json_2 IS NOT DISTINCT FROM OLD.custom_json_2 AND
-				   NEW.custom_json_3 IS NOT DISTINCT FROM OLD.custom_json_3 AND
-				   NEW.custom_json_4 IS NOT DISTINCT FROM OLD.custom_json_4 AND
-				   NEW.custom_json_5 IS NOT DISTINCT FROM OLD.custom_json_5 THEN
-					RETURN NEW;
-				END IF;
-			ELSIF TG_OP = 'DELETE' THEN
-				event_kind := 'contact.deleted';
-				contact_record := OLD;
-			ELSE
-				RETURN COALESCE(NEW, OLD);
-			END IF;
-
-			-- Build payload with full contact object
-			payload := jsonb_build_object(
-				'contact', to_jsonb(contact_record)
-			);
-
-			-- Insert webhook deliveries for matching subscriptions
-			FOR sub IN
-				SELECT id FROM webhook_subscriptions
-				WHERE enabled = true AND event_kind = ANY(ARRAY(SELECT jsonb_array_elements_text(settings->'event_types')))
-			LOOP
-				INSERT INTO webhook_deliveries (id, subscription_id, event_type, payload, status, attempts, max_attempts, next_attempt_at)
-				VALUES (gen_random_uuid()::text, sub.id, event_kind, payload, 'pending', 0, 10, NOW());
-			END LOOP;
-			RETURN COALESCE(NEW, OLD);
-		END;
-		$$ LANGUAGE plpgsql`,
+		schema.WebhookContactsTriggerFunction(),
 		`DROP TRIGGER IF EXISTS webhook_contacts ON contacts`,
 		`CREATE TRIGGER webhook_contacts AFTER INSERT OR UPDATE OR DELETE ON contacts FOR EACH ROW EXECUTE FUNCTION webhook_contacts_trigger()`,
 		// Trigger 2: contact_lists table - list events
-		`CREATE OR REPLACE FUNCTION webhook_contact_lists_trigger()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			sub RECORD;
-			event_kind VARCHAR(50);
-			payload JSONB;
-			list_name VARCHAR(255);
-		BEGIN
-			-- Get list name for payload enrichment
-			SELECT name INTO list_name FROM lists WHERE id = NEW.list_id;
-
-			-- Determine event kind based on status transitions
-			IF TG_OP = 'INSERT' THEN
-				CASE NEW.status
-					WHEN 'active' THEN event_kind := 'list.subscribed';
-					WHEN 'pending' THEN event_kind := 'list.pending';
-					WHEN 'unsubscribed' THEN event_kind := 'list.unsubscribed';
-					WHEN 'bounced' THEN event_kind := 'list.bounced';
-					WHEN 'complained' THEN event_kind := 'list.complained';
-					ELSE RETURN NEW;
-				END CASE;
-			ELSIF TG_OP = 'UPDATE' THEN
-				-- Detect status transitions
-				IF NEW.status IS DISTINCT FROM OLD.status THEN
-					IF OLD.status = 'pending' AND NEW.status = 'active' THEN
-						event_kind := 'list.confirmed';
-					ELSIF OLD.status IN ('unsubscribed', 'bounced', 'complained') AND NEW.status = 'active' THEN
-						event_kind := 'list.resubscribed';
-					ELSIF NEW.status = 'unsubscribed' THEN
-						event_kind := 'list.unsubscribed';
-					ELSIF NEW.status = 'bounced' THEN
-						event_kind := 'list.bounced';
-					ELSIF NEW.status = 'complained' THEN
-						event_kind := 'list.complained';
-					ELSE
-						RETURN NEW;
-					END IF;
-				ELSIF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL THEN
-					event_kind := 'list.removed';
-				ELSE
-					RETURN NEW;
-				END IF;
-			ELSE
-				RETURN NEW;
-			END IF;
-
-			-- Build payload
-			payload := jsonb_build_object(
-				'email', NEW.email,
-				'list_id', NEW.list_id,
-				'list_name', list_name,
-				'status', NEW.status,
-				'previous_status', CASE WHEN TG_OP = 'UPDATE' THEN OLD.status ELSE NULL END
-			);
-
-			-- Insert webhook deliveries for matching subscriptions
-			FOR sub IN
-				SELECT id FROM webhook_subscriptions
-				WHERE enabled = true AND event_kind = ANY(ARRAY(SELECT jsonb_array_elements_text(settings->'event_types')))
-			LOOP
-				INSERT INTO webhook_deliveries (id, subscription_id, event_type, payload, status, attempts, max_attempts, next_attempt_at)
-				VALUES (gen_random_uuid()::text, sub.id, event_kind, payload, 'pending', 0, 10, NOW());
-			END LOOP;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql`,
+		schema.WebhookContactListsTriggerFunction(),
 		`DROP TRIGGER IF EXISTS webhook_contact_lists ON contact_lists`,
 		`CREATE TRIGGER webhook_contact_lists AFTER INSERT OR UPDATE ON contact_lists FOR EACH ROW EXECUTE FUNCTION webhook_contact_lists_trigger()`,
 		// Trigger 3: contact_segments table - segment events
-		`CREATE OR REPLACE FUNCTION webhook_contact_segments_trigger()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			sub RECORD;
-			event_kind VARCHAR(50);
-			payload JSONB;
-			segment_name VARCHAR(255);
-			contact_email VARCHAR(255);
-		BEGIN
-			-- Get segment name for payload
-			SELECT name INTO segment_name FROM segments WHERE id = COALESCE(NEW.segment_id, OLD.segment_id);
-			-- contact_segments uses email directly as the key
-			contact_email := COALESCE(NEW.email, OLD.email);
-
-			-- Determine event kind
-			IF TG_OP = 'INSERT' THEN
-				event_kind := 'segment.joined';
-			ELSIF TG_OP = 'DELETE' THEN
-				event_kind := 'segment.left';
-			ELSE
-				RETURN NEW;
-			END IF;
-
-			-- Build payload
-			payload := jsonb_build_object(
-				'email', contact_email,
-				'segment_id', COALESCE(NEW.segment_id, OLD.segment_id),
-				'segment_name', segment_name
-			);
-
-			-- Insert webhook deliveries for matching subscriptions
-			FOR sub IN
-				SELECT id FROM webhook_subscriptions
-				WHERE enabled = true AND event_kind = ANY(ARRAY(SELECT jsonb_array_elements_text(settings->'event_types')))
-			LOOP
-				INSERT INTO webhook_deliveries (id, subscription_id, event_type, payload, status, attempts, max_attempts, next_attempt_at)
-				VALUES (gen_random_uuid()::text, sub.id, event_kind, payload, 'pending', 0, 10, NOW());
-			END LOOP;
-
-			IF TG_OP = 'DELETE' THEN
-				RETURN OLD;
-			END IF;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql`,
+		schema.WebhookContactSegmentsTriggerFunction(),
 		`DROP TRIGGER IF EXISTS webhook_contact_segments ON contact_segments`,
 		`CREATE TRIGGER webhook_contact_segments AFTER INSERT OR DELETE ON contact_segments FOR EACH ROW EXECUTE FUNCTION webhook_contact_segments_trigger()`,
 		// Trigger 4: message_history table - email events
-		`CREATE OR REPLACE FUNCTION webhook_message_history_trigger()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			sub RECORD;
-			event_kind VARCHAR(50);
-			event_timestamp TIMESTAMPTZ;
-			payload JSONB;
-		BEGIN
-			-- Detect which email event occurred
-			IF TG_OP = 'INSERT' THEN
-				event_kind := 'email.sent';
-				event_timestamp := NEW.sent_at;
-			ELSIF TG_OP = 'UPDATE' THEN
-				IF NEW.delivered_at IS NOT NULL AND OLD.delivered_at IS NULL THEN
-					event_kind := 'email.delivered';
-					event_timestamp := NEW.delivered_at;
-				ELSIF NEW.opened_at IS NOT NULL AND OLD.opened_at IS NULL THEN
-					event_kind := 'email.opened';
-					event_timestamp := NEW.opened_at;
-				ELSIF NEW.clicked_at IS NOT NULL AND OLD.clicked_at IS NULL THEN
-					event_kind := 'email.clicked';
-					event_timestamp := NEW.clicked_at;
-				ELSIF NEW.bounced_at IS NOT NULL AND OLD.bounced_at IS NULL THEN
-					event_kind := 'email.bounced';
-					event_timestamp := NEW.bounced_at;
-				ELSIF NEW.complained_at IS NOT NULL AND OLD.complained_at IS NULL THEN
-					event_kind := 'email.complained';
-					event_timestamp := NEW.complained_at;
-				ELSIF NEW.unsubscribed_at IS NOT NULL AND OLD.unsubscribed_at IS NULL THEN
-					event_kind := 'email.unsubscribed';
-					event_timestamp := NEW.unsubscribed_at;
-				ELSE
-					RETURN NEW;
-				END IF;
-			ELSE
-				RETURN NEW;
-			END IF;
-
-			-- Build rich payload with full message context
-			payload := jsonb_build_object(
-				'email', NEW.contact_email,
-				'message_id', NEW.id,
-				'template_id', NEW.template_id,
-				'broadcast_id', NEW.broadcast_id,
-				'list_id', NEW.list_id,
-				'channel', NEW.channel,
-				'event_timestamp', event_timestamp
-			);
-
-			-- Insert webhook deliveries for matching subscriptions
-			FOR sub IN
-				SELECT id FROM webhook_subscriptions
-				WHERE enabled = true AND event_kind = ANY(ARRAY(SELECT jsonb_array_elements_text(settings->'event_types')))
-			LOOP
-				INSERT INTO webhook_deliveries (id, subscription_id, event_type, payload, status, attempts, max_attempts, next_attempt_at)
-				VALUES (gen_random_uuid()::text, sub.id, event_kind, payload, 'pending', 0, 10, NOW());
-			END LOOP;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql`,
+		schema.WebhookMessageHistoryTriggerFunction(),
 		`DROP TRIGGER IF EXISTS webhook_message_history ON message_history`,
 		`CREATE TRIGGER webhook_message_history AFTER INSERT OR UPDATE ON message_history FOR EACH ROW EXECUTE FUNCTION webhook_message_history_trigger()`,
 		// Trigger 5: custom_events table - custom events with filtering
-		`CREATE OR REPLACE FUNCTION webhook_custom_events_trigger()
-		RETURNS TRIGGER AS $$
-		DECLARE
-			sub RECORD;
-			custom_filters JSONB;
-			should_deliver BOOLEAN;
-			payload JSONB;
-			event_kind VARCHAR(50);
-			subscribed_event_type VARCHAR(50);
-		BEGIN
-			-- Determine event kind based on operation and soft-delete status
-			IF TG_OP = 'INSERT' THEN
-				-- New record - check if it's being created as deleted
-				IF NEW.deleted_at IS NOT NULL THEN
-					event_kind := 'custom_event.deleted';
-					subscribed_event_type := 'custom_event.deleted';
-				ELSE
-					event_kind := 'custom_event.created';
-					subscribed_event_type := 'custom_event.created';
-				END IF;
-			ELSIF TG_OP = 'UPDATE' THEN
-				-- Check for soft-delete: was not deleted, now is deleted
-				IF (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) THEN
-					event_kind := 'custom_event.deleted';
-					subscribed_event_type := 'custom_event.deleted';
-				-- Check for restore: was deleted, now is not deleted
-				ELSIF (OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL) THEN
-					event_kind := 'custom_event.created';
-					subscribed_event_type := 'custom_event.created';
-				-- Regular update (skip if record is deleted)
-				ELSIF NEW.deleted_at IS NULL THEN
-					event_kind := 'custom_event.updated';
-					subscribed_event_type := 'custom_event.updated';
-				ELSE
-					-- Record is deleted and staying deleted, skip
-					RETURN NEW;
-				END IF;
-			ELSE
-				RETURN NEW;
-			END IF;
-
-			-- Build payload with full custom_event object
-			payload := jsonb_build_object('custom_event', to_jsonb(NEW));
-
-			-- Find matching subscriptions with the correct event type
-			FOR sub IN
-				SELECT id, settings FROM webhook_subscriptions
-				WHERE enabled = true AND subscribed_event_type = ANY(ARRAY(SELECT jsonb_array_elements_text(settings->'event_types')))
-			LOOP
-				should_deliver := true;
-				custom_filters := sub.settings->'custom_event_filters';
-
-				-- Apply goal_types filter if specified
-				IF custom_filters IS NOT NULL AND custom_filters ? 'goal_types'
-				   AND jsonb_array_length(custom_filters->'goal_types') > 0 THEN
-					IF NEW.goal_type IS NULL OR NOT (NEW.goal_type = ANY(
-						SELECT jsonb_array_elements_text(custom_filters->'goal_types')
-					)) THEN
-						should_deliver := false;
-					END IF;
-				END IF;
-
-				-- Apply event_names filter if specified
-				IF should_deliver AND custom_filters IS NOT NULL AND custom_filters ? 'event_names'
-				   AND jsonb_array_length(custom_filters->'event_names') > 0 THEN
-					IF NOT (NEW.event_name = ANY(
-						SELECT jsonb_array_elements_text(custom_filters->'event_names')
-					)) THEN
-						should_deliver := false;
-					END IF;
-				END IF;
-
-				IF should_deliver THEN
-					INSERT INTO webhook_deliveries (id, subscription_id, event_type, payload, status, attempts, max_attempts, next_attempt_at)
-					VALUES (gen_random_uuid()::text, sub.id, event_kind, payload, 'pending', 0, 10, NOW());
-				END IF;
-			END LOOP;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql`,
+		schema.WebhookCustomEventsTriggerFunction(),
 		`DROP TRIGGER IF EXISTS webhook_custom_events ON custom_events`,
 		`CREATE TRIGGER webhook_custom_events AFTER INSERT OR UPDATE ON custom_events FOR EACH ROW EXECUTE FUNCTION webhook_custom_events_trigger()`,
-		// Automation enroll contact function
-		`CREATE OR REPLACE FUNCTION automation_enroll_contact(
-			p_automation_id VARCHAR(36),
-			p_contact_email VARCHAR(255),
-			p_root_node_id VARCHAR(36),
-			p_frequency VARCHAR(20)
-		) RETURNS VOID AS $$
-		DECLARE
-			v_already_triggered BOOLEAN;
-			v_new_id VARCHAR(36);
-		BEGIN
-			-- 1. For "once" frequency, check if already triggered
-			IF p_frequency = 'once' THEN
-				SELECT EXISTS(
-					SELECT 1 FROM automation_trigger_log
-					WHERE automation_id = p_automation_id
-					AND contact_email = p_contact_email
-				) INTO v_already_triggered;
-
-				IF v_already_triggered THEN
-					RETURN;  -- Already triggered for this contact, skip
-				END IF;
-
-				-- Record trigger for deduplication
-				INSERT INTO automation_trigger_log (id, automation_id, contact_email, triggered_at)
-				VALUES (gen_random_uuid()::text, p_automation_id, p_contact_email, NOW())
-				ON CONFLICT (automation_id, contact_email) DO NOTHING;
-			END IF;
-
-			-- 2. Generate new ID for contact_automation
-			v_new_id := gen_random_uuid()::text;
-
-			-- 3. Enroll contact in automation
-			INSERT INTO contact_automations (
-				id, automation_id, contact_email, current_node_id,
-				status, entered_at, scheduled_at
-			) VALUES (
-				v_new_id,
-				p_automation_id,
-				p_contact_email,
-				p_root_node_id,
-				'active',
-				NOW(),
-				NOW()
-			);
-
-			-- 4. Increment enrolled stat
-			UPDATE automations
-			SET stats = jsonb_set(
-				COALESCE(stats, '{}'::jsonb),
-				'{enrolled}',
-				to_jsonb(COALESCE((stats->>'enrolled')::int, 0) + 1)
-			),
-			updated_at = NOW()
-			WHERE id = p_automation_id;
-
-			-- 5. Log node execution entry
-			INSERT INTO automation_node_executions (
-				id, contact_automation_id, automation_id, node_id, node_type, action, entered_at, output
-			) VALUES (
-				gen_random_uuid()::text,
-				v_new_id,
-				p_automation_id,
-				p_root_node_id,
-				'trigger',
-				'entered',
-				NOW(),
-				'{}'::jsonb
-			);
-
-			-- 6. Create automation.start timeline event
-			INSERT INTO contact_timeline (email, operation, entity_type, kind, entity_id, changes, created_at)
-			VALUES (
-				p_contact_email,
-				'insert',
-				'automation',
-				'automation.start',
-				p_automation_id,
-				jsonb_build_object(
-					'automation_id', jsonb_build_object('new', p_automation_id),
-					'root_node_id', jsonb_build_object('new', p_root_node_id)
-				),
-				NOW()
-			);
-
-		END;
-		$$ LANGUAGE plpgsql`,
+		// Automation enrolment functions, shared with the v44 migration so an upgraded
+		// workspace and a fresh one enrol identically: the five-argument one the generated
+		// triggers call, then the four-argument relay to it.
+		schema.AutomationEnrollContactWithTriggerFunction(),
+		schema.AutomationEnrollContactRelayFunction(),
 	}
 
-	for _, query := range triggerQueries {
-		if _, err := db.Exec(query); err != nil {
-			return fmt.Errorf("failed to create workspace triggers: %w", err)
-		}
+	return []workspaceSchemaGroup{
+		{failure: "failed to create workspace table", statements: queries},
+		// Web analytics: partitioned parents (shared DDL with the v38 migration).
+		{failure: "failed to create web analytics table", statements: schema.WebAnalyticsTableDefinitions()},
+		// Annotations: dated markers drawn over the analytics charts (shared DDL with
+		// the v38 migration). Not partitioned, so no partition bootstrap.
+		{failure: "failed to create annotations table", statements: schema.AnnotationsTableDefinitions()},
+		// Monthly usage snapshots and the index the timeline meter counts through
+		// (shared DDL with the v38 migration). Must run after contact_timeline above,
+		// since the index is on it.
+		{failure: "failed to create usage table", statements: schema.UsageTableDefinitions()},
+		{failure: "failed to create web analytics partition", statements: partitions},
+		{failure: "failed to create workspace triggers", statements: triggerQueries},
+		// The opt-outs of deleted contacts, kept as hashes, and the trigger that restores
+		// them when the address returns (shared DDL with the v45 migration). Last: the
+		// trigger is on contacts and writes contact_lists, whose triggers must exist.
+		{failure: "failed to create contact opt-out hashes", statements: schema.ContactOptOutStatements()},
+		// The engagement clock of the data retention plan, and its readiness marker, set
+		// at once: a new workspace has no history to read back.
+		{failure: "failed to create contact engagement", statements: append(schema.ContactEngagementStatements(), schema.NewWorkspaceDataRetentionMarker)},
+		{failure: "failed to create data retention tables", statements: append(append(schema.DataRetentionStatements(), schema.DataRetentionMirrorStatements()...), schema.ContactRetentionExpiresAtFunction())},
 	}
-
-	return nil
 }
+
+// WorkspaceDatabaseHoldsTables reports whether a workspace database holds a table,
+// view, materialised view, sequence or foreign table of its own: outside the system
+// schemas (pg_catalog, pg_toast*, other sessions' pg_temp_*, which pg_class lists; user
+// schemas cannot start with pg_) and information_schema, and not created by an
+// extension.
+func WorkspaceDatabaseHoldsTables(ctx context.Context, db *sql.DB) (bool, error) {
+	var holds bool
+	err := db.QueryRowContext(ctx, workspaceDatabaseHoldsTablesQuery).Scan(&holds)
+	if err != nil {
+		return false, fmt.Errorf("failed to check whether the workspace database holds tables: %w", err)
+	}
+	return holds, nil
+}
+
+const workspaceDatabaseHoldsTablesQuery = `SELECT EXISTS (
+	SELECT 1
+	FROM pg_class c
+	JOIN pg_namespace n ON n.oid = c.relnamespace
+	WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+	AND n.nspname <> 'information_schema'
+	AND n.nspname NOT LIKE 'pg\_%'
+	AND NOT EXISTS (
+		SELECT 1 FROM pg_depend d
+		WHERE d.classid = 'pg_class'::regclass
+		AND d.objid = c.oid
+		AND d.deptype = 'e'
+	)
+)`
 
 // CleanDatabase drops all tables in reverse order
 func CleanDatabase(db *sql.DB) error {

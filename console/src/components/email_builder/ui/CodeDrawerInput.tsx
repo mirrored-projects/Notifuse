@@ -129,7 +129,7 @@ const CodeDrawerInput: React.FC<CodeDrawerInputProps> = ({
           placement="right"
           open={isDrawerOpen}
           onClose={handleDrawerCancel}
-          width="60vw"
+          size="60vw"
           styles={{
             body: { padding: 0 }
           }}
@@ -145,7 +145,7 @@ const CodeDrawerInput: React.FC<CodeDrawerInputProps> = ({
           }
         >
           <Editor
-            height="calc(100vh - 64px)"
+            height="calc(100vh - 55px)"
             language={language}
             theme="vs"
             value={tempContent}
@@ -169,7 +169,7 @@ const CodeDrawerInput: React.FC<CodeDrawerInputProps> = ({
         placement="right"
         open={isDrawerOpen}
         onClose={handleDrawerCancel}
-        width="60vw"
+        size="60vw"
         styles={{
           body: { padding: 0 }
         }}
@@ -185,7 +185,7 @@ const CodeDrawerInput: React.FC<CodeDrawerInputProps> = ({
         }
       >
         <Editor
-          height="calc(100vh - 64px)"
+          height="calc(100vh - 55px)"
           language={language}
           theme="vs"
           value={tempContent}

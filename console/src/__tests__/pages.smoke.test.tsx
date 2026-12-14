@@ -1,3 +1,4 @@
+import './resizeObserverMock'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -5,9 +6,11 @@ import { ReactNode } from 'react'
 import { App, ConfigProvider } from 'antd'
 import { I18nProvider } from '@lingui/react'
 import { i18n } from '@lingui/core'
+import { createFullPermissions } from '../services/api/permissions'
 
 // Use vi.hoisted to define mock data before mocks are hoisted
-const { mockWorkspace, mockUser, mockPermissions } = vi.hoisted(() => ({
+const smokeSearch = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
+const { mockWorkspace, mockUser } = vi.hoisted(() => ({
   mockWorkspace: {
     id: 'test-workspace',
     name: 'Test Workspace',
@@ -22,17 +25,6 @@ const { mockWorkspace, mockUser, mockPermissions } = vi.hoisted(() => ({
   mockUser: {
     id: 'user-123',
     email: 'test@example.com'
-  },
-  mockPermissions: {
-    contacts: { read: true, write: true },
-    lists: { read: true, write: true },
-    templates: { read: true, write: true },
-    broadcasts: { read: true, write: true },
-    transactional: { read: true, write: true },
-    workspace: { read: true, write: true },
-    message_history: { read: true, write: true },
-    blog: { read: true, write: true },
-    automations: { read: true, write: true }
   }
 }))
 
@@ -62,8 +54,13 @@ vi.mock('@tanstack/react-router', async () => {
     ...actual,
     useNavigate: () => vi.fn(),
     useMatch: () => false,
-    useParams: () => ({ workspaceId: 'test-workspace', section: 'team' }),
-    useSearch: () => ({})
+    useParams: () => ({ workspaceId: 'test-workspace', section: 'team', tab: 'dashboard' }),
+    useSearch: () => smokeSearch.value,
+    // The real Link reads the router through context; these tests render pages
+    // in isolation, without a RouterProvider.
+    Link: ({ children, ...props }: { children?: ReactNode; to?: string }) => (
+      <a href={props.to ?? '#'}>{children}</a>
+    )
   }
 })
 
@@ -78,8 +75,9 @@ vi.mock('../contexts/AuthContext', () => ({
     loading: false,
     refreshWorkspaces: vi.fn()
   }),
+  useOptionalAuth: () => undefined,
   useWorkspacePermissions: () => ({
-    permissions: mockPermissions,
+    permissions: createFullPermissions(),
     loading: false
   }),
   AuthProvider: ({ children }: { children: ReactNode }) => children
@@ -98,7 +96,8 @@ vi.mock('../services/api/auth', () => ({
     getSecretKey: vi.fn().mockResolvedValue({ secret_key: 'test-key' }),
     resetSecretKey: vi.fn().mockResolvedValue({ secret_key: 'new-key' })
   },
-  isRootUser: () => true
+  isRootUser: () => true,
+  parseRootEmails: (setting?: string) => (setting ? setting.split(/[\s,;]+/).filter(Boolean) : [])
 }))
 
 // Mock workspace service
@@ -111,7 +110,8 @@ vi.mock('../services/api/workspace', () => ({
     getMembers: vi.fn().mockResolvedValue({ members: [] }),
     inviteMember: vi.fn().mockResolvedValue({}),
     removeMember: vi.fn().mockResolvedValue({}),
-    updateMemberPermissions: vi.fn().mockResolvedValue({})
+    updateMemberPermissions: vi.fn().mockResolvedValue({}),
+    pendingInvitations: vi.fn().mockResolvedValue({ invitations: [] })
   }
 }))
 
@@ -172,9 +172,26 @@ vi.mock('../services/api/broadcasts', () => ({
 }))
 
 // Mock automations API
-vi.mock('../services/api/automations', () => ({
-  automationsApi: {
-    list: vi.fn().mockResolvedValue({ automations: [] }),
+vi.mock('../services/api/automation', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/api/automation')>()),
+  automationApi: {
+    list: vi.fn().mockResolvedValue({
+      automations: [
+        {
+          id: 'auto-smoke',
+          workspace_id: 'test-workspace',
+          name: 'Smoke automation',
+          status: 'paused',
+          list_id: '',
+          root_node_id: 't',
+          nodes: [],
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z'
+        }
+      ],
+      total: 1,
+      journey_counts: {}
+    }),
     get: vi.fn().mockResolvedValue({ automation: null }),
     create: vi.fn().mockResolvedValue({}),
     update: vi.fn().mockResolvedValue({}),
@@ -183,8 +200,8 @@ vi.mock('../services/api/automations', () => ({
 }))
 
 // Mock transactional notifications API
-vi.mock('../services/api/transactional', () => ({
-  transactionalApi: {
+vi.mock('../services/api/transactional_notifications', () => ({
+  transactionalNotificationsApi: {
     list: vi.fn().mockResolvedValue({ notifications: [] }),
     get: vi.fn().mockResolvedValue({ notification: null }),
     create: vi.fn().mockResolvedValue({}),
@@ -192,6 +209,18 @@ vi.mock('../services/api/transactional', () => ({
     delete: vi.fn().mockResolvedValue({})
   }
 }))
+
+// The dashboard asks for the latest message (whether the workspace ever sent) and its failures.
+vi.mock('../services/api/messages_history', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/api/messages_history')>()),
+  listMessages: vi.fn().mockResolvedValue({ messages: [], has_more: false })
+}))
+
+// The dashboard's "Get started" counts the email templates.
+vi.mock('../services/api/template', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/api/template')>()
+  return { ...actual, templatesApi: { ...actual.templatesApi, list: vi.fn().mockResolvedValue({ templates: [] }) } }
+})
 
 // Mock message history API
 vi.mock('../services/api/message_history', () => ({
@@ -250,6 +279,11 @@ vi.mock('../services/api/analytics', () => ({
     getEmailMetrics: vi.fn().mockResolvedValue({ metrics: [] }),
     getFailedMessages: vi.fn().mockResolvedValue({ messages: [] }),
     query: vi.fn().mockResolvedValue({ data: [] })
+  },
+  // The web analytics views build their own client at module scope, so the
+  // mock has to offer the factory as well as the shared instance.
+  AnalyticsService: {
+    create: () => ({ query: vi.fn().mockResolvedValue({ data: [] }) })
   }
 }))
 
@@ -294,7 +328,6 @@ import { CreateWorkspacePage } from '../pages/CreateWorkspacePage'
 import { AnalyticsPage } from '../pages/AnalyticsPage'
 import { BroadcastsPage } from '../pages/BroadcastsPage'
 import { ContactsPage } from '../pages/ContactsPage'
-import { ListsPage } from '../pages/ListsPage'
 import { TemplatesPage } from '../pages/TemplatesPage'
 import { AutomationsPage } from '../pages/AutomationsPage'
 import { TransactionalNotificationsPage } from '../pages/TransactionalNotificationsPage'
@@ -303,6 +336,8 @@ import { WorkspaceSettingsPage } from '../pages/WorkspaceSettingsPage'
 import { FileManagerPage } from '../pages/FileManagerPage'
 import { BlogPage } from '../pages/BlogPage'
 import { DebugSegmentPage } from '../pages/DebugSegmentPage'
+import { WebAnalyticsPage } from '../pages/WebAnalyticsPage'
+import { WebAnalyticsLivePage } from '../pages/WebAnalyticsLivePage'
 
 // Create a wrapper with all required providers
 function createWrapper() {
@@ -411,12 +446,14 @@ describe('Page Smoke Tests', () => {
       })
     })
 
-    it('ListsPage renders without error', async () => {
+    it('ContactsPage renders a list view without error', async () => {
+      smokeSearch.value = { list_id: 'newsletter' }
       const Wrapper = createWrapper()
-      expect(() => render(<ListsPage />, { wrapper: Wrapper })).not.toThrow()
+      expect(() => render(<ContactsPage />, { wrapper: Wrapper })).not.toThrow()
       await waitFor(() => {
         expect(document.body).toBeTruthy()
       })
+      smokeSearch.value = {}
     })
 
     it('TemplatesPage renders without error', async () => {
@@ -427,12 +464,10 @@ describe('Page Smoke Tests', () => {
       })
     })
 
-    it('AutomationsPage renders without error', async () => {
+    it('AutomationsPage renders a mocked row', async () => {
       const Wrapper = createWrapper()
-      expect(() => render(<AutomationsPage />, { wrapper: Wrapper })).not.toThrow()
-      await waitFor(() => {
-        expect(document.body).toBeTruthy()
-      })
+      render(<AutomationsPage />, { wrapper: Wrapper })
+      expect(await screen.findByText('Smoke automation')).toBeInTheDocument()
     })
 
     it('TransactionalNotificationsPage renders without error', async () => {
@@ -475,6 +510,22 @@ describe('Page Smoke Tests', () => {
       })
     })
 
+    it('WebAnalyticsPage renders without error', async () => {
+      const Wrapper = createWrapper()
+      expect(() => render(<WebAnalyticsPage />, { wrapper: Wrapper })).not.toThrow()
+      await waitFor(() => {
+        expect(document.body).toBeTruthy()
+      })
+    })
+
+    it('WebAnalyticsLivePage renders without error', async () => {
+      const Wrapper = createWrapper()
+      expect(() => render(<WebAnalyticsLivePage />, { wrapper: Wrapper })).not.toThrow()
+      await waitFor(() => {
+        expect(document.body).toBeTruthy()
+      })
+    })
+
     it('DebugSegmentPage renders without error', async () => {
       const Wrapper = createWrapper()
       expect(() => render(<DebugSegmentPage />, { wrapper: Wrapper })).not.toThrow()
@@ -501,11 +552,11 @@ describe('Page Smoke Tests', () => {
       })
     })
 
-    it('ContactsPage shows contacts title', async () => {
+    it('ContactsPage shows the all contacts title', async () => {
       const Wrapper = createWrapper()
       render(<ContactsPage />, { wrapper: Wrapper })
       await waitFor(() => {
-        expect(screen.getByText(/Contacts/i)).toBeTruthy()
+        expect(screen.getByRole('heading', { name: 'All contacts' })).toBeTruthy()
       })
     })
   })

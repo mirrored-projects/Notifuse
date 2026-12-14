@@ -1,141 +1,219 @@
-import { useQuery, useQueryClient, useMutation, keepPreviousData } from '@tanstack/react-query'
-import { Table, Tag, Button, Space, Tooltip, message, Dropdown } from 'antd'
-import type { ColumnsType } from 'antd/es/table'
-import type { MenuProps } from 'antd'
-import { useParams, useSearch, useNavigate } from '@tanstack/react-router'
-import { contactsApi, type Contact } from '../services/api/contacts'
-import { listsApi } from '../services/api/list'
-import { listSegments } from '../services/api/segment'
 import React from 'react'
-import { workspaceContactsRoute } from '../router'
-import { Filter } from '../components/filters/Filter'
-import { ContactUpsertDrawer } from '../components/contacts/ContactUpsertDrawer'
-import { BulkUpdateDrawer } from '../components/contacts/BulkUpdateDrawer'
-import { CountriesFormOptions } from '../lib/countries_timezones'
-import { Languages } from '../lib/languages'
-import { FilterField } from '../components/filters/types'
-import { ContactColumnsSelector, JsonViewer } from '../components/contacts/ContactColumnsSelector'
-import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faEye, faHourglass } from '@fortawesome/free-regular-svg-icons'
-import { faCircleCheck, faFaceFrown } from '@fortawesome/free-regular-svg-icons'
-import {
-  faBan,
-  faTriangleExclamation,
-  faRefresh,
-  faEllipsisV
-} from '@fortawesome/free-solid-svg-icons'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { App, Button, Skeleton, Tooltip } from 'antd'
+import { plural } from '@lingui/core/macro'
+import { RefreshCw } from 'lucide-react'
+import { useParams, useSearch, useNavigate, useRouter } from '@tanstack/react-router'
+import { useLingui } from '@lingui/react/macro'
+import { workspaceContactsRoute, type ContactsSearch } from '../router'
+import { contactsApi, type Contact } from '../services/api/contacts'
+import { contactListApi } from '../services/api/contact_list'
+import { useAuth, useWorkspacePermissions } from '../contexts/AuthContext'
+import { Panel, RailCard, TableToolbar, useNumberFormat } from '../components/layout'
+import { ContactsRail } from '../components/contacts/ContactsRail'
+import { ContactsTable, CONTACT_COLUMNS_STORAGE_KEY } from '../components/contacts/ContactsTable'
+import { DEFAULT_VISIBLE_COLUMNS, useSelectableColumns } from '../components/contacts/contactColumns'
+import { ContactsViewHeader } from '../components/contacts/ContactsViewHeader'
+import { ContactsFilters } from '../components/contacts/ContactsFilters'
+import { useContactFilterFields } from '../components/contacts/contactFilterFields'
+import { ContactColumnsSelector } from '../components/contacts/ContactColumnsSelector'
 import { ContactDetailsDrawer } from '../components/contacts/ContactDetailsDrawer'
-import { DeleteContactModal } from '../components/contacts/DeleteContactModal'
-import { SegmentsFilter } from '../components/contacts/SegmentsFilter'
+import { ContactUpsertDrawer } from '../components/contacts/ContactUpsertDrawer'
+import { ExportContactsModal } from '../components/contacts/ExportContactsModal'
 import { BulkActionsBar } from '../components/contacts/BulkActionsBar'
 import { BulkActionProgressModal } from '../components/contacts/BulkActionProgressModal'
-import {
-  useBulkContactAction,
-  SkippedAction,
-  type BulkActionResult
-} from '../hooks/useBulkContactAction'
-import { contactListApi } from '../services/api/contact_list'
-import dayjs from '../lib/dayjs'
-import { useAuth, useWorkspacePermissions } from '../contexts/AuthContext'
-import numbro from 'numbro'
-import { PlusOutlined, DownloadOutlined, UploadOutlined } from '@ant-design/icons'
-import { ExportContactsModal } from '../components/contacts/ExportContactsModal'
+import { BlockError } from '../components/contacts/BlockError'
+import { SegmentDefinedBy } from '../components/contacts/SegmentDefinedBy'
 import { useContactsCsvUpload } from '../components/contacts/ContactsCsvUploadProvider'
-import { getCustomFieldLabel } from '../hooks/useCustomFieldLabel'
-import { useLingui } from '@lingui/react/macro'
+import { useContactsTableQuery, type ContactsTableData } from '../components/contacts/useContactsTableQuery'
+import { useListsQuery, useSegmentsQuery } from '../components/contacts/useContactsLookups'
+import {
+  CONTACTS_PAGE_SIZE,
+  MAX_CONTACT_ROWS,
+  hasRowFilters,
+  toTableSearch,
+  viewOf,
+  type ContactsView
+} from '../components/contacts/contactsView'
+import { exactViewTotal } from '../components/contacts/contactNavigation'
+import { ListHeader } from '../components/lists/ListHeader'
+import { LIST_STATUSES, LIST_STAT_KEYS, useListStats } from '../components/lists/listStats'
+import { CreateListDrawer } from '../components/lists/ListDrawer'
+import { DrawerSegment } from '../components/segment/button_upsert'
+import { filtersToSegmentTree } from '../components/contacts/filtersToSegmentTree'
+import type { TreeNode } from '../services/api/segment'
+import { useBulkContactAction, SkippedAction, type BulkActionResult } from '../hooks/useBulkContactAction'
 
-const STORAGE_KEY = 'contact_columns_visibility'
+const SEARCH_DEBOUNCE_MS = 300
+const CONTACTS_SEARCH_ID = 'contacts-search'
 
-const DEFAULT_VISIBLE_COLUMNS = {
-  first_name: true,
-  last_name: true,
-  full_name: false,
-  language: true,
-  timezone: true,
-  country: true,
-  lists: true,
-  segments: true,
-  phone: false,
-  address: false,
-  job_title: false,
-  created_at: false,
-  custom_string_1: false,
-  custom_string_2: false,
-  custom_string_3: false,
-  custom_string_4: false,
-  custom_string_5: false,
-  custom_number_1: false,
-  custom_number_2: false,
-  custom_number_3: false,
-  custom_number_4: false,
-  custom_number_5: false,
-  custom_datetime_1: false,
-  custom_datetime_2: false,
-  custom_datetime_3: false,
-  custom_datetime_4: false,
-  custom_datetime_5: false,
-  custom_json_1: false,
-  custom_json_2: false,
-  custom_json_3: false,
-  custom_json_4: false,
-  custom_json_5: false
+/** The search parameters that filter rows on top of the view; « Clear filters » empties them. */
+const ROW_FILTER_RESET: Partial<ContactsSearch> = {
+  search: undefined,
+  email: undefined,
+  external_id: undefined,
+  first_name: undefined,
+  last_name: undefined,
+  full_name: undefined,
+  phone: undefined,
+  country: undefined,
+  language: undefined,
+  tracking_opens_consent: undefined,
+  tracking_clicks_consent: undefined,
+  segments: undefined,
+  contact_list_status: undefined
+}
+
+function readStoredColumns(): Record<string, boolean> {
+  try {
+    const saved = localStorage.getItem(CONTACT_COLUMNS_STORAGE_KEY)
+    return saved ? { ...DEFAULT_VISIBLE_COLUMNS, ...JSON.parse(saved) } : DEFAULT_VISIBLE_COLUMNS
+  } catch {
+    return DEFAULT_VISIBLE_COLUMNS
+  }
 }
 
 export function ContactsPage() {
   const { t } = useLingui()
+  const { int } = useNumberFormat()
+  const { message } = App.useApp()
   const { workspaceId } = useParams({ from: '/console/workspace/$workspaceId/contacts' })
   const search = useSearch({ from: workspaceContactsRoute.id })
   const navigate = useNavigate()
+  const router = useRouter()
   const queryClient = useQueryClient()
   const { workspaces } = useAuth()
-  const { permissions } = useWorkspacePermissions(workspaceId)
-  const { openDrawer: openImportDrawer } = useContactsCsvUpload()
+  const { permissions, role, loading: permissionsLoading } = useWorkspacePermissions(workspaceId)
+  const { openDrawer: openImportDrawer, openDrawerWithSelectedList } = useContactsCsvUpload()
+  const workspace = workspaces.find((w) => w.id === workspaceId)
 
-  // Get the current workspace timezone
-  const currentWorkspace = workspaces.find((workspace) => workspace.id === workspaceId)
-  const workspaceTimezone = currentWorkspace?.settings.timezone || 'UTC'
+  const canReadContacts = !!permissions?.contacts?.read
+  const canWriteContacts = !!permissions?.contacts?.write
+  const canReadLists = !!permissions?.lists?.read
+  const canWriteLists = !!permissions?.lists?.write
+  const canReadSegments = !!permissions?.segments?.read
+  const canWriteSegments = !!permissions?.segments?.write
 
-  const [visibleColumns, setVisibleColumns] =
-    React.useState<Record<string, boolean>>(DEFAULT_VISIBLE_COLUMNS)
+  const listsQuery = useListsQuery(workspaceId, canReadLists)
+  const segmentsQuery = useSegmentsQuery(workspaceId, canReadSegments)
+  const totalQuery = useQuery({
+    queryKey: ['total-contacts', workspaceId],
+    queryFn: () => contactsApi.getTotalContacts({ workspace_id: workspaceId }),
+    enabled: canReadContacts
+  })
+  const lists = React.useMemo(() => listsQuery.data?.lists ?? [], [listsQuery.data])
+  const segments = React.useMemo(() => segmentsQuery.data?.segments ?? [], [segmentsQuery.data])
+  const firstList = React.useMemo(() => [...lists].sort((a, b) => a.name.localeCompare(b.name))[0], [lists])
 
-  // Delete modal state
-  const [deleteModalVisible, setDeleteModalVisible] = React.useState(false)
-  const [contactToDelete, setContactToDelete] = React.useState<string | null>(null)
-  // Edit drawer state
-  const [editDrawerVisible, setEditDrawerVisible] = React.useState(false)
-  const [contactToEdit, setContactToEdit] = React.useState<Contact | null>(null)
-  // Export modal state
-  const [exportModalVisible, setExportModalVisible] = React.useState(false)
+  // The view the member may see, derived while rendering (never navigated, so a URL keeps its
+  // list_id while the rights load): a list without lists.read and a segment without
+  // segments.read fall back to All; a member with lists.read only opens the first list.
+  const urlView = viewOf(search)
+  let view: ContactsView = urlView
+  if (view.kind === 'list' && !canReadLists) view = { kind: 'all' }
+  if (view.kind === 'segment' && !canReadSegments) view = { kind: 'all' }
+  if (view.kind === 'all' && !canReadContacts && firstList) view = { kind: 'list', listId: firstList.id }
+  const effectiveSearch: ContactsSearch = {
+    ...search,
+    list_id: view.kind === 'list' ? view.listId : undefined,
+    contact_list_status: view.kind === 'list' ? search.contact_list_status : undefined,
+    segment_id: view.kind === 'segment' ? view.segmentId : undefined
+  }
+  const tableSearch = toTableSearch(effectiveSearch)
+  const table = useContactsTableQuery(workspaceId, tableSearch, {
+    enabled: canReadContacts && !permissionsLoading
+  })
 
-  // Bulk selection state
+  const list = view.kind === 'list' ? lists.find((l) => l.id === view.listId) : undefined
+  const segment = view.kind === 'segment' ? segments.find((s) => s.id === view.segmentId) : undefined
+  const listGone = view.kind === 'list' && listsQuery.isSuccess && !list
+  const segmentGone = view.kind === 'segment' && segmentsQuery.isSuccess && !segment
+  const listStats = useListStats(workspaceId, view.kind === 'list' ? view.listId : undefined, !!list)
+
+  // The page's own updates (more rows, a filter, the sheet) keep the scroll where it is: the
+  // router scrolls to the top on every navigation unless told not to. A new view starts at the top.
+  const go = React.useCallback(
+    (update: (prev: ContactsSearch) => ContactsSearch, replace = false, resetScroll = false) =>
+      navigate({ to: workspaceContactsRoute.to, params: { workspaceId }, search: update, replace, resetScroll }),
+    [navigate, workspaceId]
+  )
+
+  const selectView = (next: ContactsView) =>
+    go(
+      (prev) => ({
+        ...prev,
+        list_id: next.kind === 'list' ? next.listId : undefined,
+        segment_id: next.kind === 'segment' ? next.segmentId : undefined,
+        contact_list_status: undefined,
+        segments: undefined,
+        contact: undefined,
+        limit: undefined
+      }),
+      false,
+      true
+    )
+  const backToAll = () => {
+    selectView({ kind: 'all' })
+  }
+
+  // ---- Unified search: local while typing, written to the URL after 300 ms (replace).
+  const [searchInput, setSearchInput] = React.useState(search.search ?? '')
+  const sentSearch = React.useRef(search.search)
+  React.useEffect(() => {
+    // The URL changed from elsewhere (Clear, Back): show it. Our own write is skipped, so a key
+    // typed while it lands is not lost, and a trailing space survives the trim.
+    if (search.search === sentSearch.current) return
+    sentSearch.current = search.search
+    setSearchInput(search.search ?? '')
+  }, [search.search])
+  const searchTimer = React.useRef<number | undefined>(undefined)
+  const commitSearch = React.useCallback(
+    (next: string | undefined) => {
+      sentSearch.current = next
+      go((prev) => ({ ...prev, search: next, limit: undefined }), true)
+    },
+    [go]
+  )
+  React.useEffect(() => {
+    const next = searchInput.trim() || undefined
+    if (next === sentSearch.current) return
+    searchTimer.current = window.setTimeout(() => commitSearch(next), SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(searchTimer.current)
+  }, [searchInput, commitSearch])
+
+  // ---- Columns
+  const [visibleColumns, setVisibleColumns] = React.useState<Record<string, boolean>>(readStoredColumns)
+  const selectableColumns = useSelectableColumns(workspace)
+  const columnChoices = selectableColumns.map((column) => ({ ...column, visible: !!visibleColumns[column.key] }))
+  const setColumnVisible = (key: string, visible: boolean) =>
+    setVisibleColumns((prev) => {
+      const next = { ...prev, [key]: visible }
+      try {
+        localStorage.setItem(CONTACT_COLUMNS_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // Storage refused (private window): the choice lasts for this visit.
+      }
+      return next
+    })
+
+  // ---- Selection and bulk actions
   const [selectedEmails, setSelectedEmails] = React.useState<string[]>([])
-  const [bulkActionLabel, setBulkActionLabel] = React.useState<string>('')
+  const [bulkActionLabel, setBulkActionLabel] = React.useState('')
   const [showProgressModal, setShowProgressModal] = React.useState(false)
   const bulk = useBulkContactAction()
-
-  // Track running state in a ref so the selection-clear effect can read the
-  // latest value without making `running` itself a dep (which would fire the
-  // effect on every running-transition).
   const bulkRunningRef = React.useRef(false)
   React.useEffect(() => {
     bulkRunningRef.current = bulk.running
   })
-
-  // Clear selection whenever filters/search change.
-  // - Strip `limit` so the "Load More" pagination bump does NOT clear selection.
-  // - Stringify because useSearch() returns a new reference each render.
-  // - Guarded by bulkRunningRef so an in-flight bulk op can't be orphaned.
-  const filtersKey = React.useMemo(() => {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- stripping `limit` from the key
-    const { limit, ...filters } = search
-    return JSON.stringify(filters)
-  }, [search])
+  // The selection belongs to the rows of one view and filter set: it is cleared when they change,
+  // not when more rows load (limit) nor when the sheet opens (contact is not in tableSearch).
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- limit is not a filter
+  const { limit: _limit, ...filters } = tableSearch
+  const filtersKey = JSON.stringify(filters)
   React.useEffect(() => {
     if (bulkRunningRef.current) return
     setSelectedEmails([])
   }, [filtersKey])
-
-  // Warn the user before closing the tab while a bulk action is running.
   React.useEffect(() => {
     if (!bulk.running) return
     const handler = (e: BeforeUnloadEvent) => {
@@ -146,1060 +224,604 @@ export function ContactsPage() {
     return () => window.removeEventListener('beforeunload', handler)
   }, [bulk.running])
 
-  // Fetch lists for the current workspace
-  const { data: listsData } = useQuery({
-    queryKey: ['lists', workspaceId],
-    queryFn: () => listsApi.list({ workspace_id: workspaceId })
-  })
-
-  // Fetch segments for the current workspace with contact counts
-  const { data: segmentsData } = useQuery({
-    queryKey: ['segments', workspaceId],
-    queryFn: () => listSegments({ workspace_id: workspaceId, with_count: true }),
-    refetchInterval: (query) => {
-      // Check if any segment is building
-      const hasBuilding = query.state.data?.segments?.some(
-        (segment: { status?: string }) => segment.status === 'building'
-      )
-      return hasBuilding ? 15000 : false // 15 seconds if building, otherwise no interval
-    }
-  })
-
-  // Fetch total contacts count
-  const { data: totalContactsData } = useQuery({
-    queryKey: ['total-contacts', workspaceId],
-    queryFn: () => contactsApi.getTotalContacts({ workspace_id: workspaceId })
-  })
-
-  // Delete contact mutation with optimistic update
-  const deleteContactMutation = useMutation({
-    mutationFn: (email: string) =>
-      contactsApi.delete({
-        workspace_id: workspaceId,
-        email: email
-      }),
-    onMutate: async (deletedEmail) => {
-      // Cancel in-flight queries so they don't overwrite our optimistic update
-      await queryClient.cancelQueries({ queryKey: ['contacts', workspaceId, search] })
-      // Snapshot current cache for rollback
-      const previous = queryClient.getQueryData(['contacts', workspaceId, search])
-      // Optimistic update: immediately remove the contact from the table
-      queryClient.setQueryData(
-        ['contacts', workspaceId, search],
-        (old: { contacts: Contact[]; next_cursor?: string } | undefined) => {
-          if (!old) return old
-          return { ...old, contacts: old.contacts.filter((c) => c.email !== deletedEmail) }
-        }
-      )
-      return { previous }
-    },
-    onSuccess: (_data, deletedEmail) => {
-      message.success(t`Contact deleted successfully`)
-      // Drop the deleted contact from the bulk selection so the selection bar
-      // count stays accurate and follow-up bulk actions (e.g. add-to-list,
-      // which upserts) can't operate on — or resurrect — a deleted contact.
-      setSelectedEmails((prev) => prev.filter((email) => email !== deletedEmail))
-      // Close modal and reset state
-      setDeleteModalVisible(false)
-      setContactToDelete(null)
-    },
-    onError: (error: Error, _, context) => {
-      // Rollback optimistic update on failure
-      if (context?.previous) {
-        queryClient.setQueryData(['contacts', workspaceId, search], context.previous)
-      }
-      message.error(error?.message || t`Failed to delete contact`)
-    },
-    onSettled: () => {
-      // Refetch for consistency regardless of success/failure
+  // A segment being computed has no rows yet: read the table again once it is done.
+  const segmentStatus = segment?.status
+  const previousSegmentStatus = React.useRef(segmentStatus)
+  React.useEffect(() => {
+    if (previousSegmentStatus.current === 'building' && segmentStatus === 'active') {
       queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
-      queryClient.invalidateQueries({ queryKey: ['total-contacts', workspaceId] })
     }
-  })
+    previousSegmentStatus.current = segmentStatus
+  }, [segmentStatus, queryClient, workspaceId])
 
-  // Delete modal handlers
-  const handleDeleteClick = (email: string) => {
-    setContactToDelete(email)
-    setDeleteModalVisible(true)
-  }
-
-  const handleDeleteCancel = () => {
-    setDeleteModalVisible(false)
-    setContactToDelete(null)
-  }
-
-  const handleDeleteConfirm = () => {
-    if (contactToDelete) {
-      deleteContactMutation.mutate(contactToDelete)
-    }
-  }
-
-  // Edit drawer handlers
-  const handleEditClick = (contact: Contact) => {
-    setContactToEdit(contact)
-    setEditDrawerVisible(true)
-  }
-
-  const handleEditClose = () => {
-    setEditDrawerVisible(false)
-    setContactToEdit(null)
-  }
-
-  const handleContactUpdate = () => {
-    queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
-    handleEditClose()
-  }
-
-  // Refresh the list (and total count) after a contact is created from the "Add" drawer.
-  const handleContactCreate = () => {
+  const invalidateAfterContactChange = () => {
     queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
     queryClient.invalidateQueries({ queryKey: ['total-contacts', workspaceId] })
+    queryClient.invalidateQueries({ queryKey: ['list-stats', workspaceId] })
   }
 
-  // Bulk action handlers — always snapshot the selection at call time so a
-  // mid-operation selection change (e.g. an optimistic cache update) can't
-  // shrink the working set.
-  const handleBulkDelete = async () => {
-    const emailsToUse = [...selectedEmails]
+  const handleBulkDelete = async (forgetOptOuts: boolean) => {
+    const emails = [...selectedEmails]
     setBulkActionLabel(t`Delete contacts`)
     setShowProgressModal(true)
-    await bulk.run(emailsToUse, async (email) => {
-      await contactsApi.delete({ workspace_id: workspaceId, email })
+    await bulk.run(emails, async (email) => {
+      await contactsApi.delete({ workspace_id: workspaceId, email, forget_opt_outs: forgetOptOuts })
     })
-    queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
-    queryClient.invalidateQueries({ queryKey: ['total-contacts', workspaceId] })
+    invalidateAfterContactChange()
   }
 
   const handleBulkAddToList = async (listId: string) => {
-    const emailsToUse = [...selectedEmails]
+    const emails = [...selectedEmails]
     setBulkActionLabel(t`Add to list`)
     setShowProgressModal(true)
-    await bulk.runBatch(emailsToUse, async (emails) => {
+    await bulk.runBatch(emails, async (batch) => {
       const response = await contactsApi.batchImport({
         workspace_id: workspaceId,
-        contacts: emails.map((email) => ({ email })),
+        contacts: batch.map((email) => ({ email })),
         subscribe_to_lists: [listId]
       })
       if (response.error) {
-        return emails.map((email) => ({ email, success: false, error: response.error }))
+        return batch.map((email) => ({ email, success: false, error: response.error }))
       }
-      const resultMap = new Map<string, BulkActionResult>()
+      const results = new Map<string, BulkActionResult>()
       for (const op of response.operations || []) {
         if (!op.email) continue
-        resultMap.set(op.email, {
+        results.set(op.email, {
           email: op.email,
           success: op.action === 'create' || op.action === 'update',
           error: op.action === 'error' ? op.error : undefined
         })
       }
-      // If the server omits an email from operations[], treat it as a failure
-      // rather than an assumed success — prevents silent data loss if the
-      // backend truncates or drops rows.
-      return emails.map(
-        (email) =>
-          resultMap.get(email) || {
-            email,
-            success: false,
-            error: 'Not acknowledged by server'
-          }
-      )
+      // An email the server left out of operations[] is a failure, not an assumed success.
+      return batch.map((email) => results.get(email) || { email, success: false, error: 'Not acknowledged by server' })
     })
-    queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
+    invalidateAfterContactChange()
     queryClient.invalidateQueries({ queryKey: ['lists', workspaceId] })
-    queryClient.invalidateQueries({ queryKey: ['total-contacts', workspaceId] })
   }
 
   const handleBulkRemoveFromList = async (listId: string) => {
-    const emailsToUse = [...selectedEmails]
+    const emails = [...selectedEmails]
     setBulkActionLabel(t`Remove from list`)
     setShowProgressModal(true)
-    await bulk.run(emailsToUse, async (email) => {
+    await bulk.run(emails, async (email) => {
       try {
-        await contactListApi.removeContact({
-          workspace_id: workspaceId,
-          email,
-          list_id: listId
-        })
+        await contactListApi.removeContact({ workspace_id: workspaceId, email, list_id: listId })
       } catch (err) {
-        const msg = err instanceof Error ? err.message : ''
-        if (msg.includes('contact list not found')) {
+        if (err instanceof Error && err.message.includes('contact list not found')) {
           throw new SkippedAction('Not in list')
         }
         throw err
       }
     })
-    queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
+    invalidateAfterContactChange()
   }
 
   const handleBulkUnsubscribe = async (listId: string) => {
-    const emailsToUse = [...selectedEmails]
+    const emails = [...selectedEmails]
     setBulkActionLabel(t`Unsubscribe from list`)
     setShowProgressModal(true)
-    await bulk.run(emailsToUse, async (email) => {
+    await bulk.run(emails, async (email) => {
       const response = await contactListApi.updateStatus({
         workspace_id: workspaceId,
         email,
         list_id: listId,
         status: 'unsubscribed'
       })
-      // Backend silently no-ops when the contact is not in the list. Surface
-      // this to the user as "Skipped" rather than misleading "Success".
-      if (response.found === false) {
-        throw new SkippedAction('Not in list')
-      }
+      // The server does nothing when the contact is not in the list: « Skipped », not « Success ».
+      if (response.found === false) throw new SkippedAction('Not in list')
     })
-    queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
+    invalidateAfterContactChange()
+  }
+
+  // The bar goes with the selection: focus goes back to the search box rather than to the page.
+  const clearSelection = () => {
+    setSelectedEmails([])
+    window.setTimeout(() => document.getElementById(CONTACTS_SEARCH_ID)?.focus(), 0)
   }
 
   const handleProgressModalClose = () => {
-    // Defensive: today the modal is non-closable while running, so this path
-    // is unreachable mid-run. But if those guards are ever relaxed, make sure
-    // we don't orphan the loop — cancel first, then the next iteration of the
-    // loop will observe `cancelledRef` and exit; the finally block will
-    // release `busyRef` and reset will succeed on a later close.
-    if (bulk.running) {
-      bulk.cancel()
-    }
+    if (bulk.running) bulk.cancel()
     setShowProgressModal(false)
-    setSelectedEmails([])
+    clearSelection()
     bulk.reset()
   }
 
-  const filterFields: FilterField[] = React.useMemo(() => [
-    { key: 'email', label: t`Email`, type: 'string' as const },
-    { key: 'external_id', label: t`External ID`, type: 'string' as const },
-    { key: 'first_name', label: t`First Name`, type: 'string' as const },
-    { key: 'last_name', label: t`Last Name`, type: 'string' as const },
-    { key: 'full_name', label: t`Full Name`, type: 'string' as const },
-    { key: 'phone', label: t`Phone`, type: 'string' as const },
-    { key: 'language', label: t`Language`, type: 'string' as const, options: Languages },
-    { key: 'country', label: t`Country`, type: 'string' as const, options: CountriesFormOptions },
-    {
-      key: 'list_id',
-      label: t`List`,
-      type: 'string' as const,
-      options:
-        listsData?.lists?.map((list: { id: string; name: string }) => ({
-          value: list.id,
-          label: list.name
-        })) || []
-    },
-    {
-      key: 'contact_list_status',
-      label: t`List Status`,
-      type: 'string' as const,
-      options: [
-        { value: 'active', label: t`Active` },
-        { value: 'pending', label: t`Pending` },
-        { value: 'unsubscribed', label: t`Unsubscribed` },
-        { value: 'bounced', label: t`Bounced` },
-        { value: 'complained', label: t`Complained` }
-      ]
-    }
-  ], [listsData?.lists, t])
-
-  // Load saved state from localStorage on mount
+  // ---- The contact sheet: opening adds a history entry, so browser Back closes it.
+  const sheetOpenedHere = React.useRef(false)
   React.useEffect(() => {
-    const savedState = localStorage.getItem(STORAGE_KEY)
-    if (savedState) {
-      const parsedState = JSON.parse(savedState)
-      // Merge with defaults to ensure all fields exist
-      setVisibleColumns({
-        ...DEFAULT_VISIBLE_COLUMNS,
-        ...parsedState
-      })
+    // Closed by Back, or by any other way: the next close no longer owns a history entry.
+    if (!search.contact) sheetOpenedHere.current = false
+  }, [search.contact])
+  const openContact = (email: string) => {
+    // A search still waiting for its timer goes into the URL with the sheet, not after it.
+    const typed = searchInput.trim() || undefined
+    if (typed !== sentSearch.current) {
+      window.clearTimeout(searchTimer.current)
+      commitSearch(typed)
+      // The browser history queues its changes until the next microtask and merges a replace and a
+      // push of the same tick into one push: the replace is written first, or the entry under the
+      // sheet would keep the old search.
+      router.history.flush()
     }
-  }, [])
-
-  const handleColumnVisibilityChange = (key: string, visible: boolean) => {
-    setVisibleColumns((prev) => {
-      const newState = { ...prev, [key]: visible }
-      // Save to localStorage
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(newState))
-      return newState
-    })
+    sheetOpenedHere.current = true
+    go((prev) => ({ ...prev, contact: email }))
   }
+  const closeContact = () => {
+    if (sheetOpenedHere.current) {
+      sheetOpenedHere.current = false
+      window.history.back()
+      return
+    }
+    go((prev) => ({ ...prev, contact: undefined }), true)
+  }
+  // The rows J loaded while the sheet was open (its own entry's limit) are kept when Back closes it
+  // onto the entry before: the same filters get that limit again. A filter changed on closing
+  // starts over, as it does without a sheet.
+  const sheetRows = React.useRef<{ filters: string; limit: number } | null>(null)
+  React.useEffect(() => {
+    const limit = search.limit ?? CONTACTS_PAGE_SIZE
+    if (search.contact) {
+      sheetRows.current = { filters: filtersKey, limit }
+      return
+    }
+    const kept = sheetRows.current
+    sheetRows.current = null
+    if (kept && kept.filters === filtersKey && kept.limit > limit) {
+      go((prev) => ({ ...prev, limit: kept.limit }), true)
+    }
+  }, [search.contact, search.limit, filtersKey, go])
 
-  const allColumns: { key: string; title: string }[] = [
-    { key: 'lists', title: t`Lists` },
-    { key: 'segments', title: t`Segments` },
-    { key: 'first_name', title: t`First Name` },
-    { key: 'last_name', title: t`Last Name` },
-    { key: 'full_name', title: t`Full Name` },
-    { key: 'phone', title: t`Phone` },
-    { key: 'country', title: t`Country` },
-    { key: 'language', title: t`Language` },
-    { key: 'timezone', title: t`Timezone` },
-    { key: 'address', title: t`Address` },
-    { key: 'job_title', title: t`Job Title` },
-    { key: 'created_at', title: t`Created At` },
-    { key: 'custom_string_1', title: getCustomFieldLabel('custom_string_1', currentWorkspace) },
-    { key: 'custom_string_2', title: getCustomFieldLabel('custom_string_2', currentWorkspace) },
-    { key: 'custom_string_3', title: getCustomFieldLabel('custom_string_3', currentWorkspace) },
-    { key: 'custom_string_4', title: getCustomFieldLabel('custom_string_4', currentWorkspace) },
-    { key: 'custom_string_5', title: getCustomFieldLabel('custom_string_5', currentWorkspace) },
-    { key: 'custom_number_1', title: getCustomFieldLabel('custom_number_1', currentWorkspace) },
-    { key: 'custom_number_2', title: getCustomFieldLabel('custom_number_2', currentWorkspace) },
-    { key: 'custom_number_3', title: getCustomFieldLabel('custom_number_3', currentWorkspace) },
-    { key: 'custom_number_4', title: getCustomFieldLabel('custom_number_4', currentWorkspace) },
-    { key: 'custom_number_5', title: getCustomFieldLabel('custom_number_5', currentWorkspace) },
-    { key: 'custom_datetime_1', title: getCustomFieldLabel('custom_datetime_1', currentWorkspace) },
-    { key: 'custom_datetime_2', title: getCustomFieldLabel('custom_datetime_2', currentWorkspace) },
-    { key: 'custom_datetime_3', title: getCustomFieldLabel('custom_datetime_3', currentWorkspace) },
-    { key: 'custom_datetime_4', title: getCustomFieldLabel('custom_datetime_4', currentWorkspace) },
-    { key: 'custom_datetime_5', title: getCustomFieldLabel('custom_datetime_5', currentWorkspace) },
-    { key: 'custom_json_1', title: getCustomFieldLabel('custom_json_1', currentWorkspace) },
-    { key: 'custom_json_2', title: getCustomFieldLabel('custom_json_2', currentWorkspace) },
-    { key: 'custom_json_3', title: getCustomFieldLabel('custom_json_3', currentWorkspace) },
-    { key: 'custom_json_4', title: getCustomFieldLabel('custom_json_4', currentWorkspace) },
-    { key: 'custom_json_5', title: getCustomFieldLabel('custom_json_5', currentWorkspace) }
-  ]
-
-  const activeFilters = React.useMemo(() => {
-    return Object.entries(search)
-      .filter(
-        ([key, value]) =>
-          key !== 'segments' && // Exclude segments as they are shown separately
-          key !== 'limit' && // Exclude limit as it's a pagination param
-          filterFields.some((field) => field.key === key) &&
-          value !== undefined &&
-          value !== ''
+  // ---- Row edit and delete
+  const [contactToEdit, setContactToEdit] = React.useState<Contact | null>(null)
+  // Deleted contacts and when the delete started. During a load more, the table shows the rows the
+  // previous page size kept (placeholder data), which the cache update below cannot reach, so the
+  // rows are filtered here too, until a fetch that started after the delete answers.
+  const [deletedAt, setDeletedAt] = React.useState<ReadonlyMap<string, number>>(new Map())
+  const deleteMutation = useMutation({
+    mutationFn: ({ email, forgetOptOuts }: { email: string; forgetOptOuts: boolean }) =>
+      contactsApi.delete({ workspace_id: workspaceId, email, forget_opt_outs: forgetOptOuts }),
+    onMutate: async ({ email }) => {
+      setDeletedAt((prev) => new Map(prev).set(email, Date.now()))
+      // Every page size of every view, since the table may show any of them next
+      const tables = { queryKey: ['contacts', workspaceId] }
+      await queryClient.cancelQueries(tables)
+      const previous = queryClient.getQueriesData<ContactsTableData>(tables)
+      queryClient.setQueriesData<ContactsTableData>(tables, (old) =>
+        old?.contacts ? { ...old, contacts: old.contacts.filter((c) => c.email !== email) } : old
       )
-      .map(([key, value]) => {
-        const field = filterFields.find((f) => f.key === key)
-        return {
-          field: key,
-          value: value as string | number | boolean | Date,
-          label: field?.label || key
-        }
-      })
-  }, [search, filterFields])
-
-  const pageSize = 10
-  const API_MAX_LIMIT = 100
-
-  const MAX_CONTACTS = 10000
-
-  const { data, isLoading, isFetching } = useQuery({
-    queryKey: ['contacts', workspaceId, search],
-    queryFn: async ({ signal }) => {
-      const targetCount = Math.min(search.limit || pageSize, MAX_CONTACTS)
-      const allContacts: Contact[] = []
-      let cursor: string | undefined = undefined
-
-      // Fetch pages until we reach the target count or run out of data
-      while (allContacts.length < targetCount) {
-        if (signal?.aborted) break
-        const batchSize = Math.min(API_MAX_LIMIT, targetCount - allContacts.length)
-        const response = await contactsApi.list({
-          workspace_id: workspaceId,
-          cursor,
-          limit: batchSize,
-          email: search.email,
-          external_id: search.external_id,
-          first_name: search.first_name,
-          last_name: search.last_name,
-          full_name: search.full_name,
-          phone: search.phone,
-          country: search.country,
-          language: search.language,
-          list_id: search.list_id,
-          contact_list_status: search.contact_list_status,
-          segments: search.segments,
-          with_contact_lists: true
-        })
-        allContacts.push(...(response.contacts || []))
-        cursor = response.next_cursor
-        if (!cursor) break
-      }
-
-      return { contacts: allContacts, next_cursor: cursor }
+      return { previous }
     },
-    staleTime: 5000,
-    refetchOnMount: true,
-    refetchOnWindowFocus: false,
-    placeholderData: keepPreviousData
+    onSuccess: (_data, { email }) => {
+      message.success(t`Contact deleted successfully`)
+      // The selection must not keep a deleted contact: the count would lie and a bulk add-to-list
+      // (an upsert) would bring it back.
+      setSelectedEmails((prev) => prev.filter((selected) => selected !== email))
+      if (search.contact === email) {
+        sheetOpenedHere.current = false
+        go((prev) => ({ ...prev, contact: undefined }), true)
+      }
+    },
+    onError: (error: Error, { email }, context) => {
+      setDeletedAt((prev) => {
+        const next = new Map(prev)
+        next.delete(email)
+        return next
+      })
+      for (const [key, data] of context?.previous ?? []) queryClient.setQueryData(key, data)
+      message.error(error?.message || t`Failed to delete contact`)
+    },
+    onSettled: invalidateAfterContactChange
   })
 
-  const handleRefresh = () => {
+  // Once the table's data is newer than a delete (the optimistic update stamps it, and so does any
+  // later read), that data no longer holds the row: forget the delete, so that a contact created
+  // again with that email shows during the next load more.
+  React.useEffect(() => {
+    if (table.isPlaceholderData) return
+    const answered = [...deletedAt].filter(([, at]) => table.dataUpdatedAt > at).map(([email]) => email)
+    if (answered.length === 0) return
+    setDeletedAt((prev) => {
+      const next = new Map(prev)
+      for (const email of answered) next.delete(email)
+      return next
+    })
+  }, [deletedAt, table.isPlaceholderData, table.dataUpdatedAt])
+
+  // ---- Lists and segments created or edited from the rail and the list header
+  const [listDrawer, setListDrawer] = React.useState<'create' | 'edit' | null>(null)
+  // Open with the conditions it starts with: none from the rail, the table's filters from
+  // « Advanced conditions: create a segment ».
+  const [segmentDrawer, setSegmentDrawer] = React.useState<{ tree?: TreeNode } | null>(null)
+  const [exportOpen, setExportOpen] = React.useState(false)
+
+  const handleViewDeleted = () => {
     queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
-    queryClient.invalidateQueries({ queryKey: ['lists', workspaceId] })
-    queryClient.invalidateQueries({ queryKey: ['total-contacts', workspaceId] })
+    go(
+      (prev) => ({
+        ...prev,
+        list_id: undefined,
+        segment_id: undefined,
+        contact_list_status: undefined,
+        segments: undefined,
+        contact: undefined,
+        limit: undefined
+      }),
+      true,
+      true
+    )
   }
 
-  if (!currentWorkspace) {
-    return <div>{t`Loading...`}</div>
+  const handleRefresh = () => {
+    for (const key of ['contacts', 'lists', 'lists-with-counts', 'total-contacts', 'segments', 'list-stats']) {
+      queryClient.invalidateQueries({ queryKey: [key, workspaceId] })
+    }
   }
 
-  const columns: ColumnsType<Contact> = [
-    {
-      title: t`Email`,
-      dataIndex: 'email',
-      key: 'email',
-      fixed: 'left' as const,
-      onHeaderCell: () => ({ className: 'contacts-fixed-col' }),
-      onCell: () => ({ className: 'contacts-fixed-col' })
-    },
-    {
-      title: t`Lists`,
-      key: 'lists',
-      render: (_: unknown, record: Contact) => (
-        <Space direction="vertical" size={2}>
-          {record.contact_lists.map(
-            (list: { list_id: string; status?: string; created_at?: string }) => {
-              let color = 'blue'
-              let icon = null
-              let statusText = ''
+  const filterFields = useContactFilterFields()
 
-              // Match status to color and icon
-              switch (list.status) {
-                case 'active':
-                  color = 'green'
-                  icon = <FontAwesomeIcon icon={faCircleCheck} style={{ marginRight: '4px' }} />
-                  statusText = t`Active subscriber`
-                  break
-                case 'pending':
-                  color = 'blue'
-                  icon = <FontAwesomeIcon icon={faHourglass} style={{ marginRight: '4px' }} />
-                  statusText = t`Pending confirmation`
-                  break
-                case 'unsubscribed':
-                  color = 'gray'
-                  icon = <FontAwesomeIcon icon={faBan} style={{ marginRight: '4px' }} />
-                  statusText = t`Unsubscribed from list`
-                  break
-                case 'bounced':
-                  color = 'orange'
-                  icon = (
-                    <FontAwesomeIcon icon={faTriangleExclamation} style={{ marginRight: '4px' }} />
-                  )
-                  statusText = t`Email bounced`
-                  break
-                case 'complained':
-                  color = 'red'
-                  icon = <FontAwesomeIcon icon={faFaceFrown} style={{ marginRight: '4px' }} />
-                  statusText = t`Marked as spam`
-                  break
-                default:
-                  color = 'blue'
-                  statusText = t`Status unknown`
-                  break
-              }
+  if (!workspace) return <div>{t`Loading...`}</div>
 
-              // Find list name from listsData
-              const listData = listsData?.lists?.find((l) => l.id === list.list_id)
-              const listName = listData?.name || list.list_id
+  if (permissionsLoading) {
+    return (
+      <div data-contacts-loading className="px-5 pt-4">
+        <Skeleton active paragraph={{ rows: 6 }} />
+      </div>
+    )
+  }
 
-              // Format creation date if available using workspace timezone
-              const creationDate = list.created_at
-                ? dayjs(list.created_at).tz(workspaceTimezone).format('LL - HH:mm')
-                : t`Unknown date`
+  if (!canReadContacts && !canReadLists) {
+    return <div className="px-5 pt-6 text-sm text-ink-3">{t`You don't have access to contacts`}</div>
+  }
 
-              const tooltipTitle = (
-                <>
-                  <div>
-                    <strong>{statusText}</strong>
-                  </div>
-                  <div>{t`Subscribed on:`} {creationDate}</div>
-                  <div>
-                    <small>{t`Timezone:`} {workspaceTimezone}</small>
-                  </div>
-                </>
-              )
+  const rows = (table.data?.contacts ?? []).filter((c) => {
+    const at = deletedAt.get(c.email)
+    return at === undefined || (!table.isPlaceholderData && table.dataUpdatedAt > at)
+  })
+  const hasMore = !!table.data?.next_cursor
+  const rowFilters = hasRowFilters(tableSearch)
+  const filtered = rowFilters || (view.kind === 'list' && !!tableSearch.contact_list_status)
+  const atMax = rows.length >= MAX_CONTACT_ROWS
+  const exactTotal = exactViewTotal({
+    view,
+    hasFilters: rowFilters,
+    contactsCount: totalQuery.data?.total_contacts,
+    listStats: listStats.data?.stats,
+    status: tableSearch.contact_list_status,
+    segmentCount: segment?.users_count
+  })
+  // The view's own size next to the title, whatever the search, the filters or the status tab:
+  // the workspace's contacts, the list's statuses summed, the segment's members.
+  const viewTotal =
+    view.kind === 'list'
+      ? listStats.data
+        ? LIST_STATUSES.reduce((sum, key) => sum + listStats.data.stats[LIST_STAT_KEYS[key]], 0)
+        : undefined
+      : view.kind === 'segment'
+        ? segment?.users_count
+        : totalQuery.data?.total_contacts
 
-              return (
-                <Tooltip key={list.list_id} title={tooltipTitle}>
-                  <Tag bordered={false} color={color} style={{ marginBottom: '2px' }}>
-                    {icon}
-                    {listName}
-                  </Tag>
-                </Tooltip>
-              )
-            }
-          )}
-        </Space>
-      ),
-      hidden: !visibleColumns.lists
-    },
-    {
-      title: t`Segments`,
-      key: 'segments',
-      render: (_: unknown, record: Contact) => (
-        <Space direction="vertical" size={2}>
-          {record.contact_segments?.map(
-            (segment: {
-              segment_id: string
-              version?: number
-              matched_at?: string
-              computed_at?: string
-            }) => {
-              // Find segment data from segmentsData to get the name and color
-              const segmentData = segmentsData?.segments?.find((s) => s.id === segment.segment_id)
-              const segmentName = segmentData?.name || segment.segment_id
-              const segmentColor = segmentData?.color || '#1890ff'
+  // With every row loaded, the rows are the count. While more remain: « 10 of 1,288 contacts » when
+  // the total is known and above the rows (a segment's count can lag), else « 50+ contacts ».
+  const shown = rows.length
+  const shownCount = int(shown)
+  const selectedCount = selectedEmails.length
+  const footerCount = !hasMore
+    ? plural(shown, { one: '# contact', other: '# contacts' })
+    : exactTotal !== undefined && exactTotal > shown
+      ? plural(exactTotal, { one: `${shownCount} of # contact`, other: `${shownCount} of # contacts` })
+      : plural(shown, { one: '#+ contact', other: '#+ contacts' })
+  const viewName =
+    view.kind === 'list'
+      ? (list?.name ?? view.listId)
+      : view.kind === 'segment'
+        ? (segment?.name ?? view.segmentId)
+        : t`All contacts`
 
-              // Format matched date if available using workspace timezone
-              const matchedDate = segment.matched_at
-                ? dayjs(segment.matched_at).tz(workspaceTimezone).format('LL - HH:mm')
-                : t`Unknown date`
+  const clearFilters = () => go((prev) => ({ ...prev, ...ROW_FILTER_RESET, limit: undefined }), true)
 
-              const tooltipTitle = (
-                <>
-                  <div>
-                    <strong>{segmentName}</strong>
-                  </div>
-                  <div>{t`Matched on:`} {matchedDate}</div>
-                  {segment.version && <div>{t`Version:`} {segment.version}</div>}
-                  <div>
-                    <small>{t`Timezone:`} {workspaceTimezone}</small>
-                  </div>
-                </>
-              )
-
-              return (
-                <Tooltip key={segment.segment_id} title={tooltipTitle}>
-                  <Tag bordered={false} color={segmentColor} style={{ marginBottom: '2px' }}>
-                    {segmentName}
-                  </Tag>
-                </Tooltip>
-              )
-            }
-          ) || []}
-        </Space>
-      ),
-      hidden: !visibleColumns.segments
-    },
-    {
-      title: t`First Name`,
-      dataIndex: 'first_name',
-      key: 'first_name',
-      render: (_: unknown, record: Contact) => record.first_name || '-',
-      hidden: !visibleColumns.first_name
-    },
-    {
-      title: t`Last Name`,
-      dataIndex: 'last_name',
-      key: 'last_name',
-      render: (_: unknown, record: Contact) => record.last_name || '-',
-      hidden: !visibleColumns.last_name
-    },
-    {
-      title: t`Full Name`,
-      dataIndex: 'full_name',
-      key: 'full_name',
-      render: (_: unknown, record: Contact) => record.full_name || '-',
-      hidden: !visibleColumns.full_name
-    },
-    {
-      title: t`Phone`,
-      dataIndex: 'phone',
-      key: 'phone',
-      hidden: !visibleColumns.phone
-    },
-    {
-      title: t`Country`,
-      dataIndex: 'country',
-      key: 'country',
-      hidden: !visibleColumns.country
-    },
-    {
-      title: t`Language`,
-      dataIndex: 'language',
-      key: 'language',
-      hidden: !visibleColumns.language
-    },
-    {
-      title: t`Timezone`,
-      dataIndex: 'timezone',
-      key: 'timezone',
-      hidden: !visibleColumns.timezone
-    },
-    {
-      title: t`Address`,
-      key: 'address',
-      render: (_: unknown, record: Contact) => {
-        const parts = [
-          record.address_line_1,
-          record.address_line_2,
-          record.state,
-          record.postcode
-        ].filter(Boolean)
-        return parts.join(', ')
-      },
-      hidden: !visibleColumns.address
-    },
-    {
-      title: t`Job Title`,
-      dataIndex: 'job_title',
-      key: 'job_title',
-      hidden: !visibleColumns.job_title
-    },
-    {
-      title: t`Created At`,
-      dataIndex: 'created_at',
-      key: 'created_at',
-      render: (_: unknown, record: Contact) =>
-        record.created_at
-          ? dayjs(record.created_at).tz(workspaceTimezone).format('LL - HH:mm')
-          : '-',
-      hidden: !visibleColumns.created_at
-    },
-    {
-      title: getCustomFieldLabel('custom_string_1', currentWorkspace),
-      dataIndex: 'custom_string_1',
-      key: 'custom_string_1',
-      hidden: !visibleColumns.custom_string_1
-    },
-    {
-      title: getCustomFieldLabel('custom_string_2', currentWorkspace),
-      dataIndex: 'custom_string_2',
-      key: 'custom_string_2',
-      hidden: !visibleColumns.custom_string_2
-    },
-    {
-      title: getCustomFieldLabel('custom_string_3', currentWorkspace),
-      dataIndex: 'custom_string_3',
-      key: 'custom_string_3',
-      hidden: !visibleColumns.custom_string_3
-    },
-    {
-      title: getCustomFieldLabel('custom_string_4', currentWorkspace),
-      dataIndex: 'custom_string_4',
-      key: 'custom_string_4',
-      hidden: !visibleColumns.custom_string_4
-    },
-    {
-      title: getCustomFieldLabel('custom_string_5', currentWorkspace),
-      dataIndex: 'custom_string_5',
-      key: 'custom_string_5',
-      hidden: !visibleColumns.custom_string_5
-    },
-    {
-      title: getCustomFieldLabel('custom_number_1', currentWorkspace),
-      dataIndex: 'custom_number_1',
-      key: 'custom_number_1',
-      hidden: !visibleColumns.custom_number_1
-    },
-    {
-      title: getCustomFieldLabel('custom_number_2', currentWorkspace),
-      dataIndex: 'custom_number_2',
-      key: 'custom_number_2',
-      hidden: !visibleColumns.custom_number_2
-    },
-    {
-      title: getCustomFieldLabel('custom_number_3', currentWorkspace),
-      dataIndex: 'custom_number_3',
-      key: 'custom_number_3',
-      hidden: !visibleColumns.custom_number_3
-    },
-    {
-      title: getCustomFieldLabel('custom_number_4', currentWorkspace),
-      dataIndex: 'custom_number_4',
-      key: 'custom_number_4',
-      hidden: !visibleColumns.custom_number_4
-    },
-    {
-      title: getCustomFieldLabel('custom_number_5', currentWorkspace),
-      dataIndex: 'custom_number_5',
-      key: 'custom_number_5',
-      hidden: !visibleColumns.custom_number_5
-    },
-    {
-      title: getCustomFieldLabel('custom_datetime_1', currentWorkspace),
-      dataIndex: 'custom_datetime_1',
-      key: 'custom_datetime_1',
-      render: (_: unknown, record: Contact) =>
-        record.custom_datetime_1 ? new Date(record.custom_datetime_1).toLocaleDateString() : '-',
-      hidden: !visibleColumns.custom_datetime_1
-    },
-    {
-      title: getCustomFieldLabel('custom_datetime_2', currentWorkspace),
-      dataIndex: 'custom_datetime_2',
-      key: 'custom_datetime_2',
-      render: (_: unknown, record: Contact) =>
-        record.custom_datetime_2 ? new Date(record.custom_datetime_2).toLocaleDateString() : '-',
-      hidden: !visibleColumns.custom_datetime_2
-    },
-    {
-      title: getCustomFieldLabel('custom_datetime_3', currentWorkspace),
-      dataIndex: 'custom_datetime_3',
-      key: 'custom_datetime_3',
-      render: (_: unknown, record: Contact) =>
-        record.custom_datetime_3 ? new Date(record.custom_datetime_3).toLocaleDateString() : '-',
-      hidden: !visibleColumns.custom_datetime_3
-    },
-    {
-      title: getCustomFieldLabel('custom_datetime_4', currentWorkspace),
-      dataIndex: 'custom_datetime_4',
-      key: 'custom_datetime_4',
-      render: (_: unknown, record: Contact) =>
-        record.custom_datetime_4 ? new Date(record.custom_datetime_4).toLocaleDateString() : '-',
-      hidden: !visibleColumns.custom_datetime_4
-    },
-    {
-      title: getCustomFieldLabel('custom_datetime_5', currentWorkspace),
-      dataIndex: 'custom_datetime_5',
-      key: 'custom_datetime_5',
-      render: (_: unknown, record: Contact) =>
-        record.custom_datetime_5 ? new Date(record.custom_datetime_5).toLocaleDateString() : '-',
-      hidden: !visibleColumns.custom_datetime_5
-    },
-    {
-      title: getCustomFieldLabel('custom_json_1', currentWorkspace),
-      dataIndex: 'custom_json_1',
-      key: 'custom_json_1',
-      render: (_: unknown, record: Contact) => (
-        <JsonViewer
-          json={record.custom_json_1}
-          title={getCustomFieldLabel('custom_json_1', currentWorkspace)}
-        />
-      ),
-      hidden: !visibleColumns.custom_json_1
-    },
-    {
-      title: getCustomFieldLabel('custom_json_2', currentWorkspace),
-      dataIndex: 'custom_json_2',
-      key: 'custom_json_2',
-      render: (_: unknown, record: Contact) => (
-        <JsonViewer
-          json={record.custom_json_2}
-          title={getCustomFieldLabel('custom_json_2', currentWorkspace)}
-        />
-      ),
-      hidden: !visibleColumns.custom_json_2
-    },
-    {
-      title: getCustomFieldLabel('custom_json_3', currentWorkspace),
-      dataIndex: 'custom_json_3',
-      key: 'custom_json_3',
-      render: (_: unknown, record: Contact) => (
-        <JsonViewer
-          json={record.custom_json_3}
-          title={getCustomFieldLabel('custom_json_3', currentWorkspace)}
-        />
-      ),
-      hidden: !visibleColumns.custom_json_3
-    },
-    {
-      title: getCustomFieldLabel('custom_json_4', currentWorkspace),
-      dataIndex: 'custom_json_4',
-      key: 'custom_json_4',
-      render: (_: unknown, record: Contact) => (
-        <JsonViewer
-          json={record.custom_json_4}
-          title={getCustomFieldLabel('custom_json_4', currentWorkspace)}
-        />
-      ),
-      hidden: !visibleColumns.custom_json_4
-    },
-    {
-      title: getCustomFieldLabel('custom_json_5', currentWorkspace),
-      dataIndex: 'custom_json_5',
-      key: 'custom_json_5',
-      render: (_: unknown, record: Contact) => (
-        <JsonViewer
-          json={record.custom_json_5}
-          title={getCustomFieldLabel('custom_json_5', currentWorkspace)}
-        />
-      ),
-      hidden: !visibleColumns.custom_json_5
-    },
-    {
-      title: (
-        <Space size="small">
-          <Tooltip title={t`Refresh`}>
+  const emptyText = (() => {
+    if (filtered) {
+      return (
+        <EmptyState text={t`No contacts match your filters`}>
+          <Button onClick={clearFilters}>{t`Clear filters`}</Button>
+        </EmptyState>
+      )
+    }
+    if (view.kind === 'list') {
+      return (
+        <EmptyState text={t`No contacts in this list yet`}>
+          {canWriteContacts && canWriteLists && list ? (
             <Button
-              type="text"
-              size="small"
-              icon={<FontAwesomeIcon icon={faRefresh} />}
-              onClick={handleRefresh}
-              className="opacity-70 hover:opacity-100"
-            />
-          </Tooltip>
-          <ContactColumnsSelector
-            columns={allColumns.map((col) => ({
-              ...col,
-              visible: visibleColumns[col.key]
-            }))}
-            onColumnVisibilityChange={handleColumnVisibilityChange}
-          />
-        </Space>
-      ),
-      key: 'actions',
-      width: 120,
-      fixed: 'right' as const,
-      align: 'right' as const,
-      onHeaderCell: () => ({ className: 'contacts-fixed-col' }),
-      onCell: () => ({ className: 'contacts-fixed-col' }),
-      render: (_: unknown, record: Contact) => {
-        const menuItems: MenuProps['items'] = [
-          {
-            key: 'edit',
-            label: t`Edit`,
-            disabled: !permissions?.contacts?.write,
-            onClick: () => handleEditClick(record)
-          },
-          {
-            key: 'delete',
-            label: t`Delete`,
-            disabled: !permissions?.contacts?.write,
-            onClick: () => handleDeleteClick(record.email)
-          }
-        ]
-
-        return (
-          <Space size="small">
-            <Dropdown menu={{ items: menuItems }} trigger={['click']}>
-              <Button type="text" icon={<FontAwesomeIcon icon={faEllipsisV} />} />
-            </Dropdown>
-            <ContactDetailsDrawer
-              workspace={currentWorkspace}
-              contactEmail={record.email}
-              lists={listsData?.lists || []}
-              segments={segmentsData?.segments || []}
-              key={record.email}
-              onContactUpdate={() => {
-                queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
-              }}
-              buttonProps={{
-                icon: <FontAwesomeIcon icon={faEye} />,
-                type: 'text'
-              }}
-            />
-          </Space>
-        )
-      }
+              onClick={() => openDrawerWithSelectedList(workspaceId, lists, list.id, true)}
+            >{t`Import to list`}</Button>
+          ) : null}
+        </EmptyState>
+      )
     }
-  ].filter((col) => !col.hidden)
-
-  const handleLoadMore = () => {
-    if (data?.next_cursor) {
-      navigate({
-        to: workspaceContactsRoute.to,
-        params: { workspaceId },
-        search: {
-          ...search,
-          limit: (search.limit || pageSize) + pageSize
-        }
-      })
+    if (view.kind === 'segment') {
+      return (
+        <EmptyState
+          text={segment?.status === 'building' ? t`Computing this segment…` : t`No contacts match this segment`}
+        />
+      )
     }
-  }
+    return (
+      <EmptyState text={t`No contacts yet`}>
+        {canWriteContacts ? (
+          <>
+            <Button onClick={() => openImportDrawer(workspaceId, lists, true)}>{t`Import`}</Button>
+            <ContactUpsertDrawer
+              workspace={workspace}
+              onSuccess={invalidateAfterContactChange}
+              buttonProps={{ buttonContent: t`New contact` }}
+            />
+          </>
+        ) : null}
+      </EmptyState>
+    )
+  })()
 
-  const contacts = data?.contacts || []
+  const tableArea = (() => {
+    if (!canReadContacts) {
+      return <div className="px-4 py-10 text-center text-sm text-ink-3">{t`You don't have access to contacts`}</div>
+    }
+    if (table.isError && !table.data) return <BlockError onRetry={() => table.refetch()} />
+    if (table.isLoading) {
+      return (
+        <div data-contacts-skeleton className="px-4 py-3">
+          <Skeleton active title={false} paragraph={{ rows: 10 }} />
+        </div>
+      )
+    }
+    return (
+      <ContactsTable
+        workspace={workspace}
+        view={view}
+        contacts={rows}
+        loading={table.isFetching && table.isPlaceholderData}
+        lists={lists}
+        segments={segments}
+        permissions={permissions}
+        visibleColumns={visibleColumns}
+        selectedEmails={selectedEmails}
+        onSelectionChange={setSelectedEmails}
+        onOpen={openContact}
+        onEdit={setContactToEdit}
+        // Confirmed in the row's popconfirm.
+        onDelete={(email, forgetOptOuts) => deleteMutation.mutate({ email, forgetOptOuts })}
+        emptyText={emptyText}
+      />
+    )
+  })()
 
-  // Show empty state when there's no data and no loading
-  const showEmptyState = !isLoading && !isFetching && contacts.length === 0
+  const gone = listGone || segmentGone
+
+  // The lists and segments as a rounded card beside the table.
+  const rail = (
+    <RailCard ariaLabel={t`Contacts`}>
+      <ContactsRail
+        workspaceId={workspaceId}
+        view={view}
+        permissions={permissions}
+        contactsCount={totalQuery.data?.total_contacts}
+        segments={segmentsQuery.data?.segments}
+        segmentsLoading={segmentsQuery.isLoading}
+        onSelect={selectView}
+        onCreateList={() => setListDrawer('create')}
+        onCreateSegment={() => setSegmentDrawer({})}
+      />
+    </RailCard>
+  )
 
   return (
-    <div className="p-6">
-      {/* Header with title and actions */}
-      <div className="flex justify-between items-center mb-6">
-        <div className="flex items-center gap-3">
-          <div className="text-2xl font-medium">{t`Contacts`}</div>
-          {totalContactsData?.total_contacts !== undefined && (
-            <Tag bordered={false} color="blue">
-              {numbro(totalContactsData.total_contacts).format({
-                thousandSeparated: true,
-                mantissa: 0
-              })}
-            </Tag>
-          )}
+    <div data-rail-content className="flex min-w-0 flex-col gap-3 px-5 pt-4 pb-6">
+      {gone ? (
+        <div className="flex items-start gap-3">
+          {rail}
+          <div className="flex flex-col items-start gap-2 py-6 text-sm text-ink-2">
+            <span>{listGone ? t`This list no longer exists` : t`This segment no longer exists`}</span>
+            <Button type="link" className="px-0" onClick={backToAll}>
+              {t`All contacts`}
+            </Button>
+          </div>
         </div>
-        <Space>
-          <Dropdown
-            menu={{
-              items: [
-                {
-                  key: 'import',
-                  label: t`Import`,
-                  icon: <UploadOutlined />,
-                  disabled: !permissions?.contacts?.write,
-                  onClick: () => openImportDrawer(workspaceId, listsData?.lists || [], true)
-                },
-                {
-                  key: 'export',
-                  label: t`Export`,
-                  icon: <DownloadOutlined />,
-                  onClick: () => setExportModalVisible(true)
-                }
-              ]
-            }}
-          >
-            <Button type="text">CSV</Button>
-          </Dropdown>
-          <Tooltip
-            title={
-              !permissions?.contacts?.write
-                ? t`You don't have write permission for contacts`
-                : undefined
-            }
-          >
-            <span>
-              <BulkUpdateDrawer
-                workspaceId={workspaceId}
-                lists={listsData?.lists || []}
-                buttonProps={{
-                  type: 'text',
-                  children: t`Bulk Update`,
-                  disabled: !permissions?.contacts?.write
-                }}
-              />
-            </span>
-          </Tooltip>
-          <Tooltip
-            title={
-              !permissions?.contacts?.write
-                ? t`You don't have write permission for contacts`
-                : undefined
-            }
-          >
-            <div>
-              <ContactUpsertDrawer
-                workspace={currentWorkspace}
-                onSuccess={handleContactCreate}
-                buttonProps={{
-                  buttonContent: (
-                    <>
-                      <PlusOutlined /> {t`Add`}
-                    </>
-                  ),
-                  disabled: !permissions?.contacts?.write
-                }}
-              />
+      ) : (
+        <>
+          <ContactsViewHeader
+            workspace={workspace}
+            view={view}
+            list={list}
+            segment={segment}
+            lists={lists}
+            permissions={permissions}
+            role={role}
+            total={viewTotal}
+            workspaceTotal={totalQuery.data?.total_contacts}
+            onExport={() => setExportOpen(true)}
+            onContactCreated={invalidateAfterContactChange}
+            onEditList={() => setListDrawer('edit')}
+            onViewDeleted={handleViewDeleted}
+          />
+          {list ? (
+            <ListHeader
+              workspace={workspace}
+              list={list}
+              permissions={permissions}
+              status={tableSearch.contact_list_status}
+              // A second click on the open status removes the filter: there are no « All » tabs.
+              onStatusChange={(status) =>
+                go((prev) => ({
+                  ...prev,
+                  contact_list_status: prev.contact_list_status === status ? undefined : status,
+                  contact: undefined,
+                  limit: undefined
+                }))
+              }
+            />
+          ) : null}
+          {segment ? (
+            <SegmentDefinedBy
+              workspaceId={workspaceId}
+              segment={segment}
+              lists={lists}
+              customFieldLabels={workspace.settings?.custom_field_labels ?? {}}
+            />
+          ) : null}
+
+          {/* Always rendered, so the selection count is announced as it changes. */}
+          <span className="sr-only" aria-live="polite">
+            {selectedCount > 0
+              ? plural(selectedCount, { one: '# contact selected', other: '# contacts selected' })
+              : ''}
+          </span>
+          <div className="flex items-start gap-3">
+            {rail}
+            <div className="flex min-w-0 flex-1 flex-col gap-3">
+              <Panel flush>
+                {canReadContacts && selectedEmails.length > 0 ? (
+                  <BulkActionsBar
+                    selectedCount={selectedCount}
+                    lists={lists}
+                    canWriteContacts={canWriteContacts}
+                    canWriteLists={canWriteLists}
+                    disabled={bulk.running}
+                    onAddToList={handleBulkAddToList}
+                    onRemoveFromList={handleBulkRemoveFromList}
+                    onUnsubscribeFromList={handleBulkUnsubscribe}
+                    onDelete={handleBulkDelete}
+                    onClear={clearSelection}
+                  />
+                ) : canReadContacts ? (
+                  <TableToolbar
+                    start={
+                      <>
+                        <TableToolbar.Search
+                          id={CONTACTS_SEARCH_ID}
+                          value={searchInput}
+                          onChange={setSearchInput}
+                          placeholder={t`Email, name or external ID`}
+                        />
+                        <ContactsFilters
+                          search={tableSearch}
+                          fields={filterFields}
+                          segments={segments}
+                          canCreateSegment={canWriteSegments}
+                          onApply={(key, value) => go((prev) => ({ ...prev, [key]: value, limit: undefined }))}
+                          onCreateSegment={() =>
+                            setSegmentDrawer({ tree: filtersToSegmentTree(tableSearch, filterFields) })
+                          }
+                          onRemove={(key) => go((prev) => ({ ...prev, [key]: undefined, limit: undefined }), true)}
+                          onClear={clearFilters}
+                        />
+                      </>
+                    }
+                    end={
+                      <>
+                        <ContactColumnsSelector columns={columnChoices} onColumnVisibilityChange={setColumnVisible} />
+                        <Tooltip title={t`Refresh`}>
+                          <Button
+                            type="text"
+                            aria-label={t`Refresh`}
+                            icon={<RefreshCw size={14} aria-hidden="true" />}
+                            onClick={handleRefresh}
+                          />
+                        </Tooltip>
+                      </>
+                    }
+                  />
+                ) : null}
+                {tableArea}
+              </Panel>
+
+              {canReadContacts && rows.length > 0 ? (
+                <div data-contacts-footer className="flex items-center justify-between gap-3 px-1">
+                  <span className="text-xs text-ink-3">{footerCount}</span>
+                  {atMax && hasMore ? (
+                    <span className="text-xs text-ink-3">
+                      {t`Showing the first ${int(MAX_CONTACT_ROWS)} contacts. Refine your filters to see more.`}
+                    </span>
+                  ) : hasMore ? (
+                    <Button
+                      size="small"
+                      loading={table.isFetching}
+                      onClick={() =>
+                        go((prev) => ({ ...prev, limit: (prev.limit ?? CONTACTS_PAGE_SIZE) + CONTACTS_PAGE_SIZE }), true)
+                      }
+                    >
+                      {t`Load ${CONTACTS_PAGE_SIZE} more`}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-          </Tooltip>
-        </Space>
-      </div>
-
-      {/* Filters */}
-      <div className="flex items-center gap-2 mb-4">
-        <div className="text-sm font-medium">{t`Filters:`}</div>
-        <Filter fields={filterFields} activeFilters={activeFilters} />
-      </div>
-
-      {/* Segments */}
-      <SegmentsFilter
-        workspaceId={workspaceId}
-        segments={segmentsData?.segments || []}
-        selectedSegmentIds={search.segments}
-        totalContacts={totalContactsData?.total_contacts}
-        onSegmentToggle={(segmentId: string) => {
-          const currentSegments = search.segments || []
-          const newSegments = currentSegments.includes(segmentId)
-            ? currentSegments.filter((id) => id !== segmentId)
-            : [...currentSegments, segmentId]
-
-          navigate({
-            to: workspaceContactsRoute.to,
-            params: { workspaceId },
-            search: {
-              ...search,
-              segments: newSegments.length > 0 ? newSegments : undefined,
-              limit: undefined // Reset pagination when filters change
-            }
-          })
-        }}
-      />
-
-      {/* Bulk actions bar — appears when rows are selected */}
-      <BulkActionsBar
-        selectedCount={selectedEmails.length}
-        lists={listsData?.lists || []}
-        canWriteContacts={!!permissions?.contacts?.write}
-        canWriteLists={!!permissions?.lists?.write}
-        disabled={bulk.running}
-        onAddToList={handleBulkAddToList}
-        onRemoveFromList={handleBulkRemoveFromList}
-        onUnsubscribeFromList={handleBulkUnsubscribe}
-        onDelete={handleBulkDelete}
-        onClear={() => setSelectedEmails([])}
-      />
-
-      {/* Contacts Table */}
-      <Table
-        columns={columns}
-        dataSource={contacts}
-        rowKey={(record) => record.email}
-        loading={isLoading}
-        pagination={false}
-        scroll={{ x: 'max-content' }}
-        style={{ minWidth: 800 }}
-        rowSelection={{
-          selectedRowKeys: selectedEmails,
-          onChange: (keys) => setSelectedEmails(keys as string[]),
-          getCheckboxProps: () => ({
-            disabled: !permissions?.contacts?.write
-          })
-        }}
-        onRow={(record) => ({
-          onClick: (e) => {
-            if (!permissions?.contacts?.write) return
-            const target = e.target as HTMLElement
-            // React synthetic events bubble through portals along the component
-            // tree, so clicks inside the row's dropdown menu or details drawer
-            // (rendered under document.body) land here too — their DOM target
-            // is outside the row, and such a click must not toggle selection.
-            if (!e.currentTarget.contains(target)) return
-            // Ignore clicks inside the selection column (checkbox handles itself)
-            // or the fixed-right actions column (dropdown + detail drawer).
-            if (
-              target.closest(
-                '.ant-table-selection-column, .ant-table-cell-fix-right'
-              )
-            )
-              return
-            setSelectedEmails((prev) =>
-              prev.includes(record.email)
-                ? prev.filter((email) => email !== record.email)
-                : [...prev, record.email]
-            )
-          },
-          style: permissions?.contacts?.write ? { cursor: 'pointer' } : undefined
-        })}
-        locale={{
-          emptyText: showEmptyState
-            ? t`No contacts found. Add some contacts to get started.`
-            : t`Loading...`
-        }}
-        className="border border-gray-200 rounded-md"
-      />
-
-      {data?.next_cursor && (
-        <div className="flex justify-center mt-4">
-          <Button onClick={handleLoadMore} loading={isLoading || isFetching}>
-            {t`Load More`}
-          </Button>
-        </div>
+          </div>
+        </>
       )}
 
-      <DeleteContactModal
-        visible={deleteModalVisible}
-        onCancel={handleDeleteCancel}
-        onConfirm={handleDeleteConfirm}
-        contactEmail={contactToDelete || ''}
-        loading={deleteContactMutation.isPending}
-        disabled={!permissions?.contacts?.write}
+      <ContactDetailsDrawer
+        workspace={workspace}
+        email={search.contact}
+        tableSearch={tableSearch}
+        tableEnabled={canReadContacts}
+        viewName={viewName}
+        exactTotal={exactTotal}
+        lists={lists}
+        segments={segments}
+        permissions={permissions}
+        onClose={closeContact}
+        onNavigate={(email) => go((prev) => ({ ...prev, contact: email }), true)}
+        onLoadMore={() =>
+          go((prev) => ({ ...prev, limit: (prev.limit ?? CONTACTS_PAGE_SIZE) + CONTACTS_PAGE_SIZE }), true)
+        }
+        // Confirmed in the sheet's bar: no second confirmation here.
+        onDelete={(email, forgetOptOuts) => deleteMutation.mutate({ email, forgetOptOuts })}
       />
 
-      {contactToEdit && (
+      {contactToEdit ? (
         <ContactUpsertDrawer
-          workspace={currentWorkspace}
+          workspace={workspace}
           contact={contactToEdit}
-          open={editDrawerVisible}
-          onClose={handleEditClose}
-          onContactUpdate={handleContactUpdate}
+          open
+          onClose={() => setContactToEdit(null)}
+          onContactUpdate={() => {
+            queryClient.invalidateQueries({ queryKey: ['contacts', workspaceId] })
+            setContactToEdit(null)
+          }}
         />
-      )}
+      ) : null}
 
-      <ExportContactsModal
-        visible={exportModalVisible}
-        onCancel={() => setExportModalVisible(false)}
-        workspaceId={workspaceId}
-        workspace={currentWorkspace}
-        filters={search}
-        segmentsData={segmentsData?.segments || []}
-        listsData={listsData?.lists || []}
-      />
+      {canWriteLists ? (
+        <CreateListDrawer
+          workspaceId={workspaceId}
+          list={listDrawer === 'edit' ? list : undefined}
+          canReadTemplates={!!permissions?.templates?.read}
+          open={listDrawer !== null}
+          onClose={() => setListDrawer(null)}
+          onCreated={(created) => selectView({ kind: 'list', listId: created.id })}
+        />
+      ) : null}
+
+      {segmentDrawer ? (
+        <DrawerSegment
+          initialTree={segmentDrawer.tree}
+          totalContacts={totalQuery.data?.total_contacts}
+          canReadTemplates={!!permissions?.templates?.read}
+          setDrawserVisible={(visible) => setSegmentDrawer(visible ? (segmentDrawer ?? {}) : null)}
+          onSuccess={() => queryClient.invalidateQueries({ queryKey: ['segments', workspaceId] })}
+        />
+      ) : null}
+
+      {canReadContacts ? (
+        <ExportContactsModal
+          visible={exportOpen}
+          onCancel={() => setExportOpen(false)}
+          workspaceId={workspaceId}
+          workspace={workspace}
+          filters={tableSearch}
+          segmentsData={segments}
+          listsData={lists}
+        />
+      ) : null}
 
       <BulkActionProgressModal
         open={showProgressModal}
@@ -1210,6 +832,15 @@ export function ContactsPage() {
         onCancel={bulk.cancel}
         onClose={handleProgressModalClose}
       />
+    </div>
+  )
+}
+
+function EmptyState({ text, children }: { text: string; children?: React.ReactNode }) {
+  return (
+    <div className="flex flex-col items-center gap-3 py-8">
+      <span className="text-sm text-ink-3">{text}</span>
+      {children ? <div className="flex items-center gap-2">{children}</div> : null}
     </div>
   )
 }

@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Notifuse/notifuse/pkg/crypto"
+	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
 	"github.com/asaskevich/govalidator"
 )
 
@@ -29,6 +32,15 @@ const (
 	PermissionResourceBlog           PermissionResource = "blog"
 	PermissionResourceAutomations    PermissionResource = "automations"
 	PermissionResourceLLM            PermissionResource = "llm"
+	PermissionResourceWebAnalytics   PermissionResource = "web_analytics"
+
+	PermissionResourceSegments             PermissionResource = "segments"
+	PermissionResourceWebhookSubscriptions PermissionResource = "webhook_subscriptions"
+	PermissionResourceWebhookEvents        PermissionResource = "webhook_events"
+
+	// Opt-in: granted explicitly, never implied by full access. See
+	// OptInPermissionResources.
+	PermissionResourceAuditLogs PermissionResource = "audit_logs"
 )
 
 // PermissionType defines the types of permissions (read/write)
@@ -39,18 +51,76 @@ const (
 	PermissionTypeWrite PermissionType = "write"
 )
 
-var FullPermissions = UserPermissions{
-	PermissionResourceContacts:       ResourcePermissions{Read: true, Write: true},
-	PermissionResourceLists:          ResourcePermissions{Read: true, Write: true},
-	PermissionResourceTemplates:      ResourcePermissions{Read: true, Write: true},
-	PermissionResourceBroadcasts:     ResourcePermissions{Read: true, Write: true},
-	PermissionResourceTransactional:  ResourcePermissions{Read: true, Write: true},
-	PermissionResourceWorkspace:      ResourcePermissions{Read: true, Write: true},
-	PermissionResourceMessageHistory: ResourcePermissions{Read: true, Write: true},
-	PermissionResourceBlog:           ResourcePermissions{Read: true, Write: true},
-	PermissionResourceAutomations:    ResourcePermissions{Read: true, Write: true},
-	PermissionResourceLLM:            ResourcePermissions{Read: true, Write: true},
+// AllPermissionResources is the canonical list of permission resources.
+// FullPermissions and UserPermissions.Validate both derive from it.
+var AllPermissionResources = []PermissionResource{
+	// Audience
+	PermissionResourceContacts,
+	PermissionResourceSegments,
+	PermissionResourceLists,
+	// Content
+	PermissionResourceTemplates,
+	PermissionResourceBlog,
+	// Sending
+	PermissionResourceBroadcasts,
+	PermissionResourceTransactional,
+	PermissionResourceAutomations,
+	// Reporting
+	PermissionResourceMessageHistory,
+	PermissionResourceWebAnalytics,
+	// Integrations
+	PermissionResourceWebhookSubscriptions,
+	PermissionResourceWebhookEvents,
+	PermissionResourceLLM,
+	// Workspace
+	PermissionResourceWorkspace,
 }
+
+// OptInPermissionResources are resources a member holds only when an owner
+// grants them on purpose. They are deliberately absent from
+// AllPermissionResources, because that list is what "full access" means:
+// NewFullPermissions builds it, grantsFullPermissions checks every entry of it,
+// the console's Full Access tag checks it and the telemetry rbac_custom flag is
+// derived from it — and every permission map stored before a resource was added
+// to it lacks that resource. Appending audit_logs there would have turned every
+// existing full-access member into a "restricted" one on upgrade: the RBAC
+// licence gate would refuse to re-save their permissions on an unlicensed
+// deployment, and rbac_custom would report true for every install. Reading the
+// audit log is also not something full access should imply — it is a grant an
+// owner makes per member or per API key.
+//
+// Validate accepts these keys and HasPermission enforces them like any other; a
+// map without the key denies, which is the right default for a log. Owners
+// bypass the map entirely, as they do for every resource.
+var OptInPermissionResources = []PermissionResource{
+	PermissionResourceAuditLogs,
+}
+
+// knownPermissionResources is the lookup set behind UserPermissions.Validate:
+// everything full access grants, plus the opt-in resources.
+var knownPermissionResources = func() map[PermissionResource]struct{} {
+	set := make(map[PermissionResource]struct{}, len(AllPermissionResources)+len(OptInPermissionResources))
+	for _, resource := range AllPermissionResources {
+		set[resource] = struct{}{}
+	}
+	for _, resource := range OptInPermissionResources {
+		set[resource] = struct{}{}
+	}
+	return set
+}()
+
+// NewFullPermissions returns a fresh map granting read and write on every resource.
+// Callers must never share FullPermissions by reference: it is a package-level map
+// and mutating it corrupts the global for the whole process.
+func NewFullPermissions() UserPermissions {
+	permissions := make(UserPermissions, len(AllPermissionResources))
+	for _, resource := range AllPermissionResources {
+		permissions[resource] = ResourcePermissions{Read: true, Write: true}
+	}
+	return permissions
+}
+
+var FullPermissions = NewFullPermissions()
 
 // ResourcePermissions defines read/write permissions for a specific resource
 type ResourcePermissions struct {
@@ -61,9 +131,22 @@ type ResourcePermissions struct {
 // UserPermissions maps resources to their permission settings
 type UserPermissions map[PermissionResource]ResourcePermissions
 
-// Value implements the driver.Valuer interface for database serialization
+// Validate rejects unknown resource keys. A nil or empty map is valid: it means
+// no permissions at all.
+func (up UserPermissions) Validate() error {
+	for resource := range up {
+		if _, ok := knownPermissionResources[resource]; !ok {
+			return fmt.Errorf("unknown permission resource: %s", resource)
+		}
+	}
+	return nil
+}
+
+// Value implements the driver.Valuer interface for database serialization.
+// Only a nil map becomes SQL NULL: an explicitly empty map persists as '{}' so
+// it stays visible to the permission backfills, which skip NULL rows.
 func (up UserPermissions) Value() (driver.Value, error) {
-	if len(up) == 0 {
+	if up == nil {
 		return nil, nil
 	}
 	return json.Marshal(up)
@@ -96,6 +179,8 @@ const (
 	IntegrationTypeSupabase  IntegrationType = "supabase"
 	IntegrationTypeLLM       IntegrationType = "llm"
 	IntegrationTypeFirecrawl IntegrationType = "firecrawl"
+	IntegrationTypeZapier    IntegrationType = "zapier"
+	IntegrationTypeTurnstile IntegrationType = "turnstile"
 )
 
 // Integrations is a slice of Integration with database serialization methods
@@ -134,8 +219,14 @@ type Integration struct {
 	SupabaseSettings  *SupabaseIntegrationSettings `json:"supabase_settings,omitempty"`
 	LLMProvider       *LLMProvider                 `json:"llm_provider,omitempty"`
 	FirecrawlSettings *FirecrawlSettings           `json:"firecrawl_settings,omitempty"`
-	CreatedAt         time.Time                    `json:"created_at"`
-	UpdatedAt         time.Time                    `json:"updated_at"`
+	ZapierSettings    *ZapierSettings              `json:"zapier_settings,omitempty"`
+	TurnstileSettings *TurnstileSettings           `json:"turnstile_settings,omitempty"`
+	// CredentialHints maps a credential to its last few characters, so an owner
+	// can tell which key is configured without the key being served. Computed by
+	// Redact at the API boundary and cleared by BeforeSave — never stored.
+	CredentialHints map[string]string `json:"credential_hints,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
 // Validate validates the integration
@@ -183,6 +274,24 @@ func (i *Integration) Validate(passphrase string) error {
 		if err := i.FirecrawlSettings.Validate(passphrase); err != nil {
 			return fmt.Errorf("invalid firecrawl settings: %w", err)
 		}
+	case IntegrationTypeZapier:
+		// Nothing a Zapier record holds is encrypted, so its Validate takes no passphrase.
+		// The nil check is what closes the create path to service-layer callers that never
+		// reach CreateIntegrationRequest.Validate: no create switch fills these settings, so
+		// a zapier record arriving that way carries none and is rejected here.
+		if i.ZapierSettings == nil {
+			return fmt.Errorf("zapier settings are required for zapier integration")
+		}
+		if err := i.ZapierSettings.Validate(); err != nil {
+			return fmt.Errorf("invalid zapier settings: %w", err)
+		}
+	case IntegrationTypeTurnstile:
+		if i.TurnstileSettings == nil {
+			return fmt.Errorf("turnstile settings are required for turnstile integration")
+		}
+		if err := i.TurnstileSettings.Validate(passphrase); err != nil {
+			return fmt.Errorf("invalid turnstile settings: %w", err)
+		}
 	default:
 		return fmt.Errorf("unsupported integration type: %s", i.Type)
 	}
@@ -192,6 +301,11 @@ func (i *Integration) Validate(passphrase string) error {
 
 // BeforeSave prepares an Integration for saving by encrypting secrets
 func (i *Integration) BeforeSave(secretkey string) error {
+	// Display-only, recomputed on every read. Persisting it would leave a stale
+	// hint behind after a rotation, and put a fragment of the secret in a column
+	// that is not meant to hold one.
+	i.CredentialHints = nil
+
 	// Encrypt based on integration type
 	switch i.Type {
 	case IntegrationTypeEmail:
@@ -214,6 +328,12 @@ func (i *Integration) BeforeSave(secretkey string) error {
 		if i.FirecrawlSettings != nil {
 			if err := i.FirecrawlSettings.EncryptSecretKeys(secretkey); err != nil {
 				return fmt.Errorf("failed to encrypt firecrawl secret keys: %w", err)
+			}
+		}
+	case IntegrationTypeTurnstile:
+		if i.TurnstileSettings != nil {
+			if err := i.TurnstileSettings.EncryptSecretKeys(secretkey); err != nil {
+				return fmt.Errorf("failed to encrypt turnstile secret keys: %w", err)
 			}
 		}
 	}
@@ -245,6 +365,12 @@ func (i *Integration) AfterLoad(secretkey string) error {
 		if i.FirecrawlSettings != nil {
 			if err := i.FirecrawlSettings.DecryptSecretKeys(secretkey); err != nil {
 				return fmt.Errorf("failed to decrypt firecrawl secret keys: %w", err)
+			}
+		}
+	case IntegrationTypeTurnstile:
+		if i.TurnstileSettings != nil {
+			if err := i.TurnstileSettings.DecryptSecretKeys(secretkey); err != nil {
+				return fmt.Errorf("failed to decrypt turnstile secret keys: %w", err)
 			}
 		}
 	}
@@ -362,16 +488,63 @@ type WorkspaceSettings struct {
 	MarketingEmailProviderID     string              `json:"marketing_email_provider_id,omitempty"`
 	EncryptedSecretKey           string              `json:"encrypted_secret_key,omitempty"`
 	EmailTrackingEnabled         bool                `json:"email_tracking_enabled"`
-	TemplateBlocks               []TemplateBlock     `json:"template_blocks,omitempty"`
-	CustomEndpointURL            *string             `json:"custom_endpoint_url,omitempty"`
-	CustomFieldLabels            map[string]string   `json:"custom_field_labels,omitempty"`
-	BlogEnabled                  bool                `json:"blog_enabled"`            // Enable blog feature at workspace level
-	BlogSettings                 *BlogSettings       `json:"blog_settings,omitempty"` // Blog styling and SEO settings
-	DefaultLanguage              string              `json:"default_language"`
-	Languages                    []string            `json:"languages"`
+	// EmailTracking splits the tracking switch into opens and clicks and says
+	// what an unknown consent means. nil on every workspace created before it
+	// existed: TrackingPolicy then reads EmailTrackingEnabled alone. After an
+	// update, EmailTrackingEnabled is always OpensEnabled || ClicksEnabled.
+	EmailTracking *EmailTrackingSettings `json:"email_tracking,omitempty"`
+	// TemplateBlocks live inside this settings blob rather than in their own table,
+	// which is why block CRUD emits no webhook events while template CRUD does:
+	// every webhook event in the product is produced by a row trigger writing to
+	// webhook_deliveries, and there are no block rows to trigger on. Adding them
+	// would mean inserting deliveries from the service layer — a second, parallel
+	// mechanism — so it is a deliberate initiative, not an oversight to patch.
+	TemplateBlocks    []TemplateBlock       `json:"template_blocks,omitempty"`
+	CustomEndpointURL *string               `json:"custom_endpoint_url,omitempty"`
+	CustomFieldLabels map[string]string     `json:"custom_field_labels,omitempty"`
+	BlogEnabled       bool                  `json:"blog_enabled"`            // Enable blog feature at workspace level
+	BlogSettings      *BlogSettings         `json:"blog_settings,omitempty"` // Blog styling and SEO settings
+	WebAnalytics      *WebAnalyticsSettings `json:"web_analytics,omitempty"` // Web analytics configuration
+	// AuditLogs is the per-workspace audit retention; nil means the deployment
+	// default. Written only through workspaces.setAuditLogSettings and preserved
+	// across a partial workspaces.update like the other owner-only settings.
+	AuditLogs *AuditLogSettings `json:"audit_logs,omitempty"`
+	// DataRetention is the workspace's retention policy and the change that waits, if any;
+	// nil means the deployment defaults. Written only through dataRetention.set and
+	// dataRetention.cancelPending, and preserved across a partial workspaces.update.
+	DataRetention   *DataRetentionSettings `json:"data_retention,omitempty"`
+	DefaultLanguage string                 `json:"default_language"`
+	Languages       []string               `json:"languages"`
+	// DKIMKeys are the keys Notifuse signs the workspace's SMTP emails with, one per
+	// domain. Written only by WorkspaceRepository.UpdateDKIMKeys: Update() keeps the
+	// stored ones whatever this field holds. Never opened by AfterLoad.
+	DKIMKeys []DKIMKey `json:"dkim_keys,omitempty"`
+
+	// MCP is the workspace's MCP switch; nil means enabled. Written only through
+	// workspaces.setMCPSettings: UpdateWorkspace never copies it from a body.
+	MCP *MCPSettings `json:"mcp,omitempty"`
+
+	// BotProtectionIntegrationID names the Cloudflare Turnstile integration that public
+	// sign-ups must pass; empty means they are not checked. Written only by
+	// WorkspaceRepository.SetBotProtection: UpdateWorkspace never copies it from a body, and
+	// Update keeps the stored value.
+	BotProtectionIntegrationID string `json:"bot_protection_integration_id,omitempty"`
 
 	// decoded secret key, not stored in the database
 	SecretKey string `json:"-"`
+
+	// omittedKeys names the settings an update body did not carry, so the service
+	// can tell "the caller said nothing" from "the caller sent the zero value" —
+	// every field above has a meaningful zero, and the difference is otherwise gone
+	// by the time UpdateWorkspace runs.
+	//
+	// Written only by UpdateWorkspaceRequest.UnmarshalJSON, so settings decoded
+	// anywhere else (a stored row, another endpoint) carry no record and are used
+	// whole, exactly as before.
+	omittedKeys map[string]struct{}
+	// emailTrackingNull records an update body that sent "email_tracking": null,
+	// which Validate refuses: it would drop the policy back to the fallback.
+	emailTrackingNull bool
 }
 
 // Validate validates workspace settings
@@ -408,6 +581,10 @@ func (ws *WorkspaceSettings) Validate(passphrase string) error {
 		}
 	}
 
+	if err := ws.validateEmailTracking(); err != nil {
+		return err
+	}
+
 	// FileManager is completely optional, but if any fields are set, validate them
 	if err := ws.FileManager.Validate(passphrase); err != nil {
 		return fmt.Errorf("invalid file manager settings: %w", err)
@@ -423,6 +600,9 @@ func (ws *WorkspaceSettings) Validate(passphrase string) error {
 		}
 		if templateBlock.Block == nil || templateBlock.Block.GetType() == "" {
 			return fmt.Errorf("template block at index %d: block kind is required", i)
+		}
+		if err := notifuse_mjml.ValidateDisplayConditionsInBlock(templateBlock.Block); err != nil {
+			return fmt.Errorf("template block at index %d: %w", i, err)
 		}
 	}
 
@@ -467,6 +647,10 @@ func (ws *WorkspaceSettings) Validate(passphrase string) error {
 		return fmt.Errorf("default language %s must be in the languages list", ws.DefaultLanguage)
 	}
 
+	if err := ws.WebAnalytics.Validate(); err != nil {
+		return fmt.Errorf("invalid web analytics settings: %w", err)
+	}
+
 	return nil
 }
 
@@ -477,15 +661,23 @@ func (ws *WorkspaceSettings) Validate(passphrase string) error {
 // Note: this falls back to the API endpoint. The blog/public-site origin uses a
 // different fallback (Custom Endpoint URL → Website URL); do not use this method
 // for blog URL composition.
+//
+// The Custom Endpoint URL is stored as typed, so trailing slashes are trimmed here, as
+// API_ENDPOINT's are at boot: every caller appends "/path", and "https://host//path"
+// is answered with a redirect - which a List-Unsubscribe URL must never return
+// (RFC 8058 section 3.1).
 func (ws *WorkspaceSettings) ResolveEndpoint(apiEndpoint string) string {
 	if ws.CustomEndpointURL != nil && *ws.CustomEndpointURL != "" {
-		return *ws.CustomEndpointURL
+		return strings.TrimRight(*ws.CustomEndpointURL, "/")
 	}
 	return apiEndpoint
 }
 
 // Value implements the driver.Valuer interface for database serialization
 func (b WorkspaceSettings) Value() (driver.Value, error) {
+	// Response-only fields: a client that sends the settings back must not store them.
+	b.FileManager.SecretKeyHint = ""
+	b.FileManager.HasSecretKey = false
 	return json.Marshal(b)
 }
 
@@ -549,17 +741,39 @@ type Workspace struct {
 	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
+// validateWorkspaceID checks the ID of a workspace being created or saved against the
+// workspace ID columns, VARCHAR(20).
+func validateWorkspaceID(id string) error {
+	if id == "" {
+		return fmt.Errorf("id is required")
+	}
+	if !govalidator.IsAlphanumeric(id) {
+		return fmt.Errorf("id must be alphanumeric")
+	}
+	if len(id) > 20 {
+		return fmt.Errorf("id length must be between 1 and 20")
+	}
+	return nil
+}
+
+// ValidateNewWorkspaceID checks the ID of a workspace about to be created. On top of
+// validateWorkspaceID it requires lowercase: the workspace database is created under the
+// lowercase form of its name, so an ID with an uppercase letter names a database that does
+// not exist. Workspace.Validate leaves case alone, as it also runs on every update.
+func ValidateNewWorkspaceID(id string) error {
+	if err := validateWorkspaceID(id); err != nil {
+		return err
+	}
+	if id != strings.ToLower(id) {
+		return fmt.Errorf("id must contain only lowercase letters and digits")
+	}
+	return nil
+}
+
 // Validate performs validation on the workspace fields
 func (w *Workspace) Validate(passphrase string) error {
-	// Validate ID
-	if w.ID == "" {
-		return fmt.Errorf("invalid workspace: id is required")
-	}
-	if !govalidator.IsAlphanumeric(w.ID) {
-		return fmt.Errorf("invalid workspace: id must be alphanumeric")
-	}
-	if len(w.ID) > 32 {
-		return fmt.Errorf("invalid workspace: id length must be between 1 and 32")
+	if err := validateWorkspaceID(w.ID); err != nil {
+		return fmt.Errorf("invalid workspace: %w", err)
 	}
 
 	// Validate Name
@@ -591,6 +805,10 @@ func (w *Workspace) Validate(passphrase string) error {
 }
 
 func (w *Workspace) BeforeSave(globalSecretKey string) error {
+	// Response-only fields: a client that sends the settings back must not store them.
+	w.Settings.FileManager.SecretKeyHint = ""
+	w.Settings.FileManager.HasSecretKey = false
+
 	// Only process FileManager if there's a SecretKey to encrypt
 	if w.Settings.FileManager.SecretKey != "" {
 		if err := w.Settings.FileManager.EncryptSecretKey(globalSecretKey); err != nil {
@@ -752,6 +970,12 @@ type FileManagerSettings struct {
 
 	// decoded secret key, not stored in the database
 	SecretKey string `json:"secret_key,omitempty"`
+
+	// What a response carries in place of the secret, set by Workspace.Redact and never
+	// stored: the last characters of the secret when it is long enough, and whether one
+	// is set at all (a secret too short for a hint still needs to show as set).
+	SecretKeyHint string `json:"secret_key_hint,omitempty"`
+	HasSecretKey  bool   `json:"has_secret_key,omitempty"`
 }
 
 func (f *FileManagerSettings) DecryptSecretKey(passphrase string) error {
@@ -847,19 +1071,41 @@ func ScanWorkspace(scanner interface {
 		CreatedAt: dbw.CreatedAt,
 		UpdatedAt: dbw.UpdatedAt,
 	}
+	if err := w.decodeStored(dbw.Settings, dbw.Integrations); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
 
-	if err := json.Unmarshal(dbw.Settings, &w.Settings); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal settings: %w", err)
+// decodeStored reads the settings and integrations columns of a workspace row.
+func (w *Workspace) decodeStored(settings, integrations []byte) error {
+	if err := json.Unmarshal(settings, &w.Settings); err != nil {
+		return fmt.Errorf("failed to unmarshal settings: %w", err)
 	}
 
 	// Unmarshal integrations if present
-	if len(dbw.Integrations) > 0 {
-		if err := json.Unmarshal(dbw.Integrations, &w.Integrations); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal integrations: %w", err)
+	if len(integrations) > 0 {
+		if err := json.Unmarshal(integrations, &w.Integrations); err != nil {
+			return fmt.Errorf("failed to unmarshal integrations: %w", err)
 		}
 	}
+	return nil
+}
 
-	return w, nil
+// CheckStoredWorkspace opens the settings and integrations a workspace row holds as
+// loading it does, with AfterLoad under globalSecretKey. It fails with
+// crypto.ErrUndecryptable when the key does not open a value the workspace uses (its
+// key, its file storage key, the credentials of each integration's active provider), so
+// every load of the row would fail; values nothing reads are not checked.
+func CheckStoredWorkspace(settings, integrations []byte, globalSecretKey string) error {
+	var w Workspace
+	if err := w.decodeStored(settings, integrations); err != nil {
+		return err
+	}
+	if err := w.AfterLoad(globalSecretKey); err != nil {
+		return fmt.Errorf("%w: %v", crypto.ErrUndecryptable, err)
+	}
+	return nil
 }
 
 // UserWorkspace represents the relationship between a user and a workspace
@@ -867,7 +1113,7 @@ type UserWorkspace struct {
 	UserID      string          `json:"user_id" db:"user_id"`
 	WorkspaceID string          `json:"workspace_id" db:"workspace_id"`
 	Role        string          `json:"role" db:"role"`
-	Permissions UserPermissions `json:"permissions,omitempty" db:"permissions"`
+	Permissions UserPermissions `json:"permissions" db:"permissions"`
 	CreatedAt   time.Time       `json:"created_at" db:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at" db:"updated_at"`
 }
@@ -876,6 +1122,7 @@ type UserWorkspace struct {
 type UserWorkspaceWithEmail struct {
 	UserWorkspace
 	Email               string     `json:"email" db:"email"`
+	Name                string     `json:"name,omitempty" db:"name"`
 	Type                UserType   `json:"type" db:"type"`
 	Language            string     `json:"language" db:"language"`
 	InvitationExpiresAt *time.Time `json:"invitation_expires_at" db:"invitation_expires_at"`
@@ -942,12 +1189,52 @@ type WorkspaceInvitation struct {
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
+// PendingInvitation is a live invitation as its invitee sees it: the workspace it opens
+// and who sent it. It carries no permissions — the invitee joins with whatever the owner
+// granted, and the console has no use for the grant before then.
+type PendingInvitation struct {
+	ID            string    `json:"id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	WorkspaceName string    `json:"workspace_name"`
+	InviterName   string    `json:"inviter_name,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
 type WorkspaceRepository interface {
 	Create(ctx context.Context, workspace *Workspace) error
+	// SetMCPSettings writes the MCP switch alone; Update keeps the stored one.
+	SetMCPSettings(ctx context.Context, workspaceID string, settings *MCPSettings) error
+	// SetDataRetentionSettings writes the data retention settings alone, if their stored
+	// revision is still expectedRevision; Update keeps the stored ones.
+	SetDataRetentionSettings(ctx context.Context, workspaceID string, expectedRevision int, settings *DataRetentionSettings) (bool, error)
+	// SetBotProtection writes the Turnstile integration that public sign-ups must pass alone,
+	// if it is still a Turnstile integration of the workspace ("" switches the protection
+	// off), and reports false when it is not; Update keeps the stored value.
+	SetBotProtection(ctx context.Context, workspaceID, integrationID string) (bool, error)
 	GetByID(ctx context.Context, id string) (*Workspace, error)
 	GetWorkspaceByCustomDomain(ctx context.Context, hostname string) (*Workspace, error)
+	// ListCustomEndpoints returns the custom endpoint URL of every workspace that has
+	// one, keyed by workspace ID.
+	ListCustomEndpoints(ctx context.Context) (map[string]string, error)
 	List(ctx context.Context) ([]*Workspace, error)
 	Update(ctx context.Context, workspace *Workspace) error
+
+	// PatchIntegrationSESSettings merges patch into one integration's SES settings in a single
+	// statement. Update() rewrites the whole row, so a read-modify-write there races with any
+	// concurrent integration edit and silently loses one side's changes. Server-owned fields
+	// are written through this instead.
+	PatchIntegrationSESSettings(ctx context.Context, workspaceID string, integrationID string, patch map[string]interface{}) error
+	// UpdateDKIMKeys is the only writer of the workspace's DKIM keys. It locks the row,
+	// hands the stored keys and integrations (still encrypted) to mutate, and writes
+	// only settings.dkim_keys when mutate reports a change, after checking that every
+	// private key opens. It returns the keys as stored.
+	UpdateDKIMKeys(ctx context.Context, workspaceID string, mutate DKIMKeysMutator) ([]DKIMKey, error)
+	// GetWorkspaceDKIMKeys reads the DKIM keys of one workspace, without loading it.
+	GetWorkspaceDKIMKeys(ctx context.Context, workspaceID string) ([]DKIMKey, error)
+	// ListWorkspacesDKIMMetadata reads the keys of every workspace that has one, without
+	// their private half and without loading the workspaces. A workspace whose keys cannot
+	// be decoded is left out and named in the error, returned with the others.
+	ListWorkspacesDKIMMetadata(ctx context.Context) ([]WorkspaceDKIMMetadata, error)
 	Delete(ctx context.Context, id string) error
 
 	// User workspace management
@@ -961,20 +1248,32 @@ type WorkspaceRepository interface {
 	UpdateUserWorkspacePermissions(ctx context.Context, userWorkspace *UserWorkspace) error
 
 	// Workspace invitation management
+	// CreateInvitation upserts on (workspace_id, email). An existing row for the address,
+	// pending or expired, keeps its id and created_at, and both are written back onto
+	// invitation — so invitation.ID can differ from the one passed in.
 	CreateInvitation(ctx context.Context, invitation *WorkspaceInvitation) error
 	GetInvitationByID(ctx context.Context, id string) (*WorkspaceInvitation, error)
+	// GetInvitationByEmail matches email case-insensitively, expired invitations included;
+	// none is ErrInvitationNotFound.
 	GetInvitationByEmail(ctx context.Context, workspaceID, email string) (*WorkspaceInvitation, error)
 	GetWorkspaceInvitations(ctx context.Context, workspaceID string) ([]*WorkspaceInvitation, error)
 	DeleteInvitation(ctx context.Context, id string) error
+	// DeleteInvitationByEmail deletes the workspace's invitations for email, matched
+	// case-insensitively; none is not an error.
+	DeleteInvitationByEmail(ctx context.Context, workspaceID, email string) error
+	// ListPendingInvitationsForEmail returns the live invitations addressed to email,
+	// matched case-insensitively, the newest one per workspace.
+	ListPendingInvitationsForEmail(ctx context.Context, email string) ([]*PendingInvitation, error)
 	IsUserWorkspaceMember(ctx context.Context, userID, workspaceID string) (bool, error)
-	CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID string) (int, error)
+	// CountWorkspaceMembersAndInvitations counts human members plus live invitations, leaving
+	// out the invitations addressed to excludeEmail, matched case-insensitively ("" leaves
+	// out none).
+	CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID, excludeEmail string) (int, error)
 	CountWorkspaces(ctx context.Context) (int, error)
 
 	// Database management
 	GetConnection(ctx context.Context, workspaceID string) (*sql.DB, error)
 	GetSystemConnection(ctx context.Context) (*sql.DB, error)
-	CreateDatabase(ctx context.Context, workspaceID string) error
-	DeleteDatabase(ctx context.Context, workspaceID string) error
 
 	// Transaction management
 	WithWorkspaceTransaction(ctx context.Context, workspaceID string, fn func(*sql.Tx) error) error
@@ -984,6 +1283,19 @@ type WorkspaceRepository interface {
 // row for a workspace. Callers (e.g. the platform-admin override in AuthService) use
 // errors.Is to distinguish a plain "not a member" from a real database failure.
 var ErrUserNotInWorkspace = errors.New("user is not a member of the workspace")
+
+// ErrInvitationNotFound is returned (errors.Is-able) when no invitation has the id asked for.
+var ErrInvitationNotFound = errors.New("invitation not found")
+
+// ErrInvitationUnavailable is what a user is told about an invitation they cannot join or
+// accept: missing, expired, addressed to someone else or offered to an API key all read the
+// same, so an invitation id is not something to probe with.
+var ErrInvitationUnavailable = errors.New("invitation not found or no longer valid")
+
+// ErrStaleCredential is returned when a workspace would be saved with a credential the
+// instance secret key does not open: an API client that read the workspace before a
+// SECRET_KEY rotation may send back the encrypted forms it read, under the former key.
+var ErrStaleCredential = errors.New("the saved credentials of this workspace changed")
 
 // ErrUnauthorized is returned when a user is not authorized to perform an action
 type ErrUnauthorized struct {
@@ -1001,6 +1313,23 @@ type ErrWorkspaceNotFound struct {
 
 func (e *ErrWorkspaceNotFound) Error() string {
 	return fmt.Sprintf("workspace not found: %s", e.WorkspaceID)
+}
+
+// ErrWorkspaceAlreadyExists is returned when a workspace is created under an ID a
+// workspace already has.
+var ErrWorkspaceAlreadyExists = errors.New("workspace already exists")
+
+// ErrWorkspaceDatabaseNotEmpty is returned when a workspace is created under an ID whose
+// database already exists and holds tables while no workspace uses it. Such a database
+// is never adopted (its schema may predate the code, and nothing proves it holds no
+// data) nor dropped automatically.
+type ErrWorkspaceDatabaseNotEmpty struct {
+	WorkspaceID  string
+	DatabaseName string
+}
+
+func (e *ErrWorkspaceDatabaseNotEmpty) Error() string {
+	return fmt.Sprintf("a database for workspace ID %q already exists and holds tables, but no workspace uses it (%s): choose another ID, or remove that database", e.WorkspaceID, e.DatabaseName)
 }
 
 // ErrTeamMemberLimitReached is returned when a workspace has reached its team member limit
@@ -1028,6 +1357,10 @@ type WorkspaceServiceInterface interface {
 	CreateWorkspace(ctx context.Context, id, name, websiteURL, logoURL, coverURL, timezone string, fileManager FileManagerSettings, defaultLanguage string, languages []string) (*Workspace, error)
 	GetWorkspace(ctx context.Context, id string) (*Workspace, error)
 	ListWorkspaces(ctx context.Context) ([]*Workspace, error)
+	// UserOwnsAWorkspace reports whether the user holds the owner role in at least one workspace.
+	// It reads memberships only, so it says nothing about the root user, who owns every workspace
+	// without a membership row: callers check the root email first.
+	UserOwnsAWorkspace(ctx context.Context, userID string) (bool, error)
 	UpdateWorkspace(ctx context.Context, id, name string, settings WorkspaceSettings) (*Workspace, error)
 	DeleteWorkspace(ctx context.Context, id string) error
 	GetWorkspaceMembersWithEmail(ctx context.Context, id string) ([]*UserWorkspaceWithEmail, error)
@@ -1035,18 +1368,27 @@ type WorkspaceServiceInterface interface {
 	AddUserToWorkspace(ctx context.Context, workspaceID string, userID string, role string, permissions UserPermissions) error
 	RemoveUserFromWorkspace(ctx context.Context, workspaceID string, userID string) error
 	TransferOwnership(ctx context.Context, workspaceID string, newOwnerID string, currentOwnerID string) error
-	CreateAPIKey(ctx context.Context, workspaceID string, emailPrefix string) (string, string, error)
+	CreateAPIKey(ctx context.Context, workspaceID string, emailPrefix string, permissions UserPermissions) (string, string, error)
 	RemoveMember(ctx context.Context, workspaceID string, userIDToRemove string) error
 
 	// Invitation management
 	GetInvitationByID(ctx context.Context, invitationID string) (*WorkspaceInvitation, error)
 	AcceptInvitation(ctx context.Context, invitationID, workspaceID, email string) (*AuthResponse, error)
 	DeleteInvitation(ctx context.Context, invitationID string) error
+	// ListPendingInvitations and JoinInvitation are the signed-in counterpart of the emailed
+	// link: the invitations addressed to the caller's email, and joining one of them.
+	ListPendingInvitations(ctx context.Context) ([]*PendingInvitation, error)
+	JoinInvitation(ctx context.Context, invitationID string) (workspaceID string, err error)
 
 	// Integration management
 	CreateIntegration(ctx context.Context, req CreateIntegrationRequest) (string, error)
 	UpdateIntegration(ctx context.Context, req UpdateIntegrationRequest) error
 	DeleteIntegration(ctx context.Context, workspaceID, integrationID string) error
+
+	// ConnectZapier mints an API key for a Zapier connection and records it as a zapier
+	// integration in one call. It returns the key's token — shown once and unrecoverable
+	// afterwards — the address the key answers to, and the id of the integration written.
+	ConnectZapier(ctx context.Context, workspaceID string, label string) (token string, email string, integrationID string, err error)
 
 	// Permission management
 	SetUserPermissions(ctx context.Context, workspaceID, userID string, permissions UserPermissions) error
@@ -1054,16 +1396,37 @@ type WorkspaceServiceInterface interface {
 	// Custom field management
 	SetCustomFieldLabels(ctx context.Context, workspaceID string, labels map[string]string) error
 
-	// Blog management
-	SetBlogSettings(ctx context.Context, workspaceID string, enabled bool, settings *BlogSettings) error
+	// Blog management. A nil enabled means the caller said nothing about the flag,
+	// and the stored one stands; the settings are replaced whole.
+	// SetBlogSettings writes the two blog fields onto the workspace. Both arguments carry
+	// their own answer to "did the caller mention this at all": a nil enabled leaves the
+	// stored flag alone, and settingsSpecified false leaves the stored configuration alone.
+	// The settings need the separate flag because nil already means something else — it is
+	// how the configuration is deliberately cleared.
+	SetBlogSettings(ctx context.Context, workspaceID string, enabled *bool, settings *BlogSettings, settingsSpecified bool) error
+
+	// SetWebAnalyticsSettings replaces the workspace's web analytics settings
+	// (gated by web_analytics:write; recomputes the filters version).
+	SetWebAnalyticsSettings(ctx context.Context, workspaceID string, settings *WebAnalyticsSettings) error
+	SetAuditLogSettings(ctx context.Context, workspaceID string, settings *AuditLogSettings) error
+	// SetMCPSettings switches MCP access to the workspace (owners only) and
+	// returns the stored settings.
+	SetMCPSettings(ctx context.Context, workspaceID string, settings *MCPSettings) (*MCPSettings, error)
+	// SetBotProtection selects the Turnstile integration that protects public sign-ups, or
+	// switches the protection off with an empty id (owners only).
+	SetBotProtection(ctx context.Context, workspaceID, integrationID string) error
 }
 
 // Request/Response types
 
+// apiKeyEmailPrefixRegex constrains the local part of the generated api key email
+var apiKeyEmailPrefixRegex = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+
 // CreateAPIKeyRequest defines the request structure for creating an API key
 type CreateAPIKeyRequest struct {
-	WorkspaceID string `json:"workspace_id"`
-	EmailPrefix string `json:"email_prefix"`
+	WorkspaceID string          `json:"workspace_id"`
+	EmailPrefix string          `json:"email_prefix"`
+	Permissions UserPermissions `json:"permissions,omitempty"` // absent or null means full access
 }
 
 // Validate validates the create API key request
@@ -1074,10 +1437,23 @@ func (r *CreateAPIKeyRequest) Validate() error {
 	if r.EmailPrefix == "" {
 		return errors.New("email prefix is required")
 	}
+	if !apiKeyEmailPrefixRegex.MatchString(r.EmailPrefix) {
+		return errors.New("email prefix must match ^[a-z0-9_-]{1,64}$")
+	}
+	if r.Permissions != nil {
+		if err := r.Permissions.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// CreateIntegrationRequest defines the request structure for creating an integration
+// CreateIntegrationRequest defines the request structure for creating an integration.
+//
+// There is deliberately no zapier_settings field. A Zapier record holds one fact — the address
+// of the API key minted for it — and the server derives that address itself, so nothing a
+// client could send would fill it. Zapier connections are made through ConnectZapier instead,
+// which is why Validate below rejects the type outright.
 type CreateIntegrationRequest struct {
 	WorkspaceID       string                       `json:"workspace_id"`
 	Name              string                       `json:"name"`
@@ -1086,6 +1462,7 @@ type CreateIntegrationRequest struct {
 	SupabaseSettings  *SupabaseIntegrationSettings `json:"supabase_settings,omitempty"`  // For Supabase integrations
 	LLMProvider       *LLMProvider                 `json:"llm_provider,omitempty"`       // For LLM integrations
 	FirecrawlSettings *FirecrawlSettings           `json:"firecrawl_settings,omitempty"` // For Firecrawl integrations
+	TurnstileSettings *TurnstileSettings           `json:"turnstile_settings,omitempty"` // For Cloudflare Turnstile integrations
 }
 
 func (r *CreateIntegrationRequest) Validate(passphrase string) error {
@@ -1128,6 +1505,18 @@ func (r *CreateIntegrationRequest) Validate(passphrase string) error {
 		if err := r.FirecrawlSettings.Validate(passphrase); err != nil {
 			return fmt.Errorf("invalid firecrawl settings: %w", err)
 		}
+	case IntegrationTypeTurnstile:
+		if r.TurnstileSettings == nil {
+			return fmt.Errorf("turnstile settings are required for turnstile integration")
+		}
+		if err := r.TurnstileSettings.Validate(passphrase); err != nil {
+			return fmt.Errorf("invalid turnstile settings: %w", err)
+		}
+	case IntegrationTypeZapier:
+		// Cosmetic, not a gate: the default below rejects zapier just as firmly once the
+		// constant exists. This only trades "unsupported integration type" for a message
+		// that names the endpoint the caller wanted.
+		return fmt.Errorf("zapier integrations are created by workspaces.connectZapier")
 	default:
 		return fmt.Errorf("unsupported integration type: %s", r.Type)
 	}
@@ -1135,7 +1524,12 @@ func (r *CreateIntegrationRequest) Validate(passphrase string) error {
 	return nil
 }
 
-// UpdateIntegrationRequest defines the request structure for updating an integration
+// UpdateIntegrationRequest defines the request structure for updating an integration.
+//
+// There is deliberately no zapier_settings field, and here the absence is load-bearing rather
+// than tidy. UpdateIntegration rebuilds the integration from id, name and type and then refills
+// its settings from a switch on the stored type; a field here would let a rename arrive with a
+// blank address and overwrite the minted key's. With no field, no payload can express that.
 type UpdateIntegrationRequest struct {
 	WorkspaceID       string                       `json:"workspace_id"`
 	IntegrationID     string                       `json:"integration_id"`
@@ -1144,6 +1538,46 @@ type UpdateIntegrationRequest struct {
 	SupabaseSettings  *SupabaseIntegrationSettings `json:"supabase_settings,omitempty"`  // For Supabase integrations
 	LLMProvider       *LLMProvider                 `json:"llm_provider,omitempty"`       // For LLM integrations
 	FirecrawlSettings *FirecrawlSettings           `json:"firecrawl_settings,omitempty"` // For Firecrawl integrations
+	TurnstileSettings *TurnstileSettings           `json:"turnstile_settings,omitempty"` // For Cloudflare Turnstile integrations
+
+	// providerOmitted records that the body named no provider. The three settings
+	// above are pointers, so nil already says that for them; Provider is a value,
+	// and without this flag "the caller sent nothing" and "the caller sent an empty
+	// provider" are the same bits by the time the service sees them.
+	//
+	// The polarity is deliberate: the zero value means PRESENT, so a request built
+	// in Go — which has no body to read a key set from — keeps meaning exactly what
+	// its fields say.
+	providerOmitted bool
+}
+
+// UnmarshalJSON decodes the request and records whether the body named provider.
+//
+// A null provider counts as omitted. An email integration with no provider is not
+// a state a caller can have meant — it stops sending — so a null there can only be
+// a serializer writing out an empty optional.
+func (r *UpdateIntegrationRequest) UnmarshalJSON(data []byte) error {
+	type wire UpdateIntegrationRequest // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+
+	*r = UpdateIntegrationRequest(decoded)
+	raw, present := keys["provider"]
+	r.providerOmitted = !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	return nil
+}
+
+// ProviderSpecified reports whether the body that produced this request carried a
+// provider. False means "leave the stored provider alone", never "clear it".
+func (r *UpdateIntegrationRequest) ProviderSpecified() bool {
+	return !r.providerOmitted
 }
 
 func (r *UpdateIntegrationRequest) Validate(passphrase string) error {
@@ -1177,8 +1611,52 @@ func (r *UpdateIntegrationRequest) Validate(passphrase string) error {
 		if err := r.FirecrawlSettings.Validate(passphrase); err != nil {
 			return fmt.Errorf("invalid firecrawl settings: %w", err)
 		}
+	} else if r.TurnstileSettings != nil {
+		// The secret key may be left out: UpdateIntegration keeps the stored one.
+		if err := r.TurnstileSettings.ValidateForUpdate(passphrase); err != nil {
+			return fmt.Errorf("invalid turnstile settings: %w", err)
+		}
 	}
 
+	return nil
+}
+
+// BotProtectionIntegration returns the Cloudflare Turnstile integration that public sign-ups
+// must pass, or nil when none is selected or the one selected is missing, of another type,
+// or has no settings.
+func (w *Workspace) BotProtectionIntegration() *Integration {
+	if w == nil || w.Settings.BotProtectionIntegrationID == "" {
+		return nil
+	}
+	integration := w.GetIntegrationByID(w.Settings.BotProtectionIntegrationID)
+	if integration == nil || integration.Type != IntegrationTypeTurnstile || integration.TurnstileSettings == nil {
+		return nil
+	}
+	return integration
+}
+
+// TurnstileSiteKey returns the public site key of the selected Turnstile integration, or ""
+// when sign-ups are not protected. Never the secret key.
+func (w *Workspace) TurnstileSiteKey() string {
+	integration := w.BotProtectionIntegration()
+	if integration == nil {
+		return ""
+	}
+	return integration.TurnstileSettings.SiteKey
+}
+
+// SetBotProtectionRequest selects the Turnstile integration that public sign-ups must pass;
+// an empty IntegrationID switches the protection off.
+type SetBotProtectionRequest struct {
+	WorkspaceID   string `json:"workspace_id"`
+	IntegrationID string `json:"integration_id"`
+}
+
+func (r *SetBotProtectionRequest) Validate() error {
+	if r.WorkspaceID == "" {
+		return fmt.Errorf("workspace_id is required")
+	}
+	r.IntegrationID = strings.TrimSpace(r.IntegrationID)
 	return nil
 }
 
@@ -1207,22 +1685,16 @@ type CreateWorkspaceRequest struct {
 }
 
 func (r *CreateWorkspaceRequest) Validate(passphrase string) error {
-	// Validate ID
-	if r.ID == "" {
-		return fmt.Errorf("invalid create workspace request: id is required")
-	}
-	if !govalidator.IsAlphanumeric(r.ID) {
-		return fmt.Errorf("invalid create workspace request: id must be alphanumeric")
-	}
-	if len(r.ID) > 32 {
-		return fmt.Errorf("invalid create workspace request: id length must be between 1 and 32")
+	if err := ValidateNewWorkspaceID(r.ID); err != nil {
+		return fmt.Errorf("invalid create workspace request: %w", err)
 	}
 
 	// Validate Name
 	if r.Name == "" {
 		return fmt.Errorf("invalid create workspace request: name is required")
 	}
-	if len(r.Name) > 32 {
+	// Counted in characters, like the console's counter on this field.
+	if utf8.RuneCountInString(r.Name) > 32 {
 		return fmt.Errorf("invalid create workspace request: name length must be between 1 and 32")
 	}
 
@@ -1244,6 +1716,103 @@ type UpdateWorkspaceRequest struct {
 	Settings WorkspaceSettings `json:"settings"`
 }
 
+// preservableWorkspaceSettingKeys are the settings UpdateWorkspace copies from the
+// request onto the stored workspace, and so the ones whose absence has to survive
+// the decode. PreserveOmitted restores exactly these: a key added here wants a line
+// there, and vice versa.
+//
+// timezone, default_language and languages are deliberately absent. Validate
+// rejects a body that omits them, upstream of the service, so a preserve for them
+// could never run. template_blocks is absent too: it is a pointer-shaped slice and
+// UpdateWorkspace already skips a nil one.
+var preservableWorkspaceSettingKeys = []string{
+	"website_url",
+	"logo_url",
+	"cover_url",
+	"file_manager",
+	"transactional_email_provider_id",
+	"marketing_email_provider_id",
+	"email_tracking_enabled",
+	"email_tracking",
+	"custom_endpoint_url",
+	"audit_logs",
+	"data_retention",
+}
+
+// UnmarshalJSON decodes the request and records which settings the body left out.
+//
+// Presence here means the key is there, not that its value is non-null: the console
+// clears the logo by sending null, so null has to keep meaning "clear it".
+//
+// The record is kept on the decoded Settings because that value is all the service
+// is given — UpdateWorkspace takes settings, not the request.
+func (r *UpdateWorkspaceRequest) UnmarshalJSON(data []byte) error {
+	type wire UpdateWorkspaceRequest // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*r = UpdateWorkspaceRequest(decoded)
+
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(data, &body); err != nil {
+		return err
+	}
+	var sent map[string]json.RawMessage
+	if raw, ok := body["settings"]; ok {
+		if err := json.Unmarshal(raw, &sent); err != nil {
+			return err
+		}
+	}
+
+	r.Settings.omittedKeys = nil
+	r.Settings.emailTrackingNull = false
+	if raw, ok := sent["email_tracking"]; ok && strings.TrimSpace(string(raw)) == "null" {
+		r.Settings.emailTrackingNull = true
+	}
+	for _, key := range preservableWorkspaceSettingKeys {
+		if _, ok := sent[key]; ok {
+			continue
+		}
+		if r.Settings.omittedKeys == nil {
+			r.Settings.omittedKeys = make(map[string]struct{}, len(preservableWorkspaceSettingKeys))
+		}
+		r.Settings.omittedKeys[key] = struct{}{}
+	}
+	return nil
+}
+
+// PreserveOmitted restores, from the workspace as stored, every setting the update
+// body did not name.
+//
+// Settings assembled in Go record nothing and are therefore applied whole, which is
+// the only thing a caller with no body to omit keys from can mean.
+func (ws *WorkspaceSettings) PreserveOmitted(stored WorkspaceSettings) {
+	// The two tracking keys are reconciled whatever the body carried: an old
+	// client resending the whole settings object omits nothing.
+	defer ws.reconcileEmailTracking(stored)
+	if len(ws.omittedKeys) == 0 {
+		return
+	}
+	keep := func(key string, restore func()) {
+		if _, omitted := ws.omittedKeys[key]; omitted {
+			restore()
+		}
+	}
+
+	keep("website_url", func() { ws.WebsiteURL = stored.WebsiteURL })
+	keep("logo_url", func() { ws.LogoURL = stored.LogoURL })
+	keep("cover_url", func() { ws.CoverURL = stored.CoverURL })
+	keep("file_manager", func() { ws.FileManager = stored.FileManager })
+	keep("transactional_email_provider_id", func() { ws.TransactionalEmailProviderID = stored.TransactionalEmailProviderID })
+	keep("marketing_email_provider_id", func() { ws.MarketingEmailProviderID = stored.MarketingEmailProviderID })
+	keep("email_tracking_enabled", func() { ws.EmailTrackingEnabled = stored.EmailTrackingEnabled })
+	keep("email_tracking", func() { ws.EmailTracking = nil })
+	keep("custom_endpoint_url", func() { ws.CustomEndpointURL = stored.CustomEndpointURL })
+	keep("audit_logs", func() { ws.AuditLogs = stored.AuditLogs })
+	keep("data_retention", func() { ws.DataRetention = stored.DataRetention })
+}
+
 func (r *UpdateWorkspaceRequest) Validate(passphrase string) error {
 	// Validate ID
 	if r.ID == "" {
@@ -1260,7 +1829,7 @@ func (r *UpdateWorkspaceRequest) Validate(passphrase string) error {
 	if r.Name == "" {
 		return fmt.Errorf("invalid update workspace request: name is required")
 	}
-	if len(r.Name) > 32 {
+	if utf8.RuneCountInString(r.Name) > 32 {
 		return fmt.Errorf("invalid update workspace request: name length must be between 1 and 32")
 	}
 
@@ -1326,29 +1895,115 @@ type SetBlogSettingsRequest struct {
 	WorkspaceID  string        `json:"workspace_id"`
 	BlogEnabled  bool          `json:"blog_enabled"`
 	BlogSettings *BlogSettings `json:"blog_settings"`
+
+	// blogEnabledOmitted records that the body named no blog_enabled. Both of that
+	// flag's values are meaningful, so without this the endpoint reads "the caller
+	// said nothing" as "turn the blog off". The console works around it by
+	// recomputing the flag from the workspace it holds; no other client can.
+	//
+	// Zero means PRESENT, so a request built in Go — which has no body to read a key
+	// set from — keeps meaning exactly what its fields say.
+	blogEnabledOmitted bool
+
+	// blogSettingsOmitted records that the body named no blog_settings. The stored
+	// configuration is replaced by whatever this request carries, so without this an
+	// absent key erases the title, the SEO block, the pagination and the feed settings
+	// — which is what a caller flipping blog_enabled on its own asks for by accident.
+	//
+	// Zero means PRESENT here too, for the same reason.
+	blogSettingsOmitted bool
+}
+
+// UnmarshalJSON decodes the request and records whether the body named blog_enabled.
+//
+// A null counts as omitted: there is no bool a null could have meant, so it can only
+// be a serializer writing out an absent optional.
+func (r *SetBlogSettingsRequest) UnmarshalJSON(data []byte) error {
+	type wire SetBlogSettingsRequest // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+
+	*r = SetBlogSettingsRequest(decoded)
+	raw, present := keys["blog_enabled"]
+	r.blogEnabledOmitted = !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+
+	// Presence alone for the settings, null included. Unlike a bool, an object has a null
+	// that means something — it is how the configuration is cleared — so folding null into
+	// "omitted" would take that away.
+	_, settingsPresent := keys["blog_settings"]
+	r.blogSettingsOmitted = !settingsPresent
+	return nil
+}
+
+// enabledFlag returns the flag the body carried, or nil when it carried none. The
+// copy keeps the caller from writing back into the request through the pointer.
+func (r *SetBlogSettingsRequest) enabledFlag() *bool {
+	if r.blogEnabledOmitted {
+		return nil
+	}
+	enabled := r.BlogEnabled
+	return &enabled
 }
 
 // Validate validates the set blog settings request and returns the sanitized
-// workspace ID, the enabled flag, and the (possibly nil) blog settings. A nil
-// BlogSettings is valid and clears the stored blog configuration.
-func (r *SetBlogSettingsRequest) Validate() (workspaceID string, enabled bool, settings *BlogSettings, err error) {
+// workspace ID, the enabled flag, the (possibly nil) blog settings, and whether
+// the body said anything about them at all.
+//
+// A nil enabled means the body did not name blog_enabled and the stored flag
+// stands. The two settings results are separate answers: settingsSpecified false
+// means the body named no blog_settings and the stored configuration stands,
+// while a nil settings that WAS specified is the explicit null that clears it.
+func (r *SetBlogSettingsRequest) Validate() (workspaceID string, enabled *bool, settings *BlogSettings, settingsSpecified bool, err error) {
 	if r.WorkspaceID == "" {
-		return "", false, nil, fmt.Errorf("invalid set blog settings request: workspace_id is required")
+		return "", nil, nil, false, fmt.Errorf("invalid set blog settings request: workspace_id is required")
 	}
 	if !govalidator.IsAlphanumeric(r.WorkspaceID) {
-		return "", false, nil, fmt.Errorf("invalid set blog settings request: workspace_id must be alphanumeric")
+		return "", nil, nil, false, fmt.Errorf("invalid set blog settings request: workspace_id must be alphanumeric")
 	}
 	if len(r.WorkspaceID) > 32 {
-		return "", false, nil, fmt.Errorf("invalid set blog settings request: workspace_id length must be between 1 and 32")
+		return "", nil, nil, false, fmt.Errorf("invalid set blog settings request: workspace_id length must be between 1 and 32")
 	}
 
 	if r.BlogSettings != nil {
 		if err := r.BlogSettings.Validate(); err != nil {
-			return "", false, nil, err
+			return "", nil, nil, false, err
 		}
 	}
 
-	return r.WorkspaceID, r.BlogEnabled, r.BlogSettings, nil
+	return r.WorkspaceID, r.enabledFlag(), r.BlogSettings, !r.blogSettingsOmitted, nil
+}
+
+// SetWebAnalyticsSettingsRequest defines the request structure for replacing a
+// workspace's web analytics settings via the dedicated, web_analytics:write
+// gated endpoint.
+type SetWebAnalyticsSettingsRequest struct {
+	WorkspaceID string                `json:"workspace_id"`
+	Settings    *WebAnalyticsSettings `json:"settings"`
+}
+
+// Validate validates the request and returns the workspace ID and the
+// (possibly nil) settings. Nil settings clear the stored configuration.
+func (r *SetWebAnalyticsSettingsRequest) Validate() (workspaceID string, settings *WebAnalyticsSettings, err error) {
+	if r.WorkspaceID == "" {
+		return "", nil, fmt.Errorf("invalid set web analytics settings request: workspace_id is required")
+	}
+	if !govalidator.IsAlphanumeric(r.WorkspaceID) {
+		return "", nil, fmt.Errorf("invalid set web analytics settings request: workspace_id must be alphanumeric")
+	}
+	if len(r.WorkspaceID) > 32 {
+		return "", nil, fmt.Errorf("invalid set web analytics settings request: workspace_id length must be between 1 and 32")
+	}
+	if err := r.Settings.ValidateForSave(); err != nil {
+		return "", nil, err
+	}
+	return r.WorkspaceID, r.Settings, nil
 }
 
 type InviteMemberRequest struct {
@@ -1364,7 +2019,8 @@ type SetUserPermissionsRequest struct {
 	Permissions UserPermissions `json:"permissions"`
 }
 
-// Validate validates the set user permissions request
+// Validate validates the set user permissions request. An empty map is allowed
+// here: this is the deliberate path for zeroing an existing member's permissions.
 func (r *SetUserPermissionsRequest) Validate() error {
 	if r.WorkspaceID == "" {
 		return fmt.Errorf("workspace_id is required")
@@ -1381,9 +2037,15 @@ func (r *SetUserPermissionsRequest) Validate() error {
 	if r.Permissions == nil {
 		return fmt.Errorf("permissions is required")
 	}
+	if err := r.Permissions.Validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
+// Validate validates the invite member request. Unlike SetUserPermissionsRequest,
+// an empty map is rejected here: an invitation with no permissions produces a
+// member who can do nothing, which is never what the caller meant.
 func (r *InviteMemberRequest) Validate() error {
 	if r.WorkspaceID == "" {
 		return fmt.Errorf("invalid invite member request: workspace_id is required")
@@ -1402,15 +2064,28 @@ func (r *InviteMemberRequest) Validate() error {
 		return fmt.Errorf("invalid invite member request: email is not valid")
 	}
 
+	if len(r.Permissions) == 0 {
+		return fmt.Errorf("invalid invite member request: permissions is required and must grant at least one resource")
+	}
+	if err := r.Permissions.Validate(); err != nil {
+		return fmt.Errorf("invalid invite member request: %w", err)
+	}
+
 	return nil
 }
 
 // TestEmailProviderRequest is the request for testing an email provider
 // It includes the provider config, a recipient email, and the workspace ID
 type TestEmailProviderRequest struct {
-	Provider    EmailProvider `json:"provider"`
-	To          string        `json:"to"`
-	WorkspaceID string        `json:"workspace_id"`
+	Provider EmailProvider `json:"provider"`
+	To       string        `json:"to"`
+	// IntegrationID names the saved integration being tested, when there is one.
+	// Credentials are not served to clients, so a client testing a saved
+	// integration cannot send them back; blank ones are filled from this
+	// integration. Absent when testing a provider not yet saved, where the client
+	// still holds what it typed.
+	IntegrationID string `json:"integration_id,omitempty"`
+	WorkspaceID   string `json:"workspace_id"`
 }
 
 // TestEmailProviderResponse is the response for testing an email provider

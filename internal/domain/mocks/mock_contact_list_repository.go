@@ -7,6 +7,7 @@ package mocks
 import (
 	context "context"
 	reflect "reflect"
+	time "time"
 
 	domain "github.com/Notifuse/notifuse/internal/domain"
 	gomock "github.com/golang/mock/gomock"
@@ -92,6 +93,21 @@ func (mr *MockContactListRepositoryMockRecorder) GetContactListByIDs(arg0, arg1,
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetContactListByIDs", reflect.TypeOf((*MockContactListRepository)(nil).GetContactListByIDs), arg0, arg1, arg2, arg3)
 }
 
+// GetContactListIncludingRemoved mocks base method.
+func (m *MockContactListRepository) GetContactListIncludingRemoved(arg0 context.Context, arg1, arg2, arg3 string) (*domain.ContactList, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetContactListIncludingRemoved", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(*domain.ContactList)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetContactListIncludingRemoved indicates an expected call of GetContactListIncludingRemoved.
+func (mr *MockContactListRepositoryMockRecorder) GetContactListIncludingRemoved(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetContactListIncludingRemoved", reflect.TypeOf((*MockContactListRepository)(nil).GetContactListIncludingRemoved), arg0, arg1, arg2, arg3)
+}
+
 // GetContactsByListID mocks base method.
 func (m *MockContactListRepository) GetContactsByListID(arg0 context.Context, arg1, arg2 string) ([]*domain.ContactList, error) {
 	m.ctrl.T.Helper()
@@ -122,6 +138,36 @@ func (mr *MockContactListRepositoryMockRecorder) GetListsByEmail(arg0, arg1, arg
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetListsByEmail", reflect.TypeOf((*MockContactListRepository)(nil).GetListsByEmail), arg0, arg1, arg2)
 }
 
+// GetOptOutsRestoredOnInsert mocks base method.
+func (m *MockContactListRepository) GetOptOutsRestoredOnInsert(arg0 context.Context, arg1, arg2 string, arg3 []string) ([]*domain.ContactList, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetOptOutsRestoredOnInsert", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].([]*domain.ContactList)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetOptOutsRestoredOnInsert indicates an expected call of GetOptOutsRestoredOnInsert.
+func (mr *MockContactListRepositoryMockRecorder) GetOptOutsRestoredOnInsert(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOptOutsRestoredOnInsert", reflect.TypeOf((*MockContactListRepository)(nil).GetOptOutsRestoredOnInsert), arg0, arg1, arg2, arg3)
+}
+
+// MarkContactListUnsubscribed mocks base method.
+func (m *MockContactListRepository) MarkContactListUnsubscribed(arg0 context.Context, arg1, arg2, arg3 string, arg4 time.Time) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkContactListUnsubscribed", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MarkContactListUnsubscribed indicates an expected call of MarkContactListUnsubscribed.
+func (mr *MockContactListRepositoryMockRecorder) MarkContactListUnsubscribed(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkContactListUnsubscribed", reflect.TypeOf((*MockContactListRepository)(nil).MarkContactListUnsubscribed), arg0, arg1, arg2, arg3, arg4)
+}
+
 // RemoveContactFromList mocks base method.
 func (m *MockContactListRepository) RemoveContactFromList(arg0 context.Context, arg1, arg2, arg3 string) error {
 	m.ctrl.T.Helper()
@@ -134,6 +180,21 @@ func (m *MockContactListRepository) RemoveContactFromList(arg0 context.Context, 
 func (mr *MockContactListRepositoryMockRecorder) RemoveContactFromList(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveContactFromList", reflect.TypeOf((*MockContactListRepository)(nil).RemoveContactFromList), arg0, arg1, arg2, arg3)
+}
+
+// ResubscribeContactToList mocks base method.
+func (m *MockContactListRepository) ResubscribeContactToList(arg0 context.Context, arg1 string, arg2 *domain.ContactList, arg3 bool) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResubscribeContactToList", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ResubscribeContactToList indicates an expected call of ResubscribeContactToList.
+func (mr *MockContactListRepositoryMockRecorder) ResubscribeContactToList(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResubscribeContactToList", reflect.TypeOf((*MockContactListRepository)(nil).ResubscribeContactToList), arg0, arg1, arg2, arg3)
 }
 
 // UpdateContactListStatus mocks base method.

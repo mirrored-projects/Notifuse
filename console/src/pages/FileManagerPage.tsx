@@ -1,15 +1,16 @@
-import { useState, useEffect } from 'react'
-import { App } from 'antd'
+import { App, Result } from 'antd'
 import { useLingui } from '@lingui/react/macro'
 import { FileManager } from '../components/file_manager/fileManager'
-import { FileManagerProps } from '../components/file_manager/interfaces'
-import { StorageObject } from '../components/file_manager/interfaces'
+import type { FileManagerProps } from '../components/file_manager/interfaces'
 import { useParams, useSearch, useNavigate } from '@tanstack/react-router'
 import { useAuth } from '../contexts/AuthContext'
 import { workspaceService } from '../services/api/workspace'
 import { Workspace, FileManagerSettings } from '../services/api/types'
 import { useWorkspacePermissions } from '../contexts/AuthContext'
 import { workspaceFileManagerRoute } from '../router'
+import type { FileManagerSearch } from '../lib/searchParams'
+import { canEditStorageSettings, canReadFiles, canWriteFiles } from '../components/file_manager/fileRights'
+import { savedFileManagerSettings } from '../components/file_manager/settingsPayload'
 
 export function FileManagerPage() {
   const { t } = useLingui()
@@ -17,36 +18,31 @@ export function FileManagerPage() {
   const search = useSearch({ from: workspaceFileManagerRoute.id })
   const navigate = useNavigate()
   const { workspaces, refreshWorkspaces } = useAuth()
-  const { permissions } = useWorkspacePermissions(workspaceId)
-  const [currentWorkspace, setCurrentWorkspace] = useState<Workspace | null>(null)
+  const { permissions, role, loading: permissionsLoading } = useWorkspacePermissions(workspaceId)
   const { message } = App.useApp()
-
-  // Initialize settings from the current workspace
-  useEffect(() => {
-    if (workspaceId && workspaces.length > 0) {
-      const workspace = workspaces.find((w) => w.id === workspaceId)
-      if (workspace) {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
-        setCurrentWorkspace(workspace)
-      }
-    }
-  }, [workspaceId, workspaces])
+  const currentWorkspace: Workspace | null = workspaces.find((w) => w.id === workspaceId) ?? null
 
   const handleError = (error: Error) => {
     console.error('File manager error:', error)
     message.error(t`An error occurred with the file manager`)
   }
 
-  const handleSelect = (items: StorageObject[]) => {
-    console.log('Selected items:', items)
-    // Handle selected items as needed
-  }
-
+  // Opening a folder closes the preview: its file belongs to the folder left.
   const handlePathChange = (newPath: string) => {
     navigate({
       to: workspaceFileManagerRoute.to,
       params: { workspaceId },
       search: { path: newPath || undefined }
+    })
+  }
+
+  // The previewed file, replaced rather than pushed: J and K would fill the history.
+  const handleFileChange = (key: string | undefined) => {
+    navigate({
+      to: workspaceFileManagerRoute.to,
+      params: { workspaceId },
+      search: (prev: FileManagerSearch) => ({ ...prev, file: key }),
+      replace: true
     })
   }
 
@@ -62,16 +58,7 @@ export function FileManagerPage() {
         ...currentWorkspace,
         settings: {
           ...currentWorkspace.settings,
-          file_manager: {
-            provider: newSettings.provider,
-            endpoint: newSettings.endpoint,
-            access_key: newSettings.access_key,
-            bucket: newSettings.bucket,
-            region: newSettings.region,
-            secret_key: newSettings.secret_key,
-            cdn_endpoint: newSettings.cdn_endpoint,
-            force_path_style: newSettings.force_path_style
-          }
+          file_manager: savedFileManagerSettings(newSettings)
         }
       })
 
@@ -87,10 +74,14 @@ export function FileManagerPage() {
 
   const fileManagerProps: FileManagerProps = {
     currentPath: '',
+    workspaceId,
     controlledPath: search.path || '',
     onPathChange: handlePathChange,
+    controlledFile: search.file,
+    onFileChange: handleFileChange,
     onError: handleError,
-    onSelect: handleSelect,
+    // The page inserts nothing: files are only managed here.
+    onSelect: () => {},
     height: 600,
     acceptFileType: '*',
     acceptItem: () => true,
@@ -102,26 +93,21 @@ export function FileManagerPage() {
       access_key: currentWorkspace?.settings?.file_manager?.access_key || '',
       bucket: currentWorkspace?.settings?.file_manager?.bucket || '',
       region: currentWorkspace?.settings?.file_manager?.region || '',
-      secret_key: currentWorkspace?.settings?.file_manager?.secret_key || '',
+      has_secret_key: currentWorkspace?.settings?.file_manager?.has_secret_key,
+      secret_key_hint: currentWorkspace?.settings?.file_manager?.secret_key_hint,
       cdn_endpoint: currentWorkspace?.settings?.file_manager?.cdn_endpoint || '',
       force_path_style: currentWorkspace?.settings?.file_manager?.force_path_style
     },
     onUpdateSettings: handleUpdateSettings,
-    readOnly: !permissions?.templates?.write
+    readOnly: !canWriteFiles(permissions, role),
+    canEditSettings: canEditStorageSettings(role)
   }
 
-  // console.log('fileManagerProps', fileManagerProps)
-  // console.log('currentWorkspace', currentWorkspace)
+  if (permissionsLoading && role === undefined) return null
+  // The server refuses the listing too; this says so instead of showing an error.
+  if (!canReadFiles(permissions, role)) {
+    return <Result status="403" title={t`You don't have access to the files`} />
+  }
 
-  return (
-    <div className="p-6">
-      <div className="flex justify-between items-center mb-6">
-        <div className="text-2xl font-medium">{t`File Manager`}</div>
-      </div>
-
-      <div className="border border-gray-200 rounded-md p-4">
-        <FileManager {...fileManagerProps} />
-      </div>
-    </div>
-  )
+  return <FileManager {...fileManagerProps} />
 }

@@ -1,10 +1,15 @@
 package domain
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -62,6 +67,9 @@ var ValidEventKinds = []string{
 	// lands in the generic email.updated kind. Enabling them needs a send-loop guard first.
 	"email.opened", "email.clicked",
 	"email.bounced", "email.complained", "email.unsubscribed",
+	// A link of an email clicked for the first time through a signed token. Takes the
+	// optional link_url, broadcast_id and template_id filters.
+	"email.link_clicked",
 	// Custom events (require custom_event_name)
 	"custom_event",
 }
@@ -103,6 +111,9 @@ func (t NodeType) IsValid() bool {
 		return false
 	}
 }
+
+// ErrContactAutomationNotFound is returned when a contact's journey does not exist.
+var ErrContactAutomationNotFound = errors.New("contact automation not found")
 
 // ContactAutomationStatus represents the status of a contact's journey in an automation
 type ContactAutomationStatus string
@@ -154,8 +165,52 @@ type TimelineTriggerConfig struct {
 	SegmentID       *string          `json:"segment_id,omitempty"`        // Required for segment.* events
 	CustomEventName *string          `json:"custom_event_name,omitempty"` // Required for custom_event
 	UpdatedFields   []string         `json:"updated_fields,omitempty"`    // For contact.updated: only trigger on these field changes
+	LinkURL         *string          `json:"link_url,omitempty"`          // For email.link_clicked: case-insensitive substring of the clicked URL
+	BroadcastID     *string          `json:"broadcast_id,omitempty"`      // For email.link_clicked: the broadcast that sent the email
+	TemplateID      *string          `json:"template_id,omitempty"`       // For email.link_clicked: the template the email was sent with
 	Conditions      *TreeNode        `json:"conditions"`                  // Reuse segments condition system
 	Frequency       TriggerFrequency `json:"frequency"`
+}
+
+// MaxClickedURLLength bounds the destination URLs a click records in clicked_links, and so
+// the link_url an email.link_clicked trigger can usefully match.
+const MaxClickedURLLength = 2048
+
+// MaxTriggerIDFilterLength bounds the broadcast_id and template_id filters of an
+// email.link_clicked trigger: the IDs they match are far shorter, and the value is compiled
+// into the trigger's SQL.
+const MaxTriggerIDFilterLength = 64
+
+// validateLinkClickFilters checks the filters only an email.link_clicked trigger takes. Their
+// values reach the trigger's WHEN clause as SQL literals; a NUL byte cannot be stored in one.
+func (c *TimelineTriggerConfig) validateLinkClickFilters() error {
+	filters := []struct {
+		name  string
+		value *string
+	}{{"link_url", c.LinkURL}, {"broadcast_id", c.BroadcastID}, {"template_id", c.TemplateID}}
+	for _, f := range filters {
+		if f.value == nil || *f.value == "" {
+			continue
+		}
+		if c.EventKind != "email.link_clicked" {
+			return fmt.Errorf("%s can only be used with the email.link_clicked event kind", f.name)
+		}
+		if strings.ContainsRune(*f.value, 0) {
+			return fmt.Errorf("%s must not contain a NUL byte", f.name)
+		}
+		if strings.TrimSpace(*f.value) != *f.value {
+			return fmt.Errorf("%s must not start or end with whitespace", f.name)
+		}
+	}
+	if c.LinkURL != nil && len(*c.LinkURL) > MaxClickedURLLength {
+		return fmt.Errorf("link_url must be at most %d characters", MaxClickedURLLength)
+	}
+	for _, f := range filters[1:] {
+		if f.value != nil && len(*f.value) > MaxTriggerIDFilterLength {
+			return fmt.Errorf("%s must be at most %d characters", f.name, MaxTriggerIDFilterLength)
+		}
+	}
+	return nil
 }
 
 // Validate validates the trigger configuration
@@ -186,10 +241,27 @@ func (c *TimelineTriggerConfig) Validate() error {
 		}
 	}
 
+	if err := c.validateLinkClickFilters(); err != nil {
+		return err
+	}
+
 	// custom_event requires custom_event_name
 	if c.EventKind == "custom_event" {
 		if c.CustomEventName == nil || *c.CustomEventName == "" {
 			return fmt.Errorf("custom_event_name is required for custom events")
+		}
+	}
+
+	// Conditions reach the database as generated SQL, so a malformed tree must be
+	// caught here rather than at CREATE TRIGGER, where the caller only ever sees a 500.
+	if c.Conditions != nil {
+		if err := c.Conditions.Validate(); err != nil {
+			return fmt.Errorf("invalid trigger conditions: %w", err)
+		}
+		// Trigger conditions are compiled into a function that runs on a timeline write; an
+		// expiry is the passage of time, which writes nothing.
+		if c.Conditions.HasRetentionLeaf() {
+			return fmt.Errorf("invalid trigger conditions: the data retention condition cannot start an automation; trigger on segment.joined for a segment that uses it instead")
 		}
 	}
 
@@ -202,16 +274,6 @@ type AutomationStats struct {
 	Completed int64 `json:"completed"`
 	Exited    int64 `json:"exited"`
 	Failed    int64 `json:"failed"`
-}
-
-// AutomationNodeStats holds statistics for a single automation node
-type AutomationNodeStats struct {
-	NodeID    string `json:"node_id"`
-	NodeType  string `json:"node_type"`
-	Entered   int64  `json:"entered"`
-	Completed int64  `json:"completed"`
-	Failed    int64  `json:"failed"`
-	Skipped   int64  `json:"skipped"`
 }
 
 // Automation represents an email marketing automation workflow
@@ -230,6 +292,62 @@ type Automation struct {
 	CreatedAt   time.Time              `json:"created_at"`
 	UpdatedAt   time.Time              `json:"updated_at"`
 	DeletedAt   *time.Time             `json:"deleted_at,omitempty"` // Soft-delete timestamp
+
+	// These record that the body this automation was decoded from named no exit_on_reply,
+	// and no list_id. Both fields have a meaningful zero — reply detection off, and no list
+	// at all — so without this an update reads "the caller said nothing" as an instruction
+	// to switch reply detection off and to detach the automation from its list.
+	//
+	// Zero means SPECIFIED, so an automation assembled in Go — which has no body to read a
+	// key set from — keeps meaning exactly what its fields say.
+	exitOnReplyOmitted bool
+	listIDOmitted      bool
+}
+
+// UnmarshalJSON decodes an automation and records whether the body named exit_on_reply and
+// list_id.
+//
+// Every other field an update replaces is either something Validate insists on, or shaped
+// so that its absence is visible in the decoded value; these two are a plain bool and a
+// plain string, so the decode is the last place that can tell an absent key from a
+// deliberate "off" or a deliberate removal.
+//
+// A null counts as omitted for both: there is no bool and no list id a null could have
+// meant, so it can only be a serializer writing out an absent optional.
+func (a *Automation) UnmarshalJSON(data []byte) error {
+	type wire Automation // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+
+	*a = Automation(decoded)
+	a.exitOnReplyOmitted = jsonKeyOmitted(keys, "exit_on_reply")
+	a.listIDOmitted = jsonKeyOmitted(keys, "list_id")
+	return nil
+}
+
+// jsonKeyOmitted reports whether a decoded body left key out, a null counting as left out.
+func jsonKeyOmitted(keys map[string]json.RawMessage, key string) bool {
+	raw, present := keys[key]
+	return !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// ExitOnReplySpecified reports whether this automation carries an opinion about
+// exit_on_reply. It is false only for one decoded from a body that never named the key.
+func (a *Automation) ExitOnReplySpecified() bool {
+	return !a.exitOnReplyOmitted
+}
+
+// ListIDSpecified reports whether this automation carries an opinion about list_id. It is
+// false only for one decoded from a body that never named the key.
+func (a *Automation) ListIDSpecified() bool {
+	return !a.listIDOmitted
 }
 
 // GetNodeByID finds a node in the automation's Nodes array by ID
@@ -384,6 +502,63 @@ func HasEmailNodes(nodes []*AutomationNode) bool {
 	return false
 }
 
+// RequiredListIDs returns the lists this automation cannot run on once they are deleted, in
+// the order it first names them. A list a live automation requires cannot be deleted, and an
+// automation cannot go live while a list it requires is deleted.
+//
+//   - Its own list, when it sends email: the email step reads that list for every message,
+//     and fails each contact that reaches it once the list is gone.
+//   - The list a list event triggers on: deleting the list removes every member, which fires
+//     a list.removed trigger for all of them at once, and a trigger on any other list event
+//     is left on a list that the subscribe API and the notification center refuse.
+//   - The list an add-to-list step writes to: the step would add contacts to a deleted list
+//     and send list webhooks for it.
+//
+// Deleting a list removes its members, and membership is all a list condition, a list-status
+// branch or a remove-from-list step asks about, so those keep working and are not required.
+// Nor is the own list of an automation that sends no email, since nothing else reads it.
+func (a *Automation) RequiredListIDs() []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+
+	sendsEmail := false
+	for _, node := range a.Nodes {
+		if node != nil && node.Type == NodeTypeEmail {
+			sendsEmail = true
+			break
+		}
+	}
+	if sendsEmail {
+		add(a.ListID)
+	}
+
+	if a.Trigger != nil && a.Trigger.ListID != nil && strings.HasPrefix(a.Trigger.EventKind, "list.") {
+		add(*a.Trigger.ListID)
+	}
+
+	for _, node := range a.Nodes {
+		if node == nil || node.Type != NodeTypeAddToList {
+			continue
+		}
+		if listID, ok := node.Config["list_id"].(string); ok {
+			add(listID)
+		}
+	}
+
+	return ids
+}
+
+// AutomationRef names an automation in an answer that has to tell the caller which ones are
+// involved.
+type AutomationRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // ContactAutomation tracks a contact's journey through an automation
 type ContactAutomation struct {
 	ID            string                  `json:"id"`
@@ -484,8 +659,16 @@ func (e *NodeExecution) Validate() error {
 
 // Node configuration types
 
+// NodeConfigDescription is the optional author-facing description shown under a node's title on the
+// automation canvas. It is display-only - no executor reads it - and lives in the node's config bag,
+// so it needs no schema change. Embedded rather than repeated so the JSON key is defined once.
+type NodeConfigDescription struct {
+	Description string `json:"description,omitempty"`
+}
+
 // DelayNodeConfig configures a delay node
 type DelayNodeConfig struct {
+	NodeConfigDescription
 	Duration int    `json:"duration"`
 	Unit     string `json:"unit"` // "minutes", "hours", "days"
 }
@@ -506,6 +689,7 @@ func (c DelayNodeConfig) Validate() error {
 
 // EmailNodeConfig configures an email node
 type EmailNodeConfig struct {
+	NodeConfigDescription
 	TemplateID      string  `json:"template_id"`
 	IntegrationID   *string `json:"integration_id,omitempty"`
 	SubjectOverride *string `json:"subject_override,omitempty"`
@@ -530,13 +714,14 @@ type BranchPath struct {
 
 // BranchNodeConfig configures a branch node
 type BranchNodeConfig struct {
+	NodeConfigDescription
 	Paths         []BranchPath `json:"paths"`
 	DefaultPathID string       `json:"default_path_id"`
 }
 
 // FilterNodeConfig configures a filter node
 type FilterNodeConfig struct {
-	Description    string    `json:"description,omitempty"`
+	NodeConfigDescription
 	Conditions     *TreeNode `json:"conditions"`
 	ContinueNodeID string    `json:"continue_node_id"`
 	ExitNodeID     string    `json:"exit_node_id"`
@@ -544,6 +729,7 @@ type FilterNodeConfig struct {
 
 // AddToListNodeConfig configures an add-to-list node
 type AddToListNodeConfig struct {
+	NodeConfigDescription
 	ListID   string                 `json:"list_id"`
 	Status   string                 `json:"status"` // "active", "pending"
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
@@ -562,6 +748,7 @@ func (c AddToListNodeConfig) Validate() error {
 
 // RemoveFromListNodeConfig configures a remove-from-list node
 type RemoveFromListNodeConfig struct {
+	NodeConfigDescription
 	ListID string `json:"list_id"`
 }
 
@@ -576,6 +763,7 @@ func (c RemoveFromListNodeConfig) Validate() error {
 // ListStatusBranchNodeConfig configures a list status branch node
 // This node checks a contact's subscription status in a list and branches accordingly
 type ListStatusBranchNodeConfig struct {
+	NodeConfigDescription
 	ListID          string `json:"list_id"`             // List to check status in
 	NotInListNodeID string `json:"not_in_list_node_id"` // Next node when contact is not in list
 	ActiveNodeID    string `json:"active_node_id"`      // Next node when status is "active"
@@ -620,6 +808,7 @@ func (v ABTestVariant) Validate() error {
 
 // ABTestNodeConfig configures an A/B test node
 type ABTestNodeConfig struct {
+	NodeConfigDescription
 	Variants []ABTestVariant `json:"variants"`
 }
 
@@ -652,8 +841,49 @@ func (c ABTestNodeConfig) Validate() error {
 
 // WebhookNodeConfig configures a webhook node
 type WebhookNodeConfig struct {
+	NodeConfigDescription
 	URL    string  `json:"url"`
 	Secret *string `json:"secret,omitempty"` // Optional: becomes Authorization: Bearer <secret>
+}
+
+// webhookSecretKey is the key of WebhookNodeConfig.Secret in a node's stored config.
+const webhookSecretKey = "secret"
+
+// WithoutWebhookSecrets returns a copy of the automation whose webhook nodes carry no secret,
+// for a caller who may read automations but not write them: the secret is a bearer credential
+// for the webhook's endpoint, and reading an automation is not a reason to hold it. A writer
+// keeps it, since the console edits it and a writer could capture it anyway by changing the URL.
+//
+// The automation itself is left untouched, so an object a cache or another caller holds is
+// never changed. Nodes other than webhooks are shared with it, not copied.
+func (a *Automation) WithoutWebhookSecrets() *Automation {
+	if a == nil {
+		return nil
+	}
+	redacted := *a
+	if a.Nodes == nil {
+		return &redacted
+	}
+	redacted.Nodes = make([]*AutomationNode, len(a.Nodes))
+	for i, node := range a.Nodes {
+		if node == nil || node.Type != NodeTypeWebhook {
+			redacted.Nodes[i] = node
+			continue
+		}
+		if _, ok := node.Config[webhookSecretKey]; !ok {
+			redacted.Nodes[i] = node
+			continue
+		}
+		nodeCopy := *node
+		nodeCopy.Config = make(map[string]interface{}, len(node.Config)-1)
+		for key, value := range node.Config {
+			if key != webhookSecretKey {
+				nodeCopy.Config[key] = value
+			}
+		}
+		redacted.Nodes[i] = &nodeCopy
+	}
+	return &redacted
 }
 
 // Validate validates the webhook node config
@@ -700,12 +930,30 @@ type AutomationRepository interface {
 	List(ctx context.Context, workspaceID string, filter AutomationFilter) ([]*Automation, int, error)
 	Update(ctx context.Context, workspaceID string, automation *Automation) error
 	UpdateTx(ctx context.Context, tx *sql.Tx, workspaceID string, automation *Automation) error
+	// UpdateIfStatus persists the automation only while its stored status is still
+	// expectedStatus (optimistic lock). Returns false (no error) when no row was updated —
+	// another transition changed the status between the caller's read and this write — so a
+	// status transition can stop instead of overwriting it from a stale read, and before
+	// emitting the trigger DDL its stale read decided on.
+	//
+	// A write that leaves the automation live is refused with *AutomationDeletedListError
+	// when a list it requires (RequiredListIDs) is deleted or does not exist. The check and
+	// the write share a transaction that holds those lists, so a list deletion cannot slip in
+	// between.
+	//
+	// The status is all it compares: another update that left the automation live in between
+	// is not noticed, and is overwritten.
+	UpdateIfStatus(ctx context.Context, workspaceID string, automation *Automation, expectedStatus AutomationStatus) (bool, error)
 	Delete(ctx context.Context, workspaceID, id string) error
 	DeleteTx(ctx context.Context, tx *sql.Tx, workspaceID, id string) error
 
 	// Trigger management (dynamic SQL execution)
 	CreateAutomationTrigger(ctx context.Context, workspaceID string, automation *Automation) error
 	DropAutomationTrigger(ctx context.Context, workspaceID, automationID string) error
+	// DropAutomationTriggerWithLockTimeout drops the trigger like DropAutomationTrigger, but
+	// waits for the lock on contact_timeline no longer than CreateAutomationTrigger does, and
+	// fails instead: every write to contact_timeline queues behind a DROP TRIGGER waiting there.
+	DropAutomationTriggerWithLockTimeout(ctx context.Context, workspaceID, automationID string) error
 
 	// Contact automation operations
 	GetContactAutomation(ctx context.Context, workspaceID, id string) (*ContactAutomation, error)
@@ -719,7 +967,16 @@ type AutomationRepository interface {
 	// was updated — i.e. the journey was concurrently exited (e.g. by a reply
 	// interrupt) — so the executor stops instead of clobbering the exit.
 	UpdateContactAutomationIfActive(ctx context.Context, workspaceID string, ca *ContactAutomation) (bool, error)
-	GetScheduledContactAutomations(ctx context.Context, workspaceID string, beforeTime time.Time, limit int) ([]*ContactAutomation, error)
+	// ClaimScheduledContactAutomations takes up to limit due journeys of live automations and
+	// moves their scheduled_at to now + lease in the same statement, so that no other instance
+	// takes them meanwhile. Each journey's ScheduledAt is its claim token.
+	ClaimScheduledContactAutomations(ctx context.Context, workspaceID string, limit int, lease time.Duration) ([]*ContactAutomation, error)
+	// RenewContactAutomationClaim extends a claim to now + lease while the journey is active and
+	// still holds token; false when another instance claimed it since or it ended.
+	RenewContactAutomationClaim(ctx context.Context, workspaceID, id string, token time.Time, lease time.Duration) (bool, error)
+	// ReleaseContactAutomationClaim makes a claimed journey due now while it is active and still
+	// holds token; false when another instance claimed it since or it ended.
+	ReleaseContactAutomationClaim(ctx context.Context, workspaceID, id string, token time.Time) (bool, error)
 
 	// ExitContactJourneysOnReply marks the contact's active journeys as exited
 	// (with the given reason) when their automation has exit_on_reply enabled. When
@@ -730,8 +987,9 @@ type AutomationRepository interface {
 	// number of journeys exited.
 	ExitContactJourneysOnReply(ctx context.Context, workspaceID, contactEmail string, automationID *string, reason string, before time.Time) (int, error)
 
-	// Global scheduling (across all workspaces with round-robin)
-	GetScheduledContactAutomationsGlobal(ctx context.Context, beforeTime time.Time, limit int) ([]*ContactAutomationWithWorkspace, error)
+	// Global scheduling (across all workspaces with round-robin). It returns the journeys it
+	// claimed with the errors of the workspaces it skipped.
+	ClaimScheduledContactAutomationsGlobal(ctx context.Context, limit int, lease time.Duration) ([]*ContactAutomationWithWorkspace, error)
 
 	// Node execution logging
 	CreateNodeExecution(ctx context.Context, workspaceID string, entry *NodeExecution) error
@@ -744,6 +1002,15 @@ type AutomationRepository interface {
 	UpdateAutomationStats(ctx context.Context, workspaceID, automationID string, stats *AutomationStats) error
 	UpdateAutomationStatsTx(ctx context.Context, tx *sql.Tx, workspaceID, automationID string, stats *AutomationStats) error
 	IncrementAutomationStat(ctx context.Context, workspaceID, automationID, statName string) error
+
+	// Results
+	// CountJourneysByStatus counts the journeys of each automation by status, keyed by
+	// automation ID. An automation without journey is absent.
+	CountJourneysByStatus(ctx context.Context, workspaceID string, automationIDs []string) (map[string]JourneyCounts, error)
+	// GetNodeStats reads the results of each step of an automation that executions
+	// reached, the period bounding the time executions entered their step (both nil: all
+	// time). The email counters are read only when withEmail.
+	GetNodeStats(ctx context.Context, workspaceID, automationID string, since, until *time.Time, withEmail bool) (*NodeStatsRaw, error)
 }
 
 //go:generate mockgen -destination mocks/mock_automation_service.go -package mocks github.com/Notifuse/notifuse/internal/domain AutomationService
@@ -763,6 +1030,13 @@ type AutomationService interface {
 
 	// Node executions/debugging
 	GetContactNodeExecutions(ctx context.Context, workspaceID, automationID, email string) (*ContactAutomation, []*NodeExecution, error)
+
+	// Results
+	// CountJourneys counts the journeys of each automation by status, with zeros for an
+	// automation without journey.
+	CountJourneys(ctx context.Context, workspaceID string, automationIDs []string) (map[string]JourneyCounts, error)
+	// GetNodeStats returns the results of every step of the automation's graph.
+	GetNodeStats(ctx context.Context, workspaceID, automationID string, since, until *time.Time) (*NodeStatsResponse, error)
 }
 
 // HTTP Request/Response types for automation API
@@ -847,6 +1121,8 @@ type ListAutomationsRequest struct {
 	ListID      string             `json:"list_id,omitempty"`
 	Limit       int                `json:"limit,omitempty"`
 	Offset      int                `json:"offset,omitempty"`
+	// WithJourneyCounts adds the journey counts of each listed automation to the response.
+	WithJourneyCounts bool `json:"with_journey_counts,omitempty"`
 }
 
 // FromURLParams parses the request from URL parameters
@@ -872,6 +1148,13 @@ func (r *ListAutomationsRequest) FromURLParams(params map[string][]string) error
 		var offset int
 		_, _ = fmt.Sscanf(v[0], "%d", &offset)
 		r.Offset = offset
+	}
+	if v, ok := params["with_journey_counts"]; ok && len(v) > 0 && v[0] != "" {
+		withCounts, err := strconv.ParseBool(v[0])
+		if err != nil {
+			return fmt.Errorf("invalid with_journey_counts parameter: must be a boolean")
+		}
+		r.WithJourneyCounts = withCounts
 	}
 	return r.Validate()
 }

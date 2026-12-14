@@ -1,139 +1,135 @@
-import { Menu, Divider } from 'antd'
-import {
-  TeamOutlined,
-  TagsOutlined,
-  SettingOutlined,
-  ExclamationCircleOutlined,
-  MailOutlined
-} from '@ant-design/icons'
+import type { ReactNode } from 'react'
+import type { MessageDescriptor } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
+import { BadgeCheck, Blocks, BookOpen, Braces, ChartLine, Hourglass, Mail, Plug, ScrollText, Send, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Users, Webhook } from 'lucide-react'
+import { RailItem, RailSection } from '../layout'
 
-export type SettingsSection =
-  | 'team'
-  | 'integrations'
-  | 'webhooks'
-  | 'custom-fields'
-  | 'smtp-bridge'
-  | 'general'
-  | 'blog'
-  | 'danger-zone'
+/**
+ * The rail's groups, in their order. The menu keys are cast to SettingsSection on click, so a
+ * stale key here would reach the router unchallenged: the sections stay a runtime value a test
+ * walks, and the type derives from it.
+ */
+export const SETTINGS_GROUPS = [
+  { title: msg`Workspace`, sections: ['general', 'team'] },
+  { title: msg({ message: 'Integrations', context: 'section' }), sections: ['email-sending', 'webhooks', 'smtp-bridge', 'apps'] },
+  { title: msg`Content`, sections: ['custom-fields', 'blog', 'web-analytics'] },
+  { title: msg`AI`, sections: ['ai-assistant', 'mcp'] },
+  // Licence is deployment-wide rather than workspace-wide, and rendered only for a root user —
+  // but listed here unconditionally, because this list is what makes a URL valid and a root user
+  // must be able to reach /settings/licence from the banner whatever workspace they are in.
+  { title: msg`Security`, sections: ['signup-protection', 'audit-logs', 'data-retention', 'licence', 'danger-zone'] }
+] as const satisfies ReadonlyArray<{ title: MessageDescriptor; sections: readonly string[] }>
+
+export type SettingsSection = (typeof SETTINGS_GROUPS)[number]['sections'][number]
+
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = SETTINGS_GROUPS.flatMap(
+  (group) => group.sections
+)
+
+/**
+ * Sections that moved, and where their old URL now leads: bookmarks, the docs of earlier versions
+ * and links in emails keep working. Domains became the DKIM section of Email sending. Integrations
+ * leads to Email sending too: its links and bookmarks were almost all about an email provider, and
+ * Apps (Supabase, Zapier) is new.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- read by the settings page, which redirects the old URLs
+export const LEGACY_SETTINGS_SECTIONS: Readonly<Record<string, { section: SettingsSection; hash?: string }>> = {
+  domains: { section: 'email-sending', hash: 'dkim' },
+  integrations: { section: 'email-sending' }
+}
+
+/** The section `/settings` and an unknown section open. */
+export const DEFAULT_SETTINGS_SECTION: SettingsSection = 'general'
+
+const ICON_SIZE = 15
+
+const ICONS: Record<SettingsSection, ReactNode> = {
+  general: <SlidersHorizontal size={ICON_SIZE} />,
+  team: <Users size={ICON_SIZE} />,
+  'email-sending': <Send size={ICON_SIZE} />,
+  webhooks: <Webhook size={ICON_SIZE} />,
+  'smtp-bridge': <Mail size={ICON_SIZE} />,
+  apps: <Blocks size={ICON_SIZE} />,
+  'custom-fields': <Braces size={ICON_SIZE} />,
+  blog: <BookOpen size={ICON_SIZE} />,
+  'web-analytics': <ChartLine size={ICON_SIZE} />,
+  'ai-assistant': <Sparkles size={ICON_SIZE} />,
+  mcp: <Plug size={ICON_SIZE} />,
+  'signup-protection': <ShieldCheck size={ICON_SIZE} />,
+  'audit-logs': <ScrollText size={ICON_SIZE} />,
+  'data-retention': <Hourglass size={ICON_SIZE} />,
+  licence: <BadgeCheck size={ICON_SIZE} />,
+  'danger-zone': <ShieldAlert size={ICON_SIZE} />
+}
+
+const LABELS: Record<SettingsSection, MessageDescriptor> = {
+  general: msg`General`,
+  team: msg`Team & API keys`,
+  'email-sending': msg`Email sending`,
+  webhooks: msg`Webhooks`,
+  'smtp-bridge': msg`SMTP bridge`,
+  apps: msg`Apps`,
+  'custom-fields': msg`Custom fields`,
+  blog: msg`Blog`,
+  'web-analytics': msg`Web analytics`,
+  'ai-assistant': msg`Assistant`,
+  mcp: msg`MCP`,
+  'signup-protection': msg`Captcha`,
+  'audit-logs': msg`Audit log`,
+  'data-retention': msg`Data retention`,
+  licence: msg`Licence`,
+  'danger-zone': msg`Danger zone`
+}
 
 interface SettingsSidebarProps {
   activeSection: SettingsSection
   onSectionChange: (section: SettingsSection) => void
   isOwner: boolean
+  // Root, not owner: the licence covers the deployment, and the server's own licence endpoints
+  // are gated on requireRootUser rather than on workspace ownership.
+  isRoot: boolean
 }
 
-export function SettingsSidebar({ activeSection, onSectionChange, isOwner }: SettingsSidebarProps) {
-  const { t } = useLingui()
+export function SettingsSidebar({ activeSection, onSectionChange, isOwner, isRoot }: SettingsSidebarProps) {
+  const { i18n } = useLingui()
 
-  const menuItems = [
-    {
-      key: 'team',
-      icon: <TeamOutlined />,
-      label: t`Team`
-    },
-    {
-      key: 'integrations',
-      icon: (
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="lucide lucide-blocks-icon lucide-blocks"
-        >
-          <path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" />
-          <rect x="14" y="2" width="8" height="8" rx="1" />
-        </svg>
-      ),
-      label: t`Integrations`
-    },
-    {
-      key: 'webhooks',
-      icon: (
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="lucide lucide-webhook"
-        >
-          <path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2" />
-          <path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06" />
-          <path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8" />
-        </svg>
-      ),
-      label: t`Webhooks`
-    },
-    {
-      key: 'blog',
-      icon: (
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="lucide lucide-pen-line-icon lucide-pen-line"
-        >
-          <path d="M13 21h8" />
-          <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
-        </svg>
-      ),
-      label: t`Blog`
-    },
-    {
-      key: 'custom-fields',
-      icon: <TagsOutlined />,
-      label: t`Custom Fields`
-    },
-    {
-      key: 'smtp-bridge',
-      icon: <MailOutlined />,
-      label: t`SMTP Bridge`
-    },
-    {
-      key: 'general',
-      icon: <SettingOutlined />,
-      label: t`General`
-    }
-  ]
-
-  // Add danger zone only for owners
-  if (isOwner) {
-    menuItems.push({
-      key: 'danger-zone',
-      icon: <ExclamationCircleOutlined />,
-      label: t`Danger Zone`
-    })
+  const visible = (section: SettingsSection) => {
+    // Retention and deletion are an owner's decisions; the log itself is read under Logs.
+    if (
+      section === 'signup-protection' ||
+      section === 'audit-logs' ||
+      section === 'data-retention' ||
+      section === 'danger-zone'
+    )
+      return isOwner
+    if (section === 'licence') return isRoot
+    return true
   }
 
+  // The rail's title ("Settings") is drawn by RailLayout, which names the navigation after it.
+  // A spacer between the groups, on top of each heading's own room.
   return (
-    <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <div className="text-xl font-medium pt-6 pl-6">{t`Settings`}</div>
-      <Divider className="!my-4" />
-      <Menu
-        mode="inline"
-        selectedKeys={[activeSection]}
-        items={menuItems}
-        onClick={({ key }) => onSectionChange(key as SettingsSection)}
-        style={{ borderRight: 0, backgroundColor: '#F9F9F9' }}
-      />
+    <div className="flex flex-col gap-3">
+      {SETTINGS_GROUPS.map((group) => {
+        const sections = group.sections.filter(visible)
+        // A group without a visible entry disappears (Security for a member who is not root).
+        if (sections.length === 0) return null
+        return (
+          <RailSection key={group.sections[0]} title={i18n._(group.title)}>
+            {sections.map((section) => (
+              <RailItem
+                key={section}
+                icon={ICONS[section]}
+                label={i18n._(LABELS[section])}
+                active={section === activeSection}
+                tone={section === 'danger-zone' ? 'danger' : undefined}
+                onClick={() => onSectionChange(section)}
+              />
+            ))}
+          </RailSection>
+        )
+      })}
     </div>
   )
 }

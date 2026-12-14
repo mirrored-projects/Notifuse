@@ -2,6 +2,8 @@ package analytics
 
 import (
 	"database/sql/driver"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +93,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					Granularity: "day",
 				}},
 			},
-			expectedSQL: "SELECT (COUNT(*)) AS count, (DATE_TRUNC('day', created_at)) AS created_at_day FROM message_history GROUP BY created_at_day",
+			expectedSQL: "SELECT (COUNT(*)) AS count, (DATE_TRUNC('day', created_at AT TIME ZONE 'UTC')) AS created_at_day FROM message_history GROUP BY created_at_day",
 		},
 		{
 			name: "query with timezone",
@@ -145,7 +147,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					Values:   []string{"example"},
 				}},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1",
+			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1 ESCAPE '\\'",
 			expectedArgs: []interface{}{"%example%"},
 		},
 		{
@@ -159,8 +161,13 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					DateRange:   &[2]string{"2024-01-01", "2024-12-31"},
 				}},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count, (DATE_TRUNC('day', created_at)) AS created_at_day FROM message_history WHERE created_at >= $1 AND created_at <= $2 GROUP BY created_at_day",
-			expectedArgs: []interface{}{"2024-01-01", "2024-12-31"},
+			expectedSQL: "SELECT (COUNT(*)) AS count, (DATE_TRUNC('day', created_at AT TIME ZONE 'UTC')) AS created_at_day FROM message_history WHERE created_at >= $1 AND created_at < $2 GROUP BY created_at_day",
+			// A bare end date covers its whole day, so the bound is the midnight
+			// after 2024-12-31, excluded.
+			expectedArgs: []interface{}{
+				time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+			},
 		},
 		{
 			name: "query with order by",
@@ -172,7 +179,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					"count": "desc",
 				},
 			},
-			expectedSQL: "SELECT (COUNT(*)) AS count, contact_email AS contact_email FROM message_history GROUP BY contact_email ORDER BY COUNT(*) DESC",
+			expectedSQL: "SELECT (COUNT(*)) AS count, contact_email AS contact_email FROM message_history GROUP BY contact_email ORDER BY COUNT(*) DESC NULLS LAST",
 		},
 		{
 			name: "query with limit and offset",
@@ -205,8 +212,12 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 				},
 				Limit: intPtr(100),
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count, (COUNT(*) FILTER (WHERE sent_at IS NOT NULL)) AS count_sent, contact_email AS contact_email, (DATE_TRUNC('day', created_at)) AS created_at_day FROM message_history WHERE broadcast_id <> $1 AND created_at >= $2 AND created_at <= $3 GROUP BY contact_email, created_at_day ORDER BY created_at DESC LIMIT 100",
-			expectedArgs: []interface{}{"test-broadcast", "2024-01-01", "2024-12-31"},
+			expectedSQL: "SELECT (COUNT(*)) AS count, (COUNT(*) FILTER (WHERE sent_at IS NOT NULL)) AS count_sent, contact_email AS contact_email, (DATE_TRUNC('day', created_at AT TIME ZONE 'UTC')) AS created_at_day FROM message_history WHERE broadcast_id <> $1 AND created_at >= $2 AND created_at < $3 GROUP BY contact_email, created_at_day ORDER BY created_at_day DESC LIMIT 100",
+			expectedArgs: []interface{}{
+				"test-broadcast",
+				time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+			},
 		},
 		{
 			name: "invalid measure",
@@ -286,7 +297,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					Values:   []string{"admin"},
 				}},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1",
+			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1 ESCAPE '\\'",
 			expectedArgs: []interface{}{"admin%"},
 		},
 		{
@@ -300,7 +311,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					Values:   []string{".gov"},
 				}},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1",
+			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE contact_email LIKE $1 ESCAPE '\\'",
 			expectedArgs: []interface{}{"%.gov"},
 		},
 		{
@@ -314,8 +325,12 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					Values:   []string{"2024-01-01", "2024-03-31"},
 				}},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE (created_at >= $1 AND created_at <= $2)",
-			expectedArgs: []interface{}{"2024-01-01", "2024-03-31"},
+			// Read as a time dimension's dateRange: the bare end date covers its whole day.
+			expectedSQL: "SELECT (COUNT(*)) AS count FROM message_history WHERE (created_at >= $1 AND created_at < $2)",
+			expectedArgs: []interface{}{
+				time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC),
+			},
 		},
 		{
 			name: "query with beforeDate filter",
@@ -329,7 +344,7 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 				}},
 			},
 			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE created_at < $1",
-			expectedArgs: []interface{}{"2024-01-01"},
+			expectedArgs: []interface{}{time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)},
 		},
 		{
 			name: "query with multiple new operators",
@@ -354,8 +369,9 @@ func TestSQLBuilder_BuildSQL(t *testing.T) {
 					},
 				},
 			},
-			expectedSQL:  "SELECT (COUNT(*)) AS count FROM message_history WHERE broadcast_id IS NOT NULL AND contact_email LIKE $1 AND created_at > $2",
-			expectedArgs: []interface{}{"%.com", "2024-01-01"},
+			expectedSQL: "SELECT (COUNT(*)) AS count FROM message_history WHERE broadcast_id IS NOT NULL AND contact_email LIKE $1 ESCAPE '\\' AND created_at >= $2",
+			// After the day named: from the next midnight.
+			expectedArgs: []interface{}{"%.com", time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)},
 		},
 	}
 
@@ -405,7 +421,7 @@ func TestSQLBuilder_buildTimeDimensionSQL(t *testing.T) {
 				Granularity: "hour",
 			},
 			timezone:    "UTC",
-			expectedSQL: "DATE_TRUNC('hour', created_at)",
+			expectedSQL: "DATE_TRUNC('hour', created_at AT TIME ZONE 'UTC')",
 		},
 		{
 			name: "day granularity",
@@ -414,7 +430,7 @@ func TestSQLBuilder_buildTimeDimensionSQL(t *testing.T) {
 				Granularity: "day",
 			},
 			timezone:    "UTC",
-			expectedSQL: "DATE_TRUNC('day', created_at)",
+			expectedSQL: "DATE_TRUNC('day', created_at AT TIME ZONE 'UTC')",
 		},
 		{
 			name: "week granularity",
@@ -423,7 +439,7 @@ func TestSQLBuilder_buildTimeDimensionSQL(t *testing.T) {
 				Granularity: "week",
 			},
 			timezone:    "UTC",
-			expectedSQL: "DATE_TRUNC('week', created_at)",
+			expectedSQL: "DATE_TRUNC('week', created_at AT TIME ZONE 'UTC')",
 		},
 		{
 			name: "month granularity",
@@ -432,7 +448,7 @@ func TestSQLBuilder_buildTimeDimensionSQL(t *testing.T) {
 				Granularity: "month",
 			},
 			timezone:    "UTC",
-			expectedSQL: "DATE_TRUNC('month', created_at)",
+			expectedSQL: "DATE_TRUNC('month', created_at AT TIME ZONE 'UTC')",
 		},
 		{
 			name: "year granularity",
@@ -441,7 +457,7 @@ func TestSQLBuilder_buildTimeDimensionSQL(t *testing.T) {
 				Granularity: "year",
 			},
 			timezone:    "UTC",
-			expectedSQL: "DATE_TRUNC('year', created_at)",
+			expectedSQL: "DATE_TRUNC('year', created_at AT TIME ZONE 'UTC')",
 		},
 		{
 			name: "with timezone",
@@ -526,7 +542,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "contains",
 				Values:   []string{"example"},
 			},
-			expectedSQL:  "contact_email LIKE ?",
+			expectedSQL:  "contact_email LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"%example%"},
 		},
 		{
@@ -614,7 +630,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "notContains",
 				Values:   []string{"spam"},
 			},
-			expectedSQL:  "contact_email NOT LIKE ?",
+			expectedSQL:  "contact_email NOT LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"%spam%"},
 		},
 		{
@@ -624,7 +640,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "startsWith",
 				Values:   []string{"admin"},
 			},
-			expectedSQL:  "contact_email LIKE ?",
+			expectedSQL:  "contact_email LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"admin%"},
 		},
 		{
@@ -634,7 +650,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "notStartsWith",
 				Values:   []string{"test"},
 			},
-			expectedSQL:  "contact_email NOT LIKE ?",
+			expectedSQL:  "contact_email NOT LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"test%"},
 		},
 		{
@@ -644,7 +660,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "endsWith",
 				Values:   []string{".com"},
 			},
-			expectedSQL:  "contact_email LIKE ?",
+			expectedSQL:  "contact_email LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"%.com"},
 		},
 		{
@@ -654,7 +670,7 @@ func TestSQLBuilder_buildFilterCondition(t *testing.T) {
 				Operator: "notEndsWith",
 				Values:   []string{".spam"},
 			},
-			expectedSQL:  "contact_email NOT LIKE ?",
+			expectedSQL:  "contact_email NOT LIKE ? ESCAPE '\\'",
 			expectedArgs: []interface{}{"%.spam"},
 		},
 		{
@@ -1933,7 +1949,7 @@ func TestProcessRows(t *testing.T) {
 			defer func() { _ = rows.Close() }()
 
 			// Test ProcessRows function
-			data, err := ProcessRows(rows, tt.query)
+			data, err := ProcessRows(rows, tt.query, nil, nil)
 			require.NoError(t, err, tt.description)
 
 			// Verify results
@@ -1987,7 +2003,7 @@ func TestProcessRows_ErrorHandling(t *testing.T) {
 	defer func() { _ = rows2.Close() }()
 
 	// This should handle the scanning error
-	data, err := ProcessRows(rows2, query)
+	data, err := ProcessRows(rows2, query, nil, nil)
 	// The error handling depends on the driver, but we expect either an error or empty data
 	if err == nil {
 		// If no error, data should be handled gracefully
@@ -2537,15 +2553,15 @@ func TestFillTimeSeriesGaps(t *testing.T) {
 			},
 			expectedData: []map[string]interface{}{
 				{"count": 10, "category": "A", "created_at_day": "2024-01-01T00:00:00Z"},
-				{"count": 0, "category": "", "created_at_day": "2024-01-02T00:00:00Z"},
+				{"count": 0, "category": "A", "created_at_day": "2024-01-02T00:00:00Z"},
 			},
-			description: "Should handle dimensions in gap filling",
+			description: "A missing period gets a row for the dimension value seen in the data",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := fillTimeSeriesGaps(tt.data, tt.query)
+			result, err := fillTimeSeriesGaps(tt.data, tt.query, nil)
 
 			if tt.expectedData == nil {
 				assert.Error(t, err, tt.description)
@@ -2690,6 +2706,35 @@ func TestBuildMeasureSQL_EdgeCases(t *testing.T) {
 			expected:    "SUM(COALESCE(amount, 0))",
 			description: "Should wrap complex expressions properly",
 		},
+		// A column name that holds an aggregate's name or FILTER is a column, not an aggregate.
+		{
+			name:        "count of a column whose name ends in count",
+			measureType: "count",
+			sql:         "enqueued_count",
+			expected:    "COUNT(enqueued_count)",
+			description: "A column named like an aggregate is still wrapped",
+		},
+		{
+			name:        "sum of a column whose name holds filter",
+			measureType: "sum",
+			sql:         "filter_id",
+			expected:    "SUM(filter_id)",
+			description: "A column named like FILTER is still wrapped",
+		},
+		{
+			name:        "an aggregate written with a space before its parenthesis",
+			measureType: "avg",
+			sql:         "max (score)",
+			expected:    "max (score)",
+			description: "An aggregate is kept as written, whatever its case and spacing",
+		},
+		{
+			name:        "another aggregate with its own FILTER clause",
+			measureType: "avg",
+			sql:         "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0)",
+			expected:    "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0)",
+			description: "A FILTER clause follows an aggregate, so the expression is kept as written",
+		},
 	}
 
 	for _, tt := range tests {
@@ -2698,4 +2743,241 @@ func TestBuildMeasureSQL_EdgeCases(t *testing.T) {
 			assert.Equal(t, tt.expected, result, tt.description)
 		})
 	}
+}
+
+// TestProcessRowsEmptyBreakdownSerializesAsArray covers a JSON contract, not a
+// Go one: a breakdown that matches nothing must serialize as "data": [], never
+// "data": null.
+//
+// ScanRows builds its result with `var data []map[string]interface{}`, and a nil
+// Go slice marshals to null. Every consumer's type declares this field as an
+// array, so nothing warns — the client simply calls .map on null and the page
+// crashes. An empty workspace, or any filter combination that matches nothing,
+// is enough to trigger it.
+func TestProcessRowsEmptyBreakdownSerializesAsArray(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"country", "sessions"}))
+	rows, err := db.Query("SELECT country, sessions FROM web_sessions")
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+
+	data, err := ProcessRows(rows, Query{
+		Schema:     "web_sessions",
+		Measures:   []string{"sessions"},
+		Dimensions: []string{"country"},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	assert.NotNil(t, data, "an empty breakdown must be an empty slice, not nil")
+	assert.Len(t, data, 0, "and it must stay empty — no invented placeholder row")
+
+	encoded, err := json.Marshal(map[string]interface{}{"data": data})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"data":[]}`, string(encoded))
+}
+
+// A measure orders by its aggregate, as HAVING filters by it: its raw SQL (* for a count, a
+// column for a max) is not valid outside the aggregate, and the measure need not be selected.
+func TestSQLBuilder_OrderByMeasure(t *testing.T) {
+	schema := SchemaDefinition{
+		Name: "message_history",
+		Measures: map[string]MeasureDefinition{
+			"count_sent":   {Type: "count", SQL: "*", Filters: []MeasureFilter{{SQL: "sent_at IS NOT NULL"}}},
+			"last_sent_at": {Type: "max", SQL: "sent_at"},
+		},
+		Dimensions: map[string]DimensionDefinition{
+			"contact_email": {Type: "string", SQL: "contact_email"},
+		},
+	}
+	builder := NewSQLBuilder()
+	build := func(t *testing.T, query Query) string {
+		t.Helper()
+		sql, _, err := builder.BuildSQL(query, schema)
+		require.NoError(t, err)
+		return strings.Join(strings.Fields(sql), " ")
+	}
+
+	t.Run("a filtered count", func(t *testing.T) {
+		sql := build(t, Query{Schema: "message_history", Measures: []string{"count_sent"}, Dimensions: []string{"contact_email"},
+			Order: map[string]string{"count_sent": "desc"}})
+		assert.True(t, strings.HasSuffix(sql, "ORDER BY COUNT(*) FILTER (WHERE sent_at IS NOT NULL) DESC NULLS LAST"), sql)
+	})
+
+	t.Run("a measure with no value sorts last, whatever the direction", func(t *testing.T) {
+		sql := build(t, Query{Schema: "message_history", Measures: []string{"last_sent_at"}, Dimensions: []string{"contact_email"},
+			Order: map[string]string{"last_sent_at": "desc"}})
+		assert.True(t, strings.HasSuffix(sql, "ORDER BY MAX(sent_at) DESC NULLS LAST"), sql)
+	})
+
+	t.Run("a dimension keeps the default NULL placement", func(t *testing.T) {
+		sql := build(t, Query{Schema: "message_history", Measures: []string{"count_sent"}, Dimensions: []string{"contact_email"},
+			Order: map[string]string{"contact_email": "desc"}})
+		assert.True(t, strings.HasSuffix(sql, "ORDER BY contact_email DESC"), sql)
+	})
+
+	t.Run("a max, not selected", func(t *testing.T) {
+		sql := build(t, Query{Schema: "message_history", Measures: []string{"count_sent"}, Dimensions: []string{"contact_email"},
+			Order: map[string]string{"last_sent_at": "asc"}})
+		assert.True(t, strings.HasSuffix(sql, "ORDER BY MAX(sent_at) ASC NULLS LAST"), sql)
+	})
+}
+
+// A query with a dimension keeps every row of a period, and a missing period gets a row per
+// dimension value; a filled row's max is nil, not 0.
+func TestFillTimeSeriesGaps_Dimensions(t *testing.T) {
+	query := Query{
+		Schema:     "message_history",
+		Measures:   []string{"count_sent", "last_sent_at"},
+		Dimensions: []string{"origin"},
+		TimeDimensions: []TimeDimension{{
+			Dimension: "created_at", Granularity: "day", DateRange: &[2]string{"2024-01-01", "2024-01-02"},
+		}},
+	}
+	data := []map[string]interface{}{
+		{"origin": "broadcast", "count_sent": 3, "last_sent_at": "2024-01-01T09:00:00Z", "created_at_day": "2024-01-01T00:00:00Z"},
+		{"origin": "automation", "count_sent": 2, "last_sent_at": "2024-01-01T10:00:00Z", "created_at_day": "2024-01-01T00:00:00Z"},
+	}
+	types := map[string]string{"count_sent": "count", "last_sent_at": "max"}
+
+	result, err := fillTimeSeriesGaps(data, query, types)
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]interface{}{
+		data[0],
+		data[1],
+		{"origin": "broadcast", "count_sent": 0, "last_sent_at": nil, "created_at_day": "2024-01-02T00:00:00Z"},
+		{"origin": "automation", "count_sent": 0, "last_sent_at": nil, "created_at_day": "2024-01-02T00:00:00Z"},
+	}, result)
+}
+
+// A dimension with many values over a long range would fill periods times values rows: past
+// maxGapFilledRows the data comes back unfilled, and up to it every period gets its rows.
+func TestFillTimeSeriesGaps_BoundedByTheRowsItWouldMake(t *testing.T) {
+	query := Query{
+		Schema:     "message_history",
+		Measures:   []string{"count_sent"},
+		Dimensions: []string{"contact_email"},
+		TimeDimensions: []TimeDimension{{
+			Dimension: "created_at", Granularity: "day", DateRange: &[2]string{"2024-01-01", "2024-01-10"},
+		}},
+	}
+	const periods = 10
+	rowsFor := func(values int) []map[string]interface{} {
+		data := make([]map[string]interface{}, values)
+		for i := range data {
+			data[i] = map[string]interface{}{"contact_email": fmt.Sprintf("c%d@x.com", i), "count_sent": 1, "created_at_day": "2024-01-01T00:00:00Z"}
+		}
+		return data
+	}
+
+	over := rowsFor(maxGapFilledRows/periods + 1)
+	result, err := fillTimeSeriesGaps(over, query, nil)
+	require.NoError(t, err)
+	assert.Equal(t, over, result)
+
+	atTheBound := rowsFor(maxGapFilledRows / periods)
+	result, err = fillTimeSeriesGaps(atTheBound, query, nil)
+	require.NoError(t, err)
+	assert.Len(t, result, periods*len(atTheBound))
+}
+
+// The gap filler accepts the bounds the SQL accepts: dates, date-times and RFC 3339. A bound
+// is read in the query's timezone, where the buckets are cut.
+func TestFillTimeSeriesGaps_BoundFormats(t *testing.T) {
+	paris := "Europe/Paris"
+	tests := []struct {
+		name        string
+		granularity string
+		dateRange   [2]string
+		timezone    *string
+		data        []map[string]interface{}
+		want        []string
+	}{
+		{
+			name:        "dates by day",
+			granularity: "day",
+			dateRange:   [2]string{"2024-01-01", "2024-01-03"},
+			want:        []string{"2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"},
+		},
+		{
+			name:        "date-times by day",
+			granularity: "day",
+			dateRange:   [2]string{"2024-01-01 08:30:00", "2024-01-02 17:45:00"},
+			want:        []string{"2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"},
+		},
+		{
+			name:        "RFC 3339 by day",
+			granularity: "day",
+			dateRange:   [2]string{"2024-01-01T08:30:00Z", "2024-01-02T17:45:00Z"},
+			want:        []string{"2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"},
+		},
+		{
+			name:        "date-times by hour",
+			granularity: "hour",
+			dateRange:   [2]string{"2024-01-01 08:30:00", "2024-01-01 11:15:00"},
+			data:        []map[string]interface{}{{"count": 4, "created_at_hour": "2024-01-01T10:00:00Z"}},
+			want:        []string{"2024-01-01T08:00:00Z", "2024-01-01T09:00:00Z", "2024-01-01T10:00:00Z", "2024-01-01T11:00:00Z"},
+		},
+		{
+			name:        "RFC 3339 by hour, read in the query's timezone",
+			granularity: "hour",
+			dateRange:   [2]string{"2024-01-01T08:30:00Z", "2024-01-01T10:00:00+00:00"},
+			timezone:    &paris,
+			want:        []string{"2024-01-01T09:00:00Z", "2024-01-01T10:00:00Z", "2024-01-01T11:00:00Z"},
+		},
+		{
+			name:        "dates by hour run to the last hour of the end date",
+			granularity: "hour",
+			dateRange:   [2]string{"2024-01-01", "2024-01-02"},
+			data:        []map[string]interface{}{{"count": 4, "created_at_hour": "2024-01-02T23:00:00Z"}},
+			want: func() []string {
+				var hours []string
+				for h := 0; h < 48; h++ {
+					hours = append(hours, time.Date(2024, 1, 1, h, 0, 0, 0, time.UTC).Format(time.RFC3339))
+				}
+				return hours
+			}(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dateRange := tt.dateRange
+			query := Query{
+				Schema:   "test_table",
+				Measures: []string{"count"},
+				Timezone: tt.timezone,
+				TimeDimensions: []TimeDimension{{
+					Dimension: "created_at", Granularity: tt.granularity, DateRange: &dateRange,
+				}},
+			}
+			result, err := fillTimeSeriesGaps(tt.data, query, nil)
+			require.NoError(t, err)
+
+			column := "created_at_" + tt.granularity
+			var got []string
+			for _, row := range result {
+				got = append(got, row[column].(string))
+			}
+			assert.Equal(t, tt.want, got)
+			for _, row := range tt.data {
+				assert.Contains(t, result, row, "a row of the data is kept")
+			}
+		})
+	}
+}
+
+func TestEmptyMeasureValue(t *testing.T) {
+	for _, measureType := range []string{"count", "sum", "count_distinct", "count_distinct_approx", "", "custom"} {
+		assert.Equal(t, 0, emptyMeasureValue(measureType), measureType)
+	}
+	for _, measureType := range []string{"max", "min", "avg", "number"} {
+		assert.Nil(t, emptyMeasureValue(measureType), measureType)
+	}
+}
+
+func TestSchemaDefinition_MeasureTypes(t *testing.T) {
+	schema := SchemaDefinition{Measures: map[string]MeasureDefinition{"count": {Type: "count"}, "last": {Type: "max"}}}
+	assert.Equal(t, map[string]string{"count": "count", "last": "max"}, schema.MeasureTypes())
 }

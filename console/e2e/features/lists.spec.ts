@@ -1,34 +1,94 @@
+import type { Locator, Page } from '@playwright/test'
 import { test, expect, requestCapture } from '../fixtures/auth'
-import { waitForDrawer, waitForLoading } from '../fixtures/test-utils'
+import { waitForLoading, waitForSuccessMessage } from '../fixtures/test-utils'
 import { API_PATTERNS } from '../fixtures/request-capture'
 import { testListData } from '../fixtures/form-data'
 import { logCapturedRequests } from '../fixtures/payload-assertions'
+import { mockTemplates } from '../fixtures/mock-data'
 
 const WORKSPACE_ID = 'test-workspace'
 
+// antd 6 renamed `.ant-drawer-content` out of existence; the drawer's `role="dialog"`
+// node now carries the title as its accessible name, so every drawer is addressed by
+// role + name instead of by class.
+const createListDrawer = (page: Page) => page.getByRole('dialog', { name: 'New list', exact: true })
+
+const editListDrawer = (page: Page) => page.getByRole('dialog', { name: 'Edit list', exact: true })
+
+/**
+ * The window lists the Opt-in templates alone, and the mock templates have none: this one answers
+ * templates.list with Welcome Email as an Opt-in template.
+ */
+async function withOptinTemplate(page: Page) {
+  await page.route('**/api/templates.list*', (route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ templates: mockTemplates.map((tpl) => ({ ...tpl, category: 'opt_in' })) })
+    })
+  )
+}
+
+/** The confirmation template window, opened from the card's « Choose », and a template picked in it. */
+async function pickTemplate(page: Page, drawer: Locator, name: string) {
+  await drawer.getByRole('button', { name: 'Choose', exact: true }).click()
+  const picker = page.getByRole('dialog', { name: /Choose a template/ })
+  await expect(picker).toBeVisible()
+  await picker.getByRole('button', { name: new RegExp(`^${name}`) }).dblclick()
+  await expect(picker).toBeHidden()
+}
+
+const CONTACTS_URL = `/console/workspace/${WORKSPACE_ID}/contacts`
+
+/** The rail row of a list, found by its name (the row also carries its active count). */
+const railList = (page: Page, listName: string) =>
+  page.locator('[data-rail-item]').filter({ hasText: listName })
+
+/**
+ * Open the create drawer from the Contacts rail: « New list » beside the Lists title, or
+ * « Create your first list » in an empty rail.
+ */
+async function openCreateDrawer(page: Page): Promise<Locator> {
+  const newList = page.getByRole('button', { name: 'New list', exact: true })
+  const firstList = page.getByRole('button', { name: 'Create your first list', exact: true })
+  await newList.or(firstList).first().click()
+  const drawer = createListDrawer(page)
+  await expect(drawer).toBeVisible()
+  return drawer
+}
+
+/** Open a list's view from the rail, then its edit drawer from the settings bar. */
+async function openEditDrawer(page: Page, listName = 'Newsletter'): Promise<Locator> {
+  await railList(page, listName).click()
+  await page.getByRole('button', { name: 'Edit list', exact: true }).click()
+  const drawer = editListDrawer(page)
+  await expect(drawer).toBeVisible()
+  return drawer
+}
+
 test.describe('Lists Feature', () => {
   test.describe('Page Load & Empty State', () => {
-    test('loads lists page and shows empty state', async ({ authenticatedPage }) => {
+    test('the former Lists page opens Contacts, whose rail offers a first list', async ({
+      authenticatedPage
+    }) => {
       const page = authenticatedPage
 
       await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
       await waitForLoading(page)
 
-      // Should show Lists heading or empty state
-      await expect(page.locator('body')).toBeVisible()
+      await expect(page).toHaveURL(/\/contacts/)
+      await expect(page.getByRole('button', { name: 'Create your first list', exact: true })).toBeVisible()
     })
 
-    test('loads lists page with data', async ({ authenticatedPageWithData }) => {
+    test('lists the lists in the rail, by name', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Should show lists in table or cards
-      const hasTable = (await page.locator('.ant-table').count()) > 0
-      const hasCards = (await page.locator('.ant-card').count()) > 0
-
-      expect(hasTable || hasCards).toBe(true)
+      for (const name of ['Beta Testers', 'Marketing Updates', 'Newsletter']) {
+        await expect(railList(page, name)).toBeVisible()
+      }
+      await expect(page.getByRole('button', { name: 'New list', exact: true })).toBeVisible()
     })
   })
 
@@ -36,68 +96,58 @@ test.describe('Lists Feature', () => {
     test('opens create list form', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Click add/create button
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer or modal
-      const hasDrawer = (await page.locator('.ant-drawer-content').count()) > 0
-      const hasModal = (await page.locator('.ant-modal-content').count()) > 0
-
-      expect(hasDrawer || hasModal).toBe(true)
+      await expect(drawer.getByLabel('Name', { exact: true })).toBeVisible()
+      // The ID is derived from the name and shown under it until « Modify » opens it
+      await expect(drawer.getByText('ID derived from the name')).toBeVisible()
+      await expect(drawer.getByRole('button', { name: 'Create list', exact: true })).toBeVisible()
     })
 
     test('fills and submits list form', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Click add button
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      await drawer.getByLabel('Name', { exact: true }).fill('Test Newsletter List')
 
-      // Fill list name (required) - Ant Design uses id from form item name
-      const nameInput = page.locator('.ant-drawer-content input').first()
-      await nameInput.fill('Test Newsletter List')
+      // The ID is derived from the name: lowercased, non-alphanumerics stripped, then checked
+      await expect(drawer.getByText('testnewsletterlist', { exact: true })).toBeVisible()
+      await expect(drawer.getByText('available', { exact: true })).toBeVisible()
 
-      // The ID field is auto-generated from name, verify it has a value
-      const idInput = page.locator('.ant-drawer-content input').nth(1)
-      await expect(idInput).toHaveValue(/[a-z]+/)
+      await drawer
+        .getByLabel('Description', { exact: true })
+        .fill('A test newsletter list with all fields')
 
-      // Fill description (optional)
-      const descriptionInput = page.locator('.ant-drawer-content textarea')
-      if ((await descriptionInput.count()) > 0) {
-        await descriptionInput.fill('A test newsletter list with all fields')
-      }
+      await drawer.getByRole('button', { name: 'Create list', exact: true }).click()
 
-      // Submit form - use exact match to avoid ambiguity
-      await page.getByRole('button', { name: 'Create', exact: true }).click()
-
-      // Verify submit was triggered (either success message or drawer closes)
-      // Note: In mock environment, API may return error, but form submission logic is tested
-      await page.waitForTimeout(500)
+      await waitForSuccessMessage(page)
+      await expect(drawer).toBeHidden()
+      // The new list opens, without the close guard stopping the navigation
+      await expect(page).toHaveURL(/list_id=/)
+      await expect(page.getByText('Discard your changes?')).toHaveCount(0)
     })
 
     test('views list details', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
+      await railList(page, 'Newsletter').click()
 
-      // Click on a list to view details
-      const listItem = page.locator('.ant-table-row, .ant-card').first()
-      await listItem.click()
-
-      // Should show list details (drawer, modal, or page)
-      await page.waitForTimeout(500) // Allow for navigation/animation
-      await expect(page.locator('body')).toBeVisible()
+      await expect(page).toHaveURL(/list_id=list-1/)
+      await expect(page.getByRole('heading', { name: 'Newsletter' })).toBeVisible()
+      await expect(page.getByText('Monthly newsletter subscribers')).toBeVisible()
+      // The settings bar: visibility, opt-in and the list's ID
+      await expect(page.getByText('Public', { exact: true })).toBeVisible()
+      await expect(page.getByText('Double opt-in', { exact: true })).toBeVisible()
+      await expect(page.getByText('list-1', { exact: true })).toBeVisible()
     })
   })
 
@@ -105,35 +155,39 @@ test.describe('Lists Feature', () => {
     test('shows double opt-in setting', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Look for double opt-in toggle/checkbox - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _doubleOptIn = page.locator('[class*="switch"], [class*="checkbox"]').filter({
-        has: page.locator('text=double opt-in, text=Double Opt-in, text=Confirm')
-      })
+      const doubleOptIn = drawer.getByRole('switch', { name: 'Double opt-in' })
+      await expect(doubleOptIn).toBeVisible()
+      await expect(doubleOptIn).not.toBeChecked()
 
-      // The setting might exist in the form
-      await expect(page.locator('.ant-drawer-content, .ant-modal-content').first()).toBeVisible()
+      // Turning it on is what pulls in the confirmation template card
+      await doubleOptIn.click()
+      await expect(doubleOptIn).toBeChecked()
+      await expect(drawer.getByText('Choose a confirmation template', { exact: true }).first()).toBeVisible()
     })
 
-    test('shows template selection options', async ({ authenticatedPage }) => {
-      const page = authenticatedPage
+    // The template picker only has something to show when the workspace has
+    // templates, so this case runs against the populated fixture.
+    test('shows template selection options', async ({ authenticatedPageWithData }) => {
+      const page = authenticatedPageWithData
+      await withOptinTemplate(page)
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
+      await drawer.getByRole('switch', { name: 'Double opt-in' }).click()
 
-      // Form should be visible
-      await expect(page.locator('.ant-drawer-content, .ant-modal-content').first()).toBeVisible()
+      // The card's « Choose » opens the window listing the workspace templates
+      await drawer.getByRole('button', { name: 'Choose', exact: true }).click()
+
+      const picker = page.getByRole('dialog', { name: /Choose a template/ })
+      await expect(picker).toBeVisible()
+      await expect(picker.getByRole('button', { name: /^Welcome Email/ })).toBeVisible()
     })
   })
 
@@ -141,13 +195,15 @@ test.describe('Lists Feature', () => {
     test('displays subscriber counts', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
+      await railList(page, 'Newsletter').click()
 
-      // Should display some statistics (counts, numbers)
-      // Look for any numeric display
-      const stats = page.locator('text=/\\d+/')
-      await expect(stats.first()).toBeVisible({ timeout: 10000 })
+      // The list's KPI strip reads /api/lists.stats
+      const cells = page.locator('[data-kpi-strip] [data-kpi-cell]')
+      await expect(cells.filter({ hasText: 'Active' })).toContainText('150')
+      await expect(cells.filter({ hasText: 'Pending' })).toContainText('25')
+      await expect(cells.filter({ hasText: 'Unsubscribed' })).toContainText('10')
     })
   })
 
@@ -155,108 +211,54 @@ test.describe('Lists Feature', () => {
     test('edit list drawer shows existing list name', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Click on a list row to open edit drawer
-      const listRow = page.locator('.ant-table-row').first()
-      if ((await listRow.count()) > 0) {
-        // Look for edit button in the row or click the row
-        const editButton = listRow.getByRole('button', { name: /edit/i })
-        if ((await editButton.count()) > 0) {
-          await editButton.click()
-        } else {
-          // Try clicking on the list name or the row itself
-          await listRow.click()
-        }
+      const drawer = await openEditDrawer(page)
 
-        // Wait for drawer to open
-        await waitForDrawer(page)
-
-        // Verify the name input is prefilled with the existing list name
-        const nameInput = page.locator('.ant-drawer-content input').first()
-        const inputValue = await nameInput.inputValue()
-
-        // Name should not be empty - should be prefilled with existing list name (e.g., "Newsletter")
-        expect(inputValue.length).toBeGreaterThan(0)
-      }
+      await expect(drawer.getByLabel('Name', { exact: true })).toHaveValue('Newsletter')
     })
 
     test('edit list preserves list ID', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      const listRow = page.locator('.ant-table-row').first()
-      if ((await listRow.count()) > 0) {
-        const editButton = listRow.getByRole('button', { name: /edit/i })
-        if ((await editButton.count()) > 0) {
-          await editButton.click()
-        } else {
-          await listRow.click()
-        }
+      const drawer = await openEditDrawer(page)
 
-        await waitForDrawer(page)
-
-        // The ID input should be prefilled and possibly read-only for existing lists
-        const idInput = page.locator('.ant-drawer-content input').nth(1)
-        if ((await idInput.count()) > 0) {
-          const idValue = await idInput.inputValue()
-          expect(idValue.length).toBeGreaterThan(0)
-        }
-      }
+      // The ID is the list's key, so editing an existing list shows it read-only, with a copy button
+      await expect(drawer.getByText('list-1', { exact: true })).toBeVisible()
+      await expect(drawer.getByLabel('ID', { exact: true })).toHaveCount(0)
+      await expect(drawer.getByRole('button', { name: 'Copy', exact: true })).toBeVisible()
     })
 
     test('edit list preserves description', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      const listRow = page.locator('.ant-table-row').first()
-      if ((await listRow.count()) > 0) {
-        const editButton = listRow.getByRole('button', { name: /edit/i })
-        if ((await editButton.count()) > 0) {
-          await editButton.click()
-        } else {
-          await listRow.click()
-        }
+      const drawer = await openEditDrawer(page)
 
-        await waitForDrawer(page)
-
-        // Check if description textarea exists and has content
-        const descriptionInput = page.locator('.ant-drawer-content textarea').first()
-        if ((await descriptionInput.count()) > 0) {
-          // Description may or may not be filled, but the field should be accessible
-          await expect(descriptionInput).toBeVisible()
-        }
-      }
+      await expect(drawer.getByLabel('Description', { exact: true })).toHaveValue(
+        'Monthly newsletter subscribers'
+      )
     })
 
     test('edit list preserves double opt-in setting', async ({ authenticatedPageWithData }) => {
       const page = authenticatedPageWithData
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      const listRow = page.locator('.ant-table-row').first()
-      if ((await listRow.count()) > 0) {
-        const editButton = listRow.getByRole('button', { name: /edit/i })
-        if ((await editButton.count()) > 0) {
-          await editButton.click()
-        } else {
-          await listRow.click()
-        }
+      const drawer = await openEditDrawer(page)
 
-        await waitForDrawer(page)
-
-        // Look for double opt-in switch/toggle - it should maintain its state
-        const optInSwitch = page.locator('.ant-drawer-content .ant-switch')
-        if ((await optInSwitch.count()) > 0) {
-          await expect(optInSwitch.first()).toBeVisible()
-        }
-      }
+      // The first mocked list is both public and double opt-in
+      await expect(drawer.getByRole('switch', { name: 'Double opt-in' })).toBeChecked()
+      await expect(drawer.getByRole('switch', { name: 'Public list' })).toBeChecked()
+      // Public: the list's row as the notification center shows it
+      await expect(drawer.getByRole('region', { name: 'In the notification center' })).toContainText('Newsletter')
     })
   })
 
@@ -264,202 +266,206 @@ test.describe('Lists Feature', () => {
     test('requires list name', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      await drawer.getByRole('button', { name: 'Create list', exact: true }).click()
 
-      // Try to submit without filling required fields
-      await page.getByRole('button', { name: 'Create', exact: true }).click()
-
-      // Should show validation error - check if any error exists in DOM
-      await page.waitForTimeout(500)
-      const errorMessages = await page.locator('.ant-form-item-explain-error').all()
-      expect(errorMessages.length).toBeGreaterThan(0)
+      await expect(drawer.getByText('Please enter a list name')).toBeVisible()
+      expect(requestCapture.getRequestCount(API_PATTERNS.LIST_CREATE)).toBe(0)
     })
 
     test('validates list ID format', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      await drawer.getByLabel('Name', { exact: true }).fill('Test List')
 
-      // Fill name - use visible input
-      const nameInput = page.locator('.ant-drawer-content input:visible').first()
-      await nameInput.fill('Test List')
-
-      // Clear and fill invalid ID with special characters
-      const idInput = page.locator('.ant-drawer-content input:visible').nth(1)
-      await idInput.clear()
+      await drawer.getByRole('button', { name: 'Modify', exact: true }).click()
+      const idInput = drawer.getByLabel('ID', { exact: true })
       await idInput.fill('invalid@id!')
 
-      // Try to submit
-      await page.getByRole('button', { name: 'Create', exact: true }).click()
+      await drawer.getByRole('button', { name: 'Create list', exact: true }).click()
 
-      // Should show validation error for ID format - check if any error exists in DOM
-      await page.waitForTimeout(500)
-      const errorMessages = await page.locator('.ant-form-item-explain-error').all()
-      expect(errorMessages.length).toBeGreaterThan(0)
+      await expect(drawer.getByText('ID must be alphanumeric')).toBeVisible()
+      expect(requestCapture.getRequestCount(API_PATTERNS.LIST_CREATE)).toBe(0)
     })
   })
 
   test.describe('Navigation', () => {
-    test('navigates to lists from sidebar', async ({ authenticatedPage }) => {
+    test('reaches the lists from the Contacts entry of the sidebar', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      // Start at dashboard
       await page.goto(`/console/workspace/${WORKSPACE_ID}/`)
       await waitForLoading(page)
 
-      // Click lists link in sidebar
-      const listsLink = page.locator('a[href*="lists"], [data-menu-id*="lists"]').first()
-      await listsLink.click()
+      await page.locator('a[href*="/contacts"]').first().click()
 
-      // Should be on lists page
-      await expect(page).toHaveURL(/lists/)
+      await expect(page).toHaveURL(/contacts/)
+      await expect(page.getByRole('button', { name: 'Create your first list', exact: true })).toBeVisible()
     })
 
     test('can close create form', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Close it
-      const closeButton = page.locator('.ant-drawer-close, .ant-modal-close')
-      if ((await closeButton.count()) > 0) {
-        await closeButton.first().click()
-      } else {
-        await page.keyboard.press('Escape')
-      }
+      await drawer.getByRole('button', { name: 'Close', exact: true }).click()
 
-      // Form should be closed
-      await page.waitForTimeout(500)
+      await expect(drawer).toBeHidden()
+    })
+
+    test('asks before closing with unsaved changes', async ({ authenticatedPage }) => {
+      const page = authenticatedPage
+
+      await page.goto(CONTACTS_URL)
+      await waitForLoading(page)
+
+      const drawer = await openCreateDrawer(page)
+      await drawer.getByLabel('Name', { exact: true }).fill('Half done')
+      await drawer.getByRole('button', { name: 'Close', exact: true }).click()
+
+      const confirm = page.getByRole('dialog', { name: 'Discard your changes?' })
+      await confirm.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await expect(drawer.getByLabel('Name', { exact: true })).toHaveValue('Half done')
+
+      await drawer.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await confirm.getByRole('button', { name: 'Discard', exact: true }).click()
+      await expect(drawer).toBeHidden()
+    })
+
+    // Escape in the template window closes that window only: antd closes its top layer.
+    test('closes only the template window on Escape', async ({ authenticatedPageWithData }) => {
+      const page = authenticatedPageWithData
+      await withOptinTemplate(page)
+
+      await page.goto(CONTACTS_URL)
+      await waitForLoading(page)
+
+      const drawer = await openCreateDrawer(page)
+      await drawer.getByRole('switch', { name: 'Double opt-in' }).click()
+      await drawer.getByRole('button', { name: 'Choose', exact: true }).click()
+      const picker = page.getByRole('dialog', { name: /Choose a template/ })
+      await expect(picker).toBeVisible()
+
+      await page.keyboard.press('Escape')
+      await expect(picker).toBeHidden()
+      await expect(drawer).toBeVisible()
+      await expect(page.getByText('Discard your changes?')).toHaveCount(0)
+    })
+
+    test('refuses an ID another list has while typing', async ({ authenticatedPageWithData }) => {
+      const page = authenticatedPageWithData
+
+      await page.goto(CONTACTS_URL)
+      await waitForLoading(page)
+
+      // The mock lists' ids (list-1) are not valid list IDs, so the check never asks for them:
+      // here lists.get finds a list under any ID, as the server would for a taken one.
+      const TAKEN_ID = 'newsletter'
+      await page.route('**/api/lists.get*', (route) =>
+        route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({ list: { id: TAKEN_ID, name: 'Newsletter' } })
+        })
+      )
+
+      const drawer = await openCreateDrawer(page)
+      await drawer.getByLabel('Name', { exact: true }).fill('Another')
+      await drawer.getByRole('button', { name: 'Modify', exact: true }).click()
+      await drawer.getByLabel('ID', { exact: true }).fill(TAKEN_ID)
+
+      await expect(drawer.getByText(`A list already has the ID “${TAKEN_ID}”. Change it.`)).toBeVisible()
+      await expect(drawer.getByRole('button', { name: 'Create list', exact: true })).toBeDisabled()
     })
   })
 
   test.describe('Full Form Submission with Payload Verification', () => {
-    test('creates list with all fields and verifies payload', async ({ authenticatedPage }) => {
-      const page = authenticatedPage
+    // Uses the populated fixture: double opt-in requires picking a real template.
+    test('creates list with all fields and verifies payload', async ({
+      authenticatedPageWithData
+    }) => {
+      const page = authenticatedPageWithData
+      await withOptinTemplate(page)
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
-      await waitForDrawer(page)
+      const drawer = await openCreateDrawer(page)
 
-      // Fill list name
-      const nameInput = page.locator('.ant-drawer-content input').first()
-      await nameInput.fill(testListData.name)
+      await drawer.getByLabel('Name', { exact: true }).fill(testListData.name)
+      await drawer.getByLabel('Description', { exact: true }).fill(testListData.description || '')
 
-      // Wait for ID to auto-generate
-      await page.waitForTimeout(300)
-
-      // Fill description if textarea exists
-      const descriptionInput = page.locator('.ant-drawer-content textarea')
-      if ((await descriptionInput.count()) > 0) {
-        await descriptionInput.fill(testListData.description || '')
+      const publicSwitch = drawer.getByRole('switch', { name: 'Public list' })
+      if (testListData.is_public) {
+        await publicSwitch.click()
       }
+      await expect(publicSwitch).toBeChecked({ checked: !!testListData.is_public })
 
-      // Toggle double opt-in switch if available
-      const doubleOptInSwitch = page.locator('.ant-drawer-content .ant-switch').first()
-      if ((await doubleOptInSwitch.count()) > 0) {
-        const isChecked = (await doubleOptInSwitch.getAttribute('aria-checked')) === 'true'
-        if (isChecked !== testListData.is_double_optin) {
-          await doubleOptInSwitch.click()
-        }
+      const doubleOptInSwitch = drawer.getByRole('switch', { name: 'Double opt-in' })
+      if (testListData.is_double_optin) {
+        await doubleOptInSwitch.click()
       }
+      await expect(doubleOptInSwitch).toBeChecked({ checked: !!testListData.is_double_optin })
 
-      // Toggle public switch if available
-      const publicSwitch = page.locator('.ant-drawer-content').getByText('Public', { exact: false }).locator('..').locator('.ant-switch')
-      if ((await publicSwitch.count()) > 0) {
-        const isChecked = (await publicSwitch.getAttribute('aria-checked')) === 'true'
-        if (isChecked !== testListData.is_public) {
-          await publicSwitch.click()
-        }
-      }
+      // Double opt-in makes the confirmation template a required field
+      await pickTemplate(page, drawer, 'Welcome Email')
+      await expect(drawer.locator('[data-template-card]')).toContainText('Welcome Email')
 
-      // Submit form
-      await page.getByRole('button', { name: 'Create', exact: true }).click()
+      await drawer.getByRole('button', { name: 'Create list', exact: true }).click()
 
-      // Wait for request to be captured
-      await page.waitForTimeout(1000)
-
-      // Log captured requests for debugging
+      await expect
+        .poll(() => requestCapture.getRequestCount(API_PATTERNS.LIST_CREATE))
+        .toBeGreaterThan(0)
       logCapturedRequests(requestCapture)
 
-      // Verify the list data was sent correctly
       const request = requestCapture.getLastRequest(API_PATTERNS.LIST_CREATE)
+      expect(request?.body, 'List create body should not be empty').toBeTruthy()
+      const body = request!.body as Record<string, unknown>
 
-      if (request && request.body) {
-        const body = request.body as Record<string, unknown>
-
-        // Verify required fields
-        expect(body.name, 'List name should be in payload').toBeDefined()
-
-        // Verify optional fields
-        if (testListData.description) {
-          expect(body.description).toBe(testListData.description)
-        }
-
-        // Verify boolean settings
-        expect(body.is_double_optin, 'is_double_optin should be in payload').toBeDefined()
-        expect(body.is_public, 'is_public should be in payload').toBeDefined()
-      }
+      expect(body.workspace_id).toBe(WORKSPACE_ID)
+      expect(body.name).toBe(testListData.name)
+      expect(body.id).toBe('e2etestlist')
+      expect(body.description).toBe(testListData.description)
+      expect(body.is_double_optin).toBe(testListData.is_double_optin)
+      expect(body.is_public).toBe(testListData.is_public)
+      expect(body.double_optin_template).toEqual({ id: 'tpl-1', version: 1 })
     })
 
     test('verifies list configuration settings in payload', async ({ authenticatedPage }) => {
       const page = authenticatedPage
 
-      await page.goto(`/console/workspace/${WORKSPACE_ID}/lists`)
+      await page.goto(CONTACTS_URL)
       await waitForLoading(page)
 
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
-      await waitForDrawer(page)
+      const drawer = await openCreateDrawer(page)
 
-      // Fill required name
-      const nameInput = page.locator('.ant-drawer-content input').first()
-      await nameInput.fill('Configuration Test List')
+      await drawer.getByLabel('Name', { exact: true }).fill('Configuration Test List')
 
-      // Enable double opt-in
-      const switches = page.locator('.ant-drawer-content .ant-switch')
-      if ((await switches.count()) > 0) {
-        await switches.first().click()
-      }
+      // Both toggles left at their defaults: the payload must spell them out as false
+      await drawer.getByRole('button', { name: 'Create list', exact: true }).click()
 
-      // Submit
-      await page.getByRole('button', { name: 'Create', exact: true }).click()
-      await page.waitForTimeout(1000)
+      await expect
+        .poll(() => requestCapture.getRequestCount(API_PATTERNS.LIST_CREATE))
+        .toBeGreaterThan(0)
 
       const request = requestCapture.getLastRequest(API_PATTERNS.LIST_CREATE)
+      expect(request?.body, 'List create body should not be empty').toBeTruthy()
+      const body = request!.body as Record<string, unknown>
 
-      if (request && request.body) {
-        const body = request.body as Record<string, unknown>
-
-        // Verify the toggle state was captured
-        expect(body.name).toBe('Configuration Test List')
-        // The is_double_optin should reflect what we toggled
-        expect(typeof body.is_double_optin).toBe('boolean')
-      }
+      expect(body.name).toBe('Configuration Test List')
+      expect(body.id).toBe('configurationtestlist')
+      expect(body.is_double_optin).toBe(false)
+      expect(body.is_public).toBe(false)
     })
   })
 })

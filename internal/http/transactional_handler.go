@@ -2,6 +2,7 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -72,6 +73,9 @@ func (h *TransactionalNotificationHandler) handleList(w http.ResponseWriter, r *
 		req.Offset,
 	)
 	if err != nil {
+		if writePermissionError(w, err) {
+			return
+		}
 		h.logger.WithField("error", err.Error()).Error("Failed to list transactional notifications")
 		WriteJSONError(w, "Failed to list notifications", http.StatusInternalServerError)
 		return
@@ -97,8 +101,7 @@ func (h *TransactionalNotificationHandler) handleGet(w http.ResponseWriter, r *h
 
 	notification, err := h.service.GetNotification(r.Context(), req.WorkspaceID, req.ID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			WriteJSONError(w, "Notification not found", http.StatusNotFound)
+		if writeServiceError(w, err, "Failed to get notification") {
 			return
 		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get transactional notification")
@@ -131,6 +134,10 @@ func (h *TransactionalNotificationHandler) handleCreate(w http.ResponseWriter, r
 
 	notification, err := h.service.CreateNotification(r.Context(), req.WorkspaceID, req.Notification)
 	if err != nil {
+		if writeServiceError(w, err, "Failed to create notification") {
+			return
+		}
+
 		h.logger.WithField("error", err.Error()).Error("Failed to create transactional notification")
 
 		if strings.Contains(err.Error(), "invalid template") {
@@ -167,8 +174,7 @@ func (h *TransactionalNotificationHandler) handleUpdate(w http.ResponseWriter, r
 
 	notification, err := h.service.UpdateNotification(r.Context(), req.WorkspaceID, req.ID, req.Updates)
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			WriteJSONError(w, "Notification not found", http.StatusNotFound)
+		if writeServiceError(w, err, "Failed to update notification") {
 			return
 		}
 		if strings.Contains(err.Error(), "invalid template") {
@@ -204,8 +210,7 @@ func (h *TransactionalNotificationHandler) handleDelete(w http.ResponseWriter, r
 	}
 
 	if err := h.service.DeleteNotification(r.Context(), req.WorkspaceID, req.ID); err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			WriteJSONError(w, "Notification not found", http.StatusNotFound)
+		if writeServiceError(w, err, "Failed to delete notification") {
 			return
 		}
 		h.logger.WithField("error", err.Error()).Error("Failed to delete transactional notification")
@@ -238,11 +243,36 @@ func (h *TransactionalNotificationHandler) handleSend(w http.ResponseWriter, r *
 
 	messageID, err := h.service.SendNotification(r.Context(), req.WorkspaceID, req.Notification)
 	if err != nil {
+		if writePermissionError(w, err) {
+			return
+		}
+		if writeTemplateRenderError(w, err) {
+			return
+		}
+		// A notification ID that names nothing is found by type. It keeps the 400 the send has
+		// always answered and the OpenAPI spec documents, where transactional.get answers 404.
+		var notFound *domain.ErrNotFound
+		if errors.As(err, &notFound) {
+			WriteJSONError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
 		h.logger.WithField("error", err.Error()).Error("Failed to send transactional notification")
 
+		// A workspace with no email provider belongs with the other four: it is a setup the
+		// caller has to change, it is never transient, and it names itself — where the 500 it
+		// used to fall into answered a bare "Failed to send notification" with the cause only
+		// in our logs.
+		//
+		// "failed to send notification through any channel" deliberately does NOT join them.
+		// It is the catch-all for every other SendEmailForTemplate failure — provider outage, rate
+		// limit, timeout — with the real cause logged and dropped, so it names
+		// nothing a 400 would help the caller fix, and telling a client not to retry a
+		// provider that was briefly down loses a send that would have gone out.
 		if strings.Contains(err.Error(), "not found") ||
 			strings.Contains(err.Error(), "not active") ||
-			strings.Contains(err.Error(), "no valid channels") {
+			strings.Contains(err.Error(), "no valid channels") ||
+			strings.Contains(err.Error(), "no email provider configured") {
 			WriteJSONError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -277,7 +307,7 @@ func (h *TransactionalNotificationHandler) handleTestTemplate(w http.ResponseWri
 		return
 	}
 
-	err = h.service.TestTemplate(r.Context(), req.WorkspaceID, req.TemplateID, req.IntegrationID, req.SenderID, req.RecipientEmail, req.Language, req.EmailOptions)
+	err = h.service.TestTemplate(r.Context(), req.WorkspaceID, req.TemplateID, req.IntegrationID, req.SenderID, req.RecipientEmail, req.Language, req.ListID, req.OmitListUnsubscribeHeader, req.EmailOptions)
 
 	// Create response
 	response := domain.TestTemplateResponse{
@@ -286,8 +316,19 @@ func (h *TransactionalNotificationHandler) handleTestTemplate(w http.ResponseWri
 
 	// If there's an error, include it in the response
 	if err != nil {
-		if _, ok := err.(*domain.ErrTemplateNotFound); ok {
+		if writePermissionError(w, err) {
+			return
+		}
+
+		var notFound *domain.ErrTemplateNotFound
+		if errors.As(err, &notFound) {
 			WriteJSONError(w, "Template not found", http.StatusNotFound)
+			return
+		}
+
+		var listNotFound *domain.ErrListNotFound
+		if errors.As(err, &listNotFound) {
+			WriteJSONError(w, "List not found", http.StatusNotFound)
 			return
 		}
 

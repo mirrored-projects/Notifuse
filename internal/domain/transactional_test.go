@@ -158,7 +158,7 @@ func TestTransactionalNotificationUpdateParams(t *testing.T) {
 	// Test that the update params struct has all required fields
 	params := TransactionalNotificationUpdateParams{
 		Name:        "Updated Welcome Email",
-		Description: "Updated description",
+		Description: ptrString("Updated description"),
 		Channels: ChannelTemplates{
 			TransactionalChannelEmail: ChannelTemplate{
 				TemplateID: "template-456",
@@ -170,7 +170,8 @@ func TestTransactionalNotificationUpdateParams(t *testing.T) {
 
 	// Verify field values
 	assert.Equal(t, "Updated Welcome Email", params.Name)
-	assert.Equal(t, "Updated description", params.Description)
+	require.NotNil(t, params.Description)
+	assert.Equal(t, "Updated description", *params.Description)
 
 	assert.Equal(t, MapOfAny{"category": "updated"}, params.Metadata)
 
@@ -465,8 +466,12 @@ func TestCreateTransactionalRequest_Validate(t *testing.T) {
 
 func TestUpdateTransactionalRequest_Validate(t *testing.T) {
 	tests := []struct {
-		name    string
+		name string
+		// req builds the request directly. A request assembled in Go means exactly
+		// what its fields say, so a case whose subject is a key the body never
+		// carried has to set body instead and go through the decoder.
 		req     UpdateTransactionalRequest
+		body    string
 		wantErr bool
 		errMsg  string
 	}{
@@ -488,7 +493,7 @@ func TestUpdateTransactionalRequest_Validate(t *testing.T) {
 				ID:          "notification-456",
 				Updates: TransactionalNotificationUpdateParams{
 					Name:        "Updated Email",
-					Description: "Updated description",
+					Description: ptrString("Updated description"),
 				},
 			},
 			wantErr: false,
@@ -531,12 +536,17 @@ func TestUpdateTransactionalRequest_Validate(t *testing.T) {
 			errMsg:  "id is required",
 		},
 		{
-			name: "no updates provided",
-			req: UpdateTransactionalRequest{
-				WorkspaceID: "workspace-123",
-				ID:          "notification-456",
-				Updates:     TransactionalNotificationUpdateParams{},
-			},
+			// Raw JSON: a struct literal cannot express an updates block whose keys
+			// were never sent, and an empty tracking_settings object is a real
+			// instruction rather than an absence.
+			name:    "no updates provided",
+			body:    `{"workspace_id":"workspace-123","id":"notification-456","updates":{}}`,
+			wantErr: true,
+			errMsg:  "at least one field must be updated",
+		},
+		{
+			name:    "updates block missing entirely",
+			body:    `{"workspace_id":"workspace-123","id":"notification-456"}`,
 			wantErr: true,
 			errMsg:  "at least one field must be updated",
 		},
@@ -544,7 +554,12 @@ func TestUpdateTransactionalRequest_Validate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.req.Validate()
+			req := tt.req
+			if tt.body != "" {
+				require.NoError(t, json.Unmarshal([]byte(tt.body), &req))
+			}
+
+			err := req.Validate()
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -1657,6 +1672,45 @@ func TestTestTemplateRequest_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "valid request with a list",
+			req: TestTemplateRequest{
+				WorkspaceID:               "workspace-123",
+				TemplateID:                "template-456",
+				IntegrationID:             "integration-789",
+				SenderID:                  "sender-101",
+				RecipientEmail:            "test@example.com",
+				ListID:                    "newsletter",
+				OmitListUnsubscribeHeader: true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "list_id longer than 32 characters",
+			req: TestTemplateRequest{
+				WorkspaceID:    "workspace-123",
+				TemplateID:     "template-456",
+				IntegrationID:  "integration-789",
+				SenderID:       "sender-101",
+				RecipientEmail: "test@example.com",
+				ListID:         "abcdefghijklmnopqrstuvwxyz0123456",
+			},
+			wantErr: true,
+			errMsg:  "invalid list_id: length must be between 1 and 32",
+		},
+		{
+			name: "list_id not alphanumeric",
+			req: TestTemplateRequest{
+				WorkspaceID:    "workspace-123",
+				TemplateID:     "template-456",
+				IntegrationID:  "integration-789",
+				SenderID:       "sender-101",
+				RecipientEmail: "test@example.com",
+				ListID:         "news-letter",
+			},
+			wantErr: true,
+			errMsg:  "invalid list_id: must be alphanumeric",
+		},
+		{
 			name: "missing workspace_id",
 			req: TestTemplateRequest{
 				TemplateID:     "template-456",
@@ -1806,9 +1860,224 @@ func TestUpdateTransactionalRequest_Validate_TrackingModeOnlyUpdate(t *testing.T
 	req.Updates.TrackingSettings.TrackingMode = "disabled"
 	assert.NoError(t, req.Validate())
 
-	// An entirely empty update is still rejected.
-	empty := &UpdateTransactionalRequest{WorkspaceID: "ws1", ID: "notif-1"}
+	// A body that mentioned nothing at all is still rejected. It has to be decoded:
+	// the same struct built in Go carries an opinion about tracking settings, which
+	// is what makes an emptied block a real update rather than an absent one.
+	var empty UpdateTransactionalRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"workspace_id":"ws1","id":"notif-1","updates":{}}`), &empty))
 	err := empty.Validate()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "at least one field")
+}
+
+// The id and name columns hold 32 and 255 characters; a longer value is refused here
+// rather than by the insert, which would surface as a server error.
+func TestCreateTransactionalRequest_Validate_Lengths(t *testing.T) {
+	newRequest := func(id, name string) CreateTransactionalRequest {
+		return CreateTransactionalRequest{
+			WorkspaceID: "workspace-123",
+			Notification: TransactionalNotificationCreateParams{
+				ID:   id,
+				Name: name,
+				Channels: ChannelTemplates{
+					TransactionalChannelEmail: ChannelTemplate{TemplateID: "template-789"},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		id      string
+		value   string
+		wantErr string
+	}{
+		{name: "id of 32 characters", id: strings.Repeat("a", 32), value: "Welcome", wantErr: ""},
+		{name: "id of 32 accented characters", id: strings.Repeat("é", 32), value: "Welcome", wantErr: ""},
+		{name: "id of 33 characters", id: strings.Repeat("a", 33), value: "Welcome", wantErr: "notification.id length must be between 1 and 32"},
+		{name: "name of 255 accented characters", id: "welcome", value: strings.Repeat("é", 255), wantErr: ""},
+		{name: "name of 256 characters", id: "welcome", value: strings.Repeat("a", 256), wantErr: "notification.name length must be between 1 and 255"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := newRequest(tt.id, tt.value)
+			err := req.Validate()
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			var validationErr ValidationError
+			require.ErrorAs(t, err, &validationErr, "a length error must be a validation error, answered with 400")
+			assert.Equal(t, tt.wantErr, validationErr.Message)
+		})
+	}
+}
+
+func TestUpdateTransactionalRequest_Validate_NameLength(t *testing.T) {
+	newRequest := func(name string) UpdateTransactionalRequest {
+		return UpdateTransactionalRequest{
+			WorkspaceID: "ws1",
+			ID:          "notif-1",
+			Updates:     TransactionalNotificationUpdateParams{Name: name},
+		}
+	}
+
+	ok := newRequest(strings.Repeat("é", 255))
+	assert.NoError(t, ok.Validate())
+
+	tooLong := newRequest(strings.Repeat("a", 256))
+	err := tooLong.Validate()
+	require.Error(t, err)
+	var validationErr ValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Equal(t, "updates.name length must be between 1 and 255", validationErr.Message)
+}
+
+func TestUpdateTransactionalRequest_Validate_IdentityOnlyTrackingSettings(t *testing.T) {
+	// The at-least-one-field gate turns on whether the body named tracking_settings,
+	// not on what the block contains, so a request assembled in Go always carries an
+	// opinion about them — including one whose only content is an identity token,
+	// which is request-scoped and never reaches the wire.
+	req := &UpdateTransactionalRequest{
+		WorkspaceID: "ws1",
+		ID:          "notif-1",
+	}
+	req.Updates.TrackingSettings.IdentifyToken = "tok-abc123"
+	assert.NoError(t, req.Validate())
+
+	// A decoded body that named nothing is the one that counts as "nothing to
+	// update", and an emptied block is not that.
+	var empty UpdateTransactionalRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"workspace_id":"ws1","id":"notif-1","updates":{"metadata":null}}`), &empty))
+	err := empty.Validate()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "at least one field")
+
+	var emptied UpdateTransactionalRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"workspace_id":"ws1","id":"notif-1","updates":{"tracking_settings":{}}}`), &emptied))
+	assert.NoError(t, emptied.Validate(), "an emptied tracking_settings block is a real update")
+}
+
+// tracking_settings is a struct of plain fields, so its zero value and its absence
+// are the same decoded value. Only the decoder can tell them apart, and getting it
+// wrong costs in both directions: read the zero as absent and switching tracking off
+// is a silent no-op, read the absence as zero and a name-only edit strips the UTMs a
+// live campaign is built on.
+func TestTransactionalNotificationUpdateParams_TrackingSettingsSpecified(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		specified bool
+	}{
+		{
+			name:      "absent",
+			body:      `{"workspace_id":"ws1","id":"n1","updates":{"name":"Renamed"}}`,
+			specified: false,
+		},
+		{
+			// Nothing a null could have meant here; it is a serializer writing out an
+			// optional it had no value for.
+			name:      "null",
+			body:      `{"workspace_id":"ws1","id":"n1","updates":{"tracking_settings":null}}`,
+			specified: false,
+		},
+		{
+			name:      "the updates block itself is missing",
+			body:      `{"workspace_id":"ws1","id":"n1"}`,
+			specified: false,
+		},
+		{
+			name:      "an empty object",
+			body:      `{"workspace_id":"ws1","id":"n1","updates":{"tracking_settings":{}}}`,
+			specified: true,
+		},
+		{
+			name:      "explicitly switched off",
+			body:      `{"workspace_id":"ws1","id":"n1","updates":{"tracking_settings":{"enable_tracking":false}}}`,
+			specified: true,
+		},
+		{
+			name:      "populated",
+			body:      `{"workspace_id":"ws1","id":"n1","updates":{"tracking_settings":{"enable_tracking":true,"utm_source":"newsletter"}}}`,
+			specified: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req UpdateTransactionalRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &req))
+			assert.Equal(t, tt.specified, req.Updates.TrackingSettingsSpecified())
+		})
+	}
+
+	t.Run("parameters assembled in Go carry an opinion", func(t *testing.T) {
+		assert.True(t, TransactionalNotificationUpdateParams{}.TrackingSettingsSpecified(),
+			"nothing decoded a body, so the fields are the whole instruction")
+	})
+
+	t.Run("the decoded fields still arrive", func(t *testing.T) {
+		var req UpdateTransactionalRequest
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"workspace_id":"ws1","id":"n1","updates":{"name":"Renamed","tracking_settings":{"utm_source":"newsletter"}}}`,
+		), &req))
+		assert.Equal(t, "Renamed", req.Updates.Name)
+		assert.Equal(t, "newsletter", req.Updates.TrackingSettings.UTMSource)
+	})
+}
+
+// A description is cleared by sending it empty, and left alone by leaving it out. As a plain
+// string the two decoded to the same "", so a console clearing the field kept the old text and
+// still answered 200.
+func TestTransactionalNotificationUpdateParams_Description(t *testing.T) {
+	decode := func(t *testing.T, body string) UpdateTransactionalRequest {
+		t.Helper()
+		var req UpdateTransactionalRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		return req
+	}
+
+	t.Run("absent leaves it unchanged", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","id":"n1","updates":{"name":"Renamed"}}`)
+		assert.Nil(t, req.Updates.Description)
+	})
+
+	t.Run("null counts as absent", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","id":"n1","updates":{"name":"Renamed","description":null}}`)
+		assert.Nil(t, req.Updates.Description)
+	})
+
+	t.Run("an empty string is an instruction to clear it", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","id":"n1","updates":{"description":""}}`)
+		require.NotNil(t, req.Updates.Description)
+		assert.Equal(t, "", *req.Updates.Description)
+		// Clearing the description alone is an update, not an empty request.
+		assert.NoError(t, req.Validate())
+	})
+
+	t.Run("a text replaces it", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","id":"n1","updates":{"description":"Sent on sign-in"}}`)
+		require.NotNil(t, req.Updates.Description)
+		assert.Equal(t, "Sent on sign-in", *req.Updates.Description)
+	})
+
+	t.Run("a null description alone is still an empty update", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","id":"n1","updates":{"description":null}}`)
+		err := req.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least one field must be updated")
+	})
+
+	t.Run("encoding leaves an unset description out and keeps an empty one", func(t *testing.T) {
+		unset, err := json.Marshal(TransactionalNotificationUpdateParams{Name: "Renamed"})
+		require.NoError(t, err)
+		assert.NotContains(t, string(unset), `"description"`)
+
+		empty := ""
+		cleared, err := json.Marshal(TransactionalNotificationUpdateParams{Description: &empty})
+		require.NoError(t, err)
+		assert.Contains(t, string(cleared), `"description":""`)
+	})
 }

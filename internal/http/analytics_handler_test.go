@@ -3,9 +3,14 @@ package http
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/Notifuse/notifuse/internal/domain"
 
 	"github.com/Notifuse/notifuse/internal/domain/mocks"
 
@@ -157,7 +162,7 @@ func TestAnalyticsHandler_handleQuery(t *testing.T) {
 					Return((*analytics.Response)(nil), assert.AnError)
 			},
 			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Query failed:",
+			expectedError:  "Query failed",
 		},
 	}
 
@@ -291,7 +296,7 @@ func TestAnalyticsHandler_handleGetSchemas(t *testing.T) {
 					Return((map[string]analytics.SchemaDefinition)(nil), assert.AnError)
 			},
 			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to get schemas:",
+			expectedError:  "Failed to get schemas",
 		},
 	}
 
@@ -434,10 +439,7 @@ func TestAnalyticsHandler_Integration(t *testing.T) {
 			{"channel": "email", "count": 100},
 			{"channel": "sms", "count": 50},
 		},
-		Meta: analytics.Meta{
-			Query:  "SELECT channel, COUNT(*) FROM message_history GROUP BY channel",
-			Params: []interface{}{},
-		},
+		Meta: analytics.Meta{Total: 2},
 	}
 	mockService.EXPECT().Query(gomock.Any(), "test-workspace", gomock.Any()).
 		Return(response, nil)
@@ -488,9 +490,192 @@ func TestAnalyticsHandler_Integration(t *testing.T) {
 	assert.Equal(t, float64(50), secondRow["count"])
 
 	// Verify meta
-	meta := responseData["meta"].(map[string]interface{})
-	assert.Contains(t, meta["query"].(string), "SELECT")
-	assert.Contains(t, meta["query"].(string), "message_history")
+	assert.Equal(t, map[string]interface{}{"total": float64(2)}, responseData["meta"])
 
 	// Expectations are automatically verified by gomock
+}
+
+// Denials must reach the client as 403. The handler previously mapped every
+// service error to 500, so a scoped key could not tell a missing grant from an
+// outage — and the console had nothing to key an "ask an owner" message on.
+func TestAnalyticsHandler_DenialsAnswer403(t *testing.T) {
+	newHandler := func(t *testing.T) (*AnalyticsHandler, *mocks.MockAnalyticsService) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		mockService := mocks.NewMockAnalyticsService(ctrl)
+		handler := NewAnalyticsHandler(mockService, func() ([]byte, error) {
+			return []byte("test-jwt-secret-key-for-testing-32bytes"), nil
+		}, logger.NewLogger())
+		return handler, mockService
+	}
+
+	post := func(t *testing.T, path string, payload interface{}) *http.Request {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+
+	t.Run("a query permission error carries the missing grant", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		// Wrapped, as a service wraps on its way up: a bare type assertion here
+		// would degrade the denial into a 500.
+		denial := fmt.Errorf("query rejected: %w", domain.NewPermissionError(
+			domain.PermissionResourceContacts, domain.PermissionTypeRead, "Insufficient permissions: read access to contacts required"))
+		mockService.EXPECT().Query(gomock.Any(), "test-workspace", gomock.Any()).
+			Return((*analytics.Response)(nil), denial)
+
+		w := httptest.NewRecorder()
+		handler.handleQuery(w, post(t, "/api/analytics.query", AnalyticsQueryRequest{
+			WorkspaceID: "test-workspace",
+			Query:       analytics.Query{Schema: "contacts", Measures: []string{"count"}},
+		}))
+
+		assert.Equal(t, http.StatusForbidden, w.Code)
+
+		var response map[string]interface{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+		assert.Equal(t, string(domain.PermissionResourceContacts), response["resource"])
+		assert.Equal(t, string(domain.PermissionTypeRead), response["permission"])
+	})
+
+	t.Run("a non-member asking for schemas gets 403 rather than 500", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		mockService.EXPECT().GetSchemas(gomock.Any(), "test-workspace").
+			Return(nil, fmt.Errorf("failed to authenticate user: %w", domain.ErrUserNotInWorkspace))
+
+		w := httptest.NewRecorder()
+		handler.handleGetSchemas(w, post(t, "/api/analytics.schemas", AnalyticsSchemasRequest{
+			WorkspaceID: "test-workspace",
+		}))
+
+		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
+
+	t.Run("an unrecognized error keeps the 500 mapping", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		mockService.EXPECT().Query(gomock.Any(), "test-workspace", gomock.Any()).
+			Return((*analytics.Response)(nil), assert.AnError)
+
+		w := httptest.NewRecorder()
+		handler.handleQuery(w, post(t, "/api/analytics.query", AnalyticsQueryRequest{
+			WorkspaceID: "test-workspace",
+			Query:       analytics.Query{Schema: "contacts", Measures: []string{"count"}},
+		}))
+
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+	})
+}
+
+// The answer to a refused query is a 400 that says what to change; the answer to a failure
+// is a 500 that names nothing internal; a body past the bound is a 413.
+func TestAnalyticsHandler_handleQueryErrors(t *testing.T) {
+	jwtSecret := []byte("test-jwt-secret-key-for-testing-32bytes")
+	post := func(t *testing.T, body string, serviceErr error) *httptest.ResponseRecorder {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockService := mocks.NewMockAnalyticsService(ctrl)
+		if serviceErr != nil {
+			mockService.EXPECT().Query(gomock.Any(), "test-workspace", gomock.Any()).Return(nil, serviceErr)
+		}
+		handler := NewAnalyticsHandler(mockService, func() ([]byte, error) { return jwtSecret, nil }, logger.NewLogger())
+		req := httptest.NewRequest(http.MethodPost, "/api/analytics.query", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.handleQuery(w, req)
+		return w
+	}
+	const body = `{"workspace_id":"test-workspace","query":{"schema":"message_history","measures":["count"]}}`
+
+	t.Run("a validation error is a 400 with its message", func(t *testing.T) {
+		w := post(t, body, domain.NewValidationError(`operator "contains" does not apply to number dimension "priority"`))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), `operator \"contains\" does not apply to number dimension \"priority\"`)
+	})
+
+	t.Run("a failure is a 500 without the database's text", func(t *testing.T) {
+		w := post(t, body, errors.New(`failed to execute query: pq: column "secret_col" does not exist`))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.NotContains(t, w.Body.String(), "pq:")
+		assert.NotContains(t, w.Body.String(), "secret_col")
+	})
+
+	t.Run("a body past the bound is a 413", func(t *testing.T) {
+		values := strings.Repeat(`"x",`, maxAnalyticsQueryBytes/4)
+		oversized := `{"workspace_id":"test-workspace","query":{"schema":"message_history","measures":["count"],` +
+			`"filters":[{"member":"contact_email","operator":"in","values":[` + values + `"x"]}]}}`
+		w := post(t, oversized, nil)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	})
+}
+
+// The answers of analytics.query and analytics.schemas carry no SQL: not the generated query
+// and its values, and not the SQL of a schema's members. Nor the text of a failure, which can
+// be the database's own.
+func TestAnalyticsHandler_AnswersCarryNoSQL(t *testing.T) {
+	jwtSecret := []byte("test-jwt-secret-key-for-testing-32bytes")
+	newHandler := func(t *testing.T) (*AnalyticsHandler, *mocks.MockAnalyticsService) {
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+		mockService := mocks.NewMockAnalyticsService(ctrl)
+		return NewAnalyticsHandler(mockService, func() ([]byte, error) { return jwtSecret, nil }, logger.NewLogger()), mockService
+	}
+	post := func(handle http.HandlerFunc, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handle(w, req)
+		return w
+	}
+
+	t.Run("analytics.query", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		mockService.EXPECT().Query(gomock.Any(), "test-workspace", gomock.Any()).Return(&analytics.Response{
+			Data: []map[string]interface{}{{"count": 2}},
+			Meta: analytics.Meta{Total: 1, Query: "SELECT secret_sql FROM message_history WHERE contact_email = $1", Params: []interface{}{"ada@example.com"}},
+		}, nil)
+
+		w := post(handler.handleQuery, `{"workspace_id":"test-workspace","query":{"schema":"message_history","measures":["count"]}}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.JSONEq(t, `{"data":[{"count":2}],"meta":{"total":1}}`, w.Body.String())
+	})
+
+	t.Run("analytics.schemas", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		mockService.EXPECT().GetSchemas(gomock.Any(), "test-workspace").Return(map[string]analytics.SchemaDefinition{
+			"message_history": {
+				Name: "message_history",
+				Measures: map[string]analytics.MeasureDefinition{
+					"count_sent": {Type: "count", Title: "Sent", SQL: "secret_measure_sql", Description: "Sent messages",
+						Filters: []analytics.MeasureFilter{{SQL: "secret_filter_sql"}}},
+				},
+				Dimensions: map[string]analytics.DimensionDefinition{
+					"channel": {Type: "string", Title: "Channel", SQL: "secret_dimension_sql", Description: "Message channel"},
+				},
+			},
+		}, nil)
+
+		w := post(handler.handleGetSchemas, `{"workspace_id":"test-workspace"}`)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.JSONEq(t, `{"schemas":{"message_history":{
+			"name":"message_history",
+			"measures":{"count_sent":{"type":"count","title":"Sent","description":"Sent messages"}},
+			"dimensions":{"channel":{"type":"string","title":"Channel","description":"Message channel"}}
+		}}}`, w.Body.String())
+	})
+
+	t.Run("a failure of analytics.schemas", func(t *testing.T) {
+		handler, mockService := newHandler(t)
+		mockService.EXPECT().GetSchemas(gomock.Any(), "test-workspace").
+			Return(nil, errors.New(`failed to load workspace for schema resolution: pq: password authentication failed for user "notifuse"`))
+
+		w := post(handler.handleGetSchemas, `{"workspace_id":"test-workspace"}`)
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.JSONEq(t, `{"error":true,"message":"Failed to get schemas"}`, w.Body.String())
+	})
 }

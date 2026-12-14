@@ -1,63 +1,11 @@
 import React from 'react'
-import { useLingui } from '@lingui/react/macro'
-import { Input } from 'antd'
+import { i18n } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import type { MJMLComponentType } from '../types'
-import { BaseEmailBlock, type OnUpdateAttributesFunction } from './BaseEmailBlock'
+import { BaseEmailBlock } from './BaseEmailBlock'
 import { MJML_COMPONENT_DEFAULTS } from '../mjml-defaults'
 import { faEye } from '@fortawesome/free-regular-svg-icons'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import PanelLayout from '../panels/PanelLayout'
-import InputLayout from '../ui/InputLayout'
-
-const { TextArea } = Input
-
-// Functional component for settings panel with i18n support
-interface MjPreviewSettingsPanelProps {
-  currentContent: string
-  onUpdate: OnUpdateAttributesFunction
-}
-
-const MjPreviewSettingsPanel: React.FC<MjPreviewSettingsPanelProps> = ({
-  currentContent,
-  onUpdate
-}) => {
-  const { t } = useLingui()
-
-  const handleContentChange = (value: string) => {
-    onUpdate({ content: value })
-  }
-
-  return (
-    <PanelLayout title={t`Preview Text Settings`}>
-      <InputLayout
-        label={t`Subject preview`}
-        help={t`This text appears in the email client's preview pane, typically after the subject line. Keep it concise and compelling (100-140 characters recommended).`}
-        layout="vertical"
-      >
-        <TextArea
-          value={currentContent}
-          onChange={(e) => handleContentChange(e.target.value)}
-          placeholder={t`Enter preview text that appears in email clients...`}
-          rows={3}
-          maxLength={200}
-          showCount
-        />
-      </InputLayout>
-
-      <div className="text-xs text-gray-500 mt-2">
-        <div className="mb-1">
-          <strong>{t`Tips for effective preview text:`}</strong>
-        </div>
-        <ul className="list-disc list-inside space-y-1">
-          <li>{t`Keep it between 35-140 characters`}</li>
-          <li>{t`Complement, don't repeat the subject line`}</li>
-          <li>{t`Create urgency or curiosity`}</li>
-          <li>{t`Include a clear call-to-action`}</li>
-        </ul>
-      </div>
-    </PanelLayout>
-  )
-}
 
 /**
  * Implementation for mj-preview blocks (email preview text)
@@ -68,7 +16,7 @@ export class MjPreviewBlock extends BaseEmailBlock {
   }
 
   getLabel(): string {
-    return 'Subject preview'
+    return i18n._(msg({ message: 'Subject preview', context: 'email block' }))
   }
 
   getDescription(): React.ReactNode {
@@ -97,16 +45,11 @@ export class MjPreviewBlock extends BaseEmailBlock {
   }
 
   /**
-   * Render the settings panel for the preview block
+   * No panel: the server writes this block from the template's settings on every save
+   * (subject and preview text), so an edit made here would not last. The editors that
+   * show the email tree hide this block.
    */
-  renderSettingsPanel(onUpdate: OnUpdateAttributesFunction): React.ReactNode {
-    const currentContent = ((this.block as unknown as Record<string, unknown>).content || '') as string
-
-    return (
-      <MjPreviewSettingsPanel
-        currentContent={currentContent}
-        onUpdate={onUpdate}
-      />
-    )
+  renderSettingsPanel(): React.ReactNode {
+    return null
   }
 }

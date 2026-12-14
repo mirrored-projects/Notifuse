@@ -7,6 +7,7 @@ import (
 
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/domain/mocks"
+	servicemocks "github.com/Notifuse/notifuse/internal/service/mocks"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -57,7 +58,7 @@ func newReplyTestDeps(t *testing.T, kind domain.EmailProviderKind) replyTestDeps
 	}
 	workspaceRepo.EXPECT().GetByID(gomock.Any(), workspaceID).Return(workspace, nil).AnyTimes()
 
-	svc := NewInboundWebhookEventService(repo, authService, log, workspaceRepo, mhRepo, contactRepo, autoRepo)
+	svc := NewInboundWebhookEventService(repo, authService, log, workspaceRepo, mhRepo, contactRepo, autoRepo, servicemocks.NewMockListUnsubscriber(ctrl))
 
 	return replyTestDeps{svc, repo, contactRepo, mhRepo, autoRepo, workspaceID, integID}
 }
@@ -149,6 +150,30 @@ func TestProcessInboundReply_AutoReplyRecordedNoExit(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestProcessInboundReply_StopReplyExitsLikeAnyReply(t *testing.T) {
+	d := newReplyTestDeps(t, domain.EmailProviderKindMailgun)
+	autoID := "auto-1"
+
+	// A reply titled "Re: STOP" is a reply: recorded as email.replied, keeping its subject, and it
+	// ends the journey. It changes no list subscription: the ListUnsubscriber mock expects no call.
+	d.mhRepo.EXPECT().GetBySMTPMessageID(gomock.Any(), d.workspaceID, "orig-1@example.com").
+		Return(&domain.MessageHistory{ContactEmail: "jane@example.com", AutomationID: &autoID}, nil)
+	d.repo.EXPECT().StoreReplyEvent(gomock.Any(), d.workspaceID, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, event *domain.InboundWebhookEvent) (bool, error) {
+			assert.Equal(t, domain.EmailEventReply, event.Type)
+			assert.Contains(t, event.RawPayload, "Re: STOP")
+			return true, nil
+		})
+	d.autoRepo.EXPECT().
+		ExitContactJourneysOnReply(gomock.Any(), d.workspaceID, "jane@example.com", &autoID, "replied", gomock.Any()).
+		Return(1, nil)
+
+	req := replyReq(`[["In-Reply-To","<orig-1@example.com>"],["Message-Id","<stop-1@x>"]]`)
+	req.Form.Set("subject", "Re: STOP")
+	err := d.svc.ProcessInboundReply(context.Background(), d.workspaceID, d.integID, req)
+	assert.NoError(t, err)
+}
+
 func TestProcessInboundReply_BounceDropped(t *testing.T) {
 	d := newReplyTestDeps(t, domain.EmailProviderKindMailgun)
 
@@ -237,4 +262,35 @@ func TestProcessInboundReply_DedupedReplyDoesNotExit(t *testing.T) {
 	err := d.svc.ProcessInboundReply(context.Background(), d.workspaceID, d.integID,
 		replyReq(`[["In-Reply-To","<orig-1@example.com>"],["Message-Id","<reply-1@x>"]]`))
 	require.NoError(t, err)
+}
+
+// A genuine reply counts for the data retention engagement clock, an auto-reply does not.
+func TestProcessInboundReply_RecordsEngagementForAGenuineReplyOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers string
+		counts  bool
+	}{
+		{"genuine reply", `[["In-Reply-To","<orig-1@example.com>"],["Message-Id","<g@x>"]]`, true},
+		{"auto-reply", `[["Auto-Submitted","auto-replied"],["In-Reply-To","<orig-1@example.com>"],["Message-Id","<a@x>"]]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newReplyTestDeps(t, domain.EmailProviderKindMailgun)
+			ctrl := gomock.NewController(t)
+			engagementRepo := mocks.NewMockContactEngagementRepository(ctrl)
+			log := pkgmocks.NewMockLogger(ctrl)
+			d.svc.SetEngagementRecorder(NewEngagementRecorder(engagementRepo, log))
+
+			d.mhRepo.EXPECT().GetBySMTPMessageID(gomock.Any(), d.workspaceID, "orig-1@example.com").
+				Return(&domain.MessageHistory{ContactEmail: "jane@example.com"}, nil)
+			d.repo.EXPECT().StoreReplyEvent(gomock.Any(), d.workspaceID, gomock.Any()).Return(true, nil)
+			d.autoRepo.EXPECT().ExitContactJourneysOnReply(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(0, nil).AnyTimes()
+			if tc.counts {
+				engagementRepo.EXPECT().Touch(gomock.Any(), d.workspaceID, "jane@example.com", gomock.Any()).Return(nil)
+			}
+
+			require.NoError(t, d.svc.ProcessInboundReply(context.Background(), d.workspaceID, d.integID, replyReq(tc.headers)))
+		})
+	}
 }

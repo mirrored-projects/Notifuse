@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,6 +202,18 @@ func TestTaskRepository_GetWithTransaction(t *testing.T) {
 	assert.Equal(t, taskID, task.ID)
 	assert.Equal(t, workspace, task.WorkspaceID)
 	assert.NoError(t, mock.ExpectationsWereMet())
+
+	// No row: Get passes GetTx's sentinel through its transaction.
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT .* FROM tasks WHERE id = .* AND workspace_id = .*").
+		WithArgs(taskID, workspace).
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectRollback()
+
+	task, err = repo.Get(ctx, workspace, taskID)
+	assert.Nil(t, task)
+	assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestTaskRepository_UpdateWithTransaction(t *testing.T) {
@@ -277,6 +291,7 @@ func TestTaskRepository_Delete(t *testing.T) {
 	err = repo.Delete(ctx, workspace, taskID)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "task not found")
+	assert.ErrorIs(t, err, domain.ErrTaskNotFound)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
 	// Test database error
@@ -529,10 +544,12 @@ func TestTaskRepository_MarkAsRunning(t *testing.T) {
 			sqlmock.AnyArg(), // updated_at
 			sqlmock.AnyArg(), // last_run_at
 			timeoutAfter,
+			nil, // error_message — cleared on claim
 			taskID,
 			workspace,
 			string(domain.TaskStatusPending), // status check in WHERE
 			string(domain.TaskStatusPaused),  // status check in WHERE
+			sqlmock.AnyArg(),                 // a waiting task's lease must be empty or expired
 			string(domain.TaskStatusRunning), // stale-running reap — status check in WHERE
 			sqlmock.AnyArg(),                 // stale-running reap — now for timeout_after comparison
 		).
@@ -551,10 +568,12 @@ func TestTaskRepository_MarkAsRunning(t *testing.T) {
 			sqlmock.AnyArg(), // updated_at
 			sqlmock.AnyArg(), // last_run_at
 			timeoutAfter,
+			nil, // error_message — cleared on claim
 			taskID,
 			workspace,
 			string(domain.TaskStatusPending), // status check in WHERE
 			string(domain.TaskStatusPaused),  // status check in WHERE
+			sqlmock.AnyArg(),                 // a waiting task's lease must be empty or expired
 			string(domain.TaskStatusRunning), // stale-running reap — status check in WHERE
 			sqlmock.AnyArg(),                 // stale-running reap — now for timeout_after comparison
 		).
@@ -576,10 +595,12 @@ func TestTaskRepository_MarkAsRunning(t *testing.T) {
 			sqlmock.AnyArg(), // updated_at
 			sqlmock.AnyArg(), // last_run_at
 			timeoutAfter,
+			nil, // error_message — cleared on claim
 			taskID,
 			workspace,
 			string(domain.TaskStatusPending), // status check in WHERE
 			string(domain.TaskStatusPaused),  // status check in WHERE
+			sqlmock.AnyArg(),                 // a waiting task's lease must be empty or expired
 			string(domain.TaskStatusRunning), // stale-running reap — status check in WHERE
 			sqlmock.AnyArg(),                 // stale-running reap — now for timeout_after comparison
 		).
@@ -613,10 +634,12 @@ func TestTaskRepository_MarkAsRunning_ConcurrentProtection(t *testing.T) {
 			sqlmock.AnyArg(), // updated_at
 			sqlmock.AnyArg(), // last_run_at
 			timeoutAfter,
+			nil, // error_message — cleared on claim
 			taskID,
 			workspace,
 			string(domain.TaskStatusPending),
 			string(domain.TaskStatusPaused),
+			sqlmock.AnyArg(),                 // a waiting task's lease must be empty or expired
 			string(domain.TaskStatusRunning), // stale-running reap status branch
 			sqlmock.AnyArg(),                 // stale-running reap: now for timeout_after comparison
 		).
@@ -629,6 +652,57 @@ func TestTaskRepository_MarkAsRunning_ConcurrentProtection(t *testing.T) {
 	assert.ErrorAs(t, err, &alreadyRunningErr)
 	assert.Equal(t, taskID, alreadyRunningErr.TaskID)
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestTaskRepository_MarkAsRunning_ClearsErrorMessage pins that claiming a task
+// wipes the reason it stopped last time. ReleaseTask records an interruption
+// reason on every interrupted run — that is, on every restart — and neither
+// MarkAsRunningTx nor MarkAsPendingTx used to clear it, only MarkAsCompletedTx
+// at the very end. So one restart mid-send left a red error on the console for
+// a broadcast that was sending perfectly well, for every remaining slice.
+//
+// The reason must survive while the task sits pending (it explains why the task
+// is waiting) and disappear the moment it runs again, which is why the clear
+// belongs here, on the claim, and not in MarkAsPendingTx.
+func TestTaskRepository_MarkAsRunning_ClearsErrorMessage(t *testing.T) {
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+	timeoutAfter := time.Now().UTC().Add(5 * time.Minute)
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").
+		WithArgs(
+			domain.TaskStatusRunning,
+			sqlmock.AnyArg(), // updated_at
+			sqlmock.AnyArg(), // last_run_at
+			timeoutAfter,
+			nil, // error_message — cleared on claim
+			taskID,
+			workspace,
+			string(domain.TaskStatusPending), // status check in WHERE
+			string(domain.TaskStatusPaused),  // status check in WHERE
+			sqlmock.AnyArg(),                 // a waiting task's lease must be empty or expired
+			string(domain.TaskStatusRunning), // stale-running reap — status check in WHERE
+			sqlmock.AnyArg(),                 // stale-running reap — now for timeout_after comparison
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err := repo.MarkAsRunning(ctx, workspace, taskID, timeoutAfter)
+	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
+	// Assert on the statement itself, not just the bound arguments: the
+	// positional lists above would still pass if the SET clauses were reordered,
+	// and they are duplicated across the other MarkAsRunning tests. This is what
+	// actually pins the column being written.
+	require.Len(t, executed, 1)
+	assert.Contains(t, executed[0], "error_message",
+		"claiming a task must clear the reason its previous attempt stopped")
 }
 
 func TestTaskRepository_MarkAsCompleted(t *testing.T) {
@@ -691,6 +765,7 @@ func TestTaskRepository_MarkAsCompleted(t *testing.T) {
 	err = repo.MarkAsCompleted(ctx, workspace, taskID, state)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "task not found")
+	assert.ErrorIs(t, err, domain.ErrTaskNotFound)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
 	// Test database error
@@ -801,6 +876,32 @@ func TestTaskRepository_MarkAsFailed(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
+	// An attempt that started just below the limit is still retried: the
+	// broadcast orchestrator used to call it the last one.
+	task.RetryCount = 2
+
+	mock.ExpectBegin()
+	mockRows = taskToMockRows(t, task)
+	mock.ExpectQuery("SELECT .* FROM tasks WHERE id = .* AND workspace_id = .*").
+		WithArgs(taskID, workspace).
+		WillReturnRows(mockRows)
+	mock.ExpectExec("UPDATE tasks SET").
+		WithArgs(
+			string(domain.TaskStatusPending),
+			errorMsg,
+			sqlmock.AnyArg(), // updated_at
+			sqlmock.AnyArg(), // next_run_after
+			nil,              // timeout_after
+			taskID,
+			workspace,
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err = repo.MarkAsFailed(ctx, workspace, taskID, errorMsg)
+	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
+
 	// Test mark as failed for task that exceeds max retries
 	task.RetryCount = 3 // Equal to MaxRetries
 
@@ -851,31 +952,28 @@ func TestTaskRepository_MarkAsPaused(t *testing.T) {
 	workspace := "test-workspace"
 	taskID := uuid.New().String()
 	nextRunAfter := time.Now().UTC().Add(5 * time.Minute)
-	progress := float64(50)
-	state := &domain.TaskState{
-		SendBroadcast: &domain.SendBroadcastState{
-			BroadcastID:     "test-broadcast",
-			RecipientOffset: 100,
-		},
-	}
 
 	// Test successful mark as paused
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE tasks SET").
 		WithArgs(
 			string(domain.TaskStatusPaused),
-			progress,
-			sqlmock.AnyArg(), // state JSON
 			sqlmock.AnyArg(), // updated_at
 			nextRunAfter,
 			nil, // timeout_after
 			taskID,
 			workspace,
+			string(domain.TaskStatusPending), // a waiting task...
+			string(domain.TaskStatusPaused),
+			string(domain.TaskStatusFailed),
+			sqlmock.AnyArg(),                 // ...with no live lease,
+			string(domain.TaskStatusRunning), // or a running one...
+			sqlmock.AnyArg(),                 // ...whose lease has expired
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
-	err := repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter, progress, state)
+	err := repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter)
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
@@ -884,20 +982,26 @@ func TestTaskRepository_MarkAsPaused(t *testing.T) {
 	mock.ExpectExec("UPDATE tasks SET").
 		WithArgs(
 			string(domain.TaskStatusPaused),
-			progress,
-			sqlmock.AnyArg(), // state JSON
 			sqlmock.AnyArg(), // updated_at
 			nextRunAfter,
 			nil, // timeout_after
 			taskID,
 			workspace,
+			string(domain.TaskStatusPending), // a waiting task...
+			string(domain.TaskStatusPaused),
+			string(domain.TaskStatusFailed),
+			sqlmock.AnyArg(),                 // ...with no live lease,
+			string(domain.TaskStatusRunning), // or a running one...
+			sqlmock.AnyArg(),                 // ...whose lease has expired
 		).
 		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT 1 FROM tasks").
+		WithArgs(taskID, workspace).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}))
 	mock.ExpectRollback()
 
-	err = repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter, progress, state)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "task not found")
+	err = repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter)
+	assert.ErrorIs(t, err, domain.ErrTaskNotFound)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
 	// Test database error
@@ -905,18 +1009,22 @@ func TestTaskRepository_MarkAsPaused(t *testing.T) {
 	mock.ExpectExec("UPDATE tasks SET").
 		WithArgs(
 			string(domain.TaskStatusPaused),
-			progress,
-			sqlmock.AnyArg(), // state JSON
 			sqlmock.AnyArg(), // updated_at
 			nextRunAfter,
 			nil, // timeout_after
 			taskID,
 			workspace,
+			string(domain.TaskStatusPending), // a waiting task...
+			string(domain.TaskStatusPaused),
+			string(domain.TaskStatusFailed),
+			sqlmock.AnyArg(),                 // ...with no live lease,
+			string(domain.TaskStatusRunning), // or a running one...
+			sqlmock.AnyArg(),                 // ...whose lease has expired
 		).
 		WillReturnError(fmt.Errorf("database error"))
 	mock.ExpectRollback()
 
-	err = repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter, progress, state)
+	err = repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to mark task as paused")
 	assert.NoError(t, mock.ExpectationsWereMet())
@@ -955,7 +1063,7 @@ func TestTaskRepository_SaveState(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
-	// Test save state for non-existent task (no rows affected, but no error expected)
+	// A task that is no longer running is not written, and the run is told.
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE tasks SET").
 		WithArgs(
@@ -967,9 +1075,29 @@ func TestTaskRepository_SaveState(t *testing.T) {
 			workspace,
 		).
 		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectCommit()
+	mock.ExpectRollback()
 
 	err = repo.SaveState(ctx, workspace, taskID, progress, state)
+	assert.ErrorIs(t, err, domain.ErrTaskNotRunning)
+	assert.NoError(t, mock.ExpectationsWereMet())
+
+	// With the run's lease in the context, only the execution holding that lease writes.
+	lease := time.Date(2026, 11, 14, 10, 0, 0, 123456000, time.UTC)
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE tasks SET .* AND timeout_after = \$7`).
+		WithArgs(
+			progress,
+			sqlmock.AnyArg(), // state JSON
+			sqlmock.AnyArg(), // updated_at
+			taskID,
+			string(domain.TaskStatusRunning),
+			workspace,
+			lease,
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err = repo.SaveState(domain.WithTaskLease(ctx, lease), workspace, taskID, progress, state)
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
 
@@ -1600,39 +1728,6 @@ func TestTaskRepository_SaveStateTx_MarshalError(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestTaskRepository_MarkAsPausedTx_MarshalError tests JSON marshal error in MarkAsPausedTx
-func TestTaskRepository_MarkAsPausedTx_MarshalError(t *testing.T) {
-	db, mock, repo := setupTaskMock(t)
-	defer func() { _ = db.Close() }()
-
-	ctx := context.Background()
-	workspace := "test-workspace"
-	taskID := uuid.New().String()
-	nextRunAfter := time.Now().UTC().Add(5 * time.Minute)
-	progress := float64(50)
-	state := &domain.TaskState{} // This should marshal fine
-
-	// Test successful path to ensure the marshal works
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE tasks SET").
-		WithArgs(
-			string(domain.TaskStatusPaused),
-			progress,
-			sqlmock.AnyArg(), // state JSON
-			sqlmock.AnyArg(), // updated_at
-			nextRunAfter,
-			nil, // timeout_after
-			taskID,
-			workspace,
-		).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
-
-	err := repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter, progress, state)
-	assert.NoError(t, err)
-	assert.NoError(t, mock.ExpectationsWereMet())
-}
-
 // TestTaskRepository_DeleteAll_QueryBuildError tests query build error in DeleteAll
 func TestTaskRepository_DeleteAll_QueryBuildError(t *testing.T) {
 	db, mock, repo := setupTaskMock(t)
@@ -1710,6 +1805,7 @@ func TestTaskRepository_MarkAsPending(t *testing.T) {
 				sqlmock.AnyArg(), // updated_at
 				nextRunAfter,
 				nil, // timeout_after
+				0,   // retry_count reset: a completed slice is a success
 				id,
 				workspace,
 			).
@@ -1731,6 +1827,7 @@ func TestTaskRepository_MarkAsPending(t *testing.T) {
 				sqlmock.AnyArg(),
 				nextRunAfter,
 				nil,
+				0, // retry_count
 				id,
 				workspace,
 			).
@@ -1740,6 +1837,8 @@ func TestTaskRepository_MarkAsPending(t *testing.T) {
 		err := repo.MarkAsPending(ctx, workspace, id, nextRunAfter, progress, state)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "task not found")
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound, "a task deleted meanwhile is told apart from a failed write")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
@@ -1772,6 +1871,7 @@ func TestTaskRepository_MarkAsPendingTx(t *testing.T) {
 				sqlmock.AnyArg(), // updated_at
 				nextRunAfter,
 				nil, // timeout_after
+				0,   // retry_count reset: a completed slice is a success
 				id,
 				workspace,
 			).
@@ -1798,6 +1898,7 @@ func TestTaskRepository_MarkAsPendingTx(t *testing.T) {
 				sqlmock.AnyArg(),
 				nextRunAfter,
 				nil,
+				0, // retry_count
 				id,
 				workspace,
 			).
@@ -1811,6 +1912,8 @@ func TestTaskRepository_MarkAsPendingTx(t *testing.T) {
 		err = repo.MarkAsPendingTx(ctx, tx, workspace, id, nextRunAfter, progress, state)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "task not found")
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -1824,6 +1927,7 @@ func TestTaskRepository_MarkAsPendingTx(t *testing.T) {
 				sqlmock.AnyArg(), // updated_at
 				nextRunAfter,
 				nil, // timeout_after
+				0,   // retry_count
 				id,
 				workspace,
 			).
@@ -1840,4 +1944,589 @@ func TestTaskRepository_MarkAsPendingTx(t *testing.T) {
 		_ = tx.Commit()
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// setupTaskMockCapturingSQL records every statement the repository executes so
+// a test can assert on what a query does *not* contain — Go's regexp has no
+// negative lookahead, so an ExpectExec pattern cannot express that.
+func setupTaskMockCapturingSQL(t *testing.T, seen *[]string) (*sql.DB, sqlmock.Sqlmock, *TaskRepository) {
+	t.Helper()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(
+		func(expectedSQL, actualSQL string) error {
+			*seen = append(*seen, actualSQL)
+			return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+		})))
+	require.NoError(t, err)
+	return db, mock, NewTaskRepository(db).(*TaskRepository)
+}
+
+// TestTaskRepository_MarkAsPaused_DoesNotTouchRetryCount pins that pausing is a
+// user action rather than a failed attempt. The increment that used to live
+// here burned the retry budget of a healthy broadcast: three pause/resume
+// cycles left it one hiccup away from being marked failed for good.
+func TestTaskRepository_MarkAsPaused_DoesNotTouchRetryCount(t *testing.T) {
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+	nextRunAfter := time.Now().UTC().Add(5 * time.Minute)
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").
+		WithArgs(
+			string(domain.TaskStatusPaused),
+			sqlmock.AnyArg(), // updated_at
+			nextRunAfter,
+			nil, // timeout_after
+			taskID,
+			workspace,
+			string(domain.TaskStatusPending), // a waiting task...
+			string(domain.TaskStatusPaused),
+			string(domain.TaskStatusFailed),
+			sqlmock.AnyArg(),                 // ...with no live lease,
+			string(domain.TaskStatusRunning), // or a running one...
+			sqlmock.AnyArg(),                 // ...whose lease has expired
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err := repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter)
+	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, executed, 1)
+	assert.NotContains(t, executed[0], "retry_count",
+		"pausing must not consume the retry budget")
+}
+
+// TestTaskRepository_ReleaseTask covers re-queueing an interrupted execution.
+func TestTaskRepository_ReleaseTask(t *testing.T) {
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+	nextRunAfter := time.Now().UTC().Add(30 * time.Second)
+
+	t.Run("re-queues without touching retry_count, progress or state", func(t *testing.T) {
+		var executed []string
+		db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+		defer func() { _ = db.Close() }()
+
+		// The whole point of ReleaseTask: an interruption is not a failed
+		// attempt, and the row's saved progress belongs to the processor
+		// goroutine that may still be unwinding.
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE tasks SET").
+			WithArgs(
+				string(domain.TaskStatusPending),
+				"interrupted",
+				sqlmock.AnyArg(), // updated_at
+				nextRunAfter,
+				nil, // timeout_after
+				taskID,
+				workspace,
+				string(domain.TaskStatusRunning), // ownership guard
+			).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		err := repo.ReleaseTask(ctx, workspace, taskID, "interrupted", nextRunAfter)
+		assert.NoError(t, err)
+		assert.NoError(t, mock.ExpectationsWereMet())
+		require.Len(t, executed, 1)
+		for _, forbidden := range []string{"retry_count", "progress", "state"} {
+			assert.NotContains(t, executed[0], forbidden,
+				"ReleaseTask must not write %s", forbidden)
+		}
+	})
+
+	t.Run("only releases a task this execution still owns", func(t *testing.T) {
+		var executed []string
+		db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE tasks SET").
+			WithArgs(
+				string(domain.TaskStatusPending),
+				"interrupted",
+				sqlmock.AnyArg(),
+				nextRunAfter,
+				nil,
+				taskID,
+				workspace,
+				string(domain.TaskStatusRunning),
+			).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		require.NoError(t, repo.ReleaseTask(ctx, workspace, taskID, "interrupted", nextRunAfter))
+		require.Len(t, executed, 1)
+
+		// The bound "running" above proves the value; this proves it is used as
+		// a WHERE guard rather than something the update sets.
+		whereClause := executed[0][strings.Index(executed[0], " WHERE "):]
+		assert.Contains(t, whereClause, "status",
+			"the release must guard on the row still being running, so a concurrent terminal write wins")
+	})
+
+	t.Run("reports ErrTaskNotRunning when something else moved the task on", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE tasks SET").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectRollback()
+
+		err := repo.ReleaseTask(ctx, workspace, taskID, "interrupted", nextRunAfter)
+		// A typed sentinel, so the caller can tell "someone else owns this now"
+		// (benign) from a genuine write failure.
+		assert.ErrorIs(t, err, domain.ErrTaskNotRunning)
+	})
+}
+
+// TestTaskRepository_WakeTask covers putting a waiting task back in the queue
+// without overtaking an execution that holds it. Selecting an A/B winner and
+// resuming a paused broadcast used to write the task back as pending while its
+// run was still going, and the scheduler then started a second run from the
+// cursor that had been read: every contact past it was enqueued twice.
+func TestTaskRepository_WakeTask(t *testing.T) {
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+	nextRunAfter := time.Now().UTC().Add(time.Second)
+
+	expectWake := func(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
+		return mock.ExpectExec("UPDATE tasks SET").
+			WithArgs(
+				domain.TaskStatusPending,
+				nextRunAfter,
+				0,                // retry_count: a woken task gets a fresh retry budget
+				nil,              // error_message
+				nil,              // timeout_after
+				sqlmock.AnyArg(), // updated_at
+				taskID,
+				workspace,
+				string(domain.TaskStatusPending),
+				string(domain.TaskStatusPaused),
+				string(domain.TaskStatusFailed),
+				sqlmock.AnyArg(),                 // a waiting task with no live lease,
+				string(domain.TaskStatusRunning), // or a running one...
+				sqlmock.AnyArg(),                 // ...whose lease has expired
+			)
+	}
+
+	t.Run("wakes a waiting task without writing its state or progress", func(t *testing.T) {
+		var executed []string
+		db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		expectWake(mock).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		woken, err := repo.WakeTask(ctx, workspace, taskID, nextRunAfter)
+		require.NoError(t, err)
+		assert.True(t, woken)
+		assert.NoError(t, mock.ExpectationsWereMet())
+		require.Len(t, executed, 1)
+		// The state and progress belong to the execution that saves them: a wake
+		// that wrote back what it read would rewind the cursor.
+		for _, forbidden := range []string{"state", "progress"} {
+			assert.NotContains(t, executed[0], forbidden, "WakeTask must not write %s", forbidden)
+		}
+		whereClause := executed[0][strings.Index(executed[0], " WHERE "):]
+		assert.Contains(t, whereClause, "timeout_after <=",
+			"a running task may only be woken once its lease has expired")
+		assert.Contains(t, whereClause, "timeout_after IS NULL",
+			"a waiting task that still carries a live lease is held by its run too")
+	})
+
+	t.Run("leaves a held or completed task alone", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		expectWake(mock).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("SELECT 1 FROM tasks").
+			WithArgs(taskID, workspace).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+		mock.ExpectCommit()
+
+		woken, err := repo.WakeTask(ctx, workspace, taskID, nextRunAfter)
+		require.NoError(t, err)
+		assert.False(t, woken)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("reports a missing task", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		expectWake(mock).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("SELECT 1 FROM tasks").
+			WithArgs(taskID, workspace).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}))
+		mock.ExpectRollback()
+
+		woken, err := repo.WakeTask(ctx, workspace, taskID, nextRunAfter)
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+		assert.False(t, woken)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("returns an update error", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		expectWake(mock).WillReturnError(fmt.Errorf("database error"))
+		mock.ExpectRollback()
+
+		woken, err := repo.WakeTask(ctx, workspace, taskID, nextRunAfter)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to wake task")
+		assert.False(t, woken)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("returns a lookup error", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectBegin()
+		expectWake(mock).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("SELECT 1 FROM tasks").
+			WithArgs(taskID, workspace).
+			WillReturnError(fmt.Errorf("database error"))
+		mock.ExpectRollback()
+
+		woken, err := repo.WakeTask(ctx, workspace, taskID, nextRunAfter)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to look up task")
+		assert.False(t, woken)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// TestTaskRepository_ResetRetryBudget pins that a resume refused by WakeTask
+// still hands the task a fresh retry budget without taking anything else from
+// the run that holds it.
+func TestTaskRepository_ResetRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+
+	expectReset := func(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
+		return mock.ExpectExec("UPDATE tasks SET").
+			WithArgs(
+				0,                // retry_count
+				sqlmock.AnyArg(), // updated_at
+				taskID,
+				workspace,
+				string(domain.TaskStatusCompleted),
+			)
+	}
+
+	t.Run("writes the retry count only", func(t *testing.T) {
+		var executed []string
+		db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+		defer func() { _ = db.Close() }()
+
+		expectReset(mock).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, repo.ResetRetryBudget(ctx, workspace, taskID))
+		assert.NoError(t, mock.ExpectationsWereMet())
+		require.Len(t, executed, 1)
+		setClause := executed[0][:strings.Index(executed[0], " WHERE ")]
+		// The run that holds the task owns its status, lease, schedule, state
+		// and progress.
+		for _, forbidden := range []string{"status", "timeout_after", "next_run_after", "state", "progress"} {
+			assert.NotContains(t, setClause, forbidden, "ResetRetryBudget must not write %s", forbidden)
+		}
+		assert.Contains(t, executed[0][strings.Index(executed[0], " WHERE "):], "status <>",
+			"a completed task keeps the retry count it finished with")
+	})
+
+	t.Run("does nothing for a completed or missing task", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		expectReset(mock).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		require.NoError(t, repo.ResetRetryBudget(ctx, workspace, taskID))
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("returns an update error", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		expectReset(mock).WillReturnError(fmt.Errorf("database error"))
+
+		err := repo.ResetRetryBudget(ctx, workspace, taskID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to reset retry budget")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// TestTaskRepository_MarkAsPaused_LeavesAHeldTaskAlone pins that pausing does not
+// take a task away from the execution holding it. Writing paused and clearing
+// the lease let a resume a moment later hand the task to a second execution
+// while the first was still inside its batch.
+func TestTaskRepository_MarkAsPaused_LeavesAHeldTaskAlone(t *testing.T) {
+	ctx := context.Background()
+	workspace := "test-workspace"
+	taskID := uuid.New().String()
+	nextRunAfter := time.Now().UTC().Add(24 * time.Hour)
+
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").
+		WithArgs(
+			string(domain.TaskStatusPaused),
+			sqlmock.AnyArg(), // updated_at
+			nextRunAfter,
+			nil, // timeout_after
+			taskID,
+			workspace,
+			string(domain.TaskStatusPending),
+			string(domain.TaskStatusPaused),
+			string(domain.TaskStatusFailed),
+			sqlmock.AnyArg(),
+			string(domain.TaskStatusRunning),
+			sqlmock.AnyArg(),
+		).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT 1 FROM tasks").
+		WithArgs(taskID, workspace).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+	mock.ExpectRollback()
+
+	err := repo.MarkAsPaused(ctx, workspace, taskID, nextRunAfter)
+	var alreadyRunningErr *domain.ErrTaskAlreadyRunning
+	require.ErrorAs(t, err, &alreadyRunningErr)
+	assert.Equal(t, taskID, alreadyRunningErr.TaskID)
+	assert.NoError(t, mock.ExpectationsWereMet())
+
+	require.NotEmpty(t, executed)
+	whereClause := executed[0][strings.Index(executed[0], " WHERE "):]
+	assert.Contains(t, whereClause, "timeout_after <=",
+		"a running task may only be paused once its lease has expired")
+	assert.Contains(t, whereClause, "timeout_after IS NULL",
+		"a waiting task that still carries a live lease is held by its run too")
+}
+
+// TestTaskRepository_MarkAsPaused_ReturnsALookupError pins that a failed
+// existence check is reported as such, not as a task its run holds, which the
+// pause handler logs as expected and leaves unpaused.
+func TestTaskRepository_MarkAsPaused_ReturnsALookupError(t *testing.T) {
+	db, mock, repo := setupTaskMock(t)
+	defer func() { _ = db.Close() }()
+
+	taskID := uuid.New().String()
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT 1 FROM tasks").
+		WithArgs(taskID, "test-workspace").
+		WillReturnError(fmt.Errorf("database error"))
+	mock.ExpectRollback()
+
+	err := repo.MarkAsPaused(context.Background(), "test-workspace", taskID, time.Now().UTC().Add(24*time.Hour))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to look up task")
+	var alreadyRunningErr *domain.ErrTaskAlreadyRunning
+	assert.False(t, errors.As(err, &alreadyRunningErr))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestTaskRepository_MarkAsPaused_KeepsTheStateARunSaved pins that pausing
+// writes neither the state nor the progress. The pause handler reads the task
+// first, so the state it would write back can be older than the one the run
+// saved when its slice ended in between, and the next run would then resend
+// the batch the run enqueued last.
+func TestTaskRepository_MarkAsPaused_KeepsTheStateARunSaved(t *testing.T) {
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	require.NoError(t, repo.MarkAsPaused(context.Background(), "test-workspace", uuid.New().String(),
+		time.Now().UTC().Add(24*time.Hour)))
+	require.Len(t, executed, 1)
+	for _, forbidden := range []string{"state", "progress"} {
+		assert.NotContains(t, executed[0], forbidden, "MarkAsPaused must not write %s", forbidden)
+	}
+}
+
+// TestTaskRepository_MarkAsRunning_RequiresAnExpiredLeaseOnWaitingTasks pins the
+// launch gate's second check. Status alone is not enough: anything that writes
+// pending or paused over a running task without clearing its lease would
+// otherwise hand it to a second execution.
+func TestTaskRepository_MarkAsRunning_RequiresAnExpiredLeaseOnWaitingTasks(t *testing.T) {
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	require.NoError(t, repo.MarkAsRunning(context.Background(), "test-workspace", uuid.New().String(),
+		time.Now().UTC().Add(time.Minute)))
+	require.Len(t, executed, 1)
+	whereClause := executed[0][strings.Index(executed[0], " WHERE "):]
+	assert.Contains(t, whereClause, "timeout_after IS NULL",
+		"a pending or paused task is taken only when it carries no live lease")
+}
+
+// TestTaskRepository_GetNextBatch_SkipsWaitingTasksWithALiveLease pins that the
+// scheduler does not pick a waiting task the launch gate would refuse, which
+// would otherwise be dispatched, refused and logged on every tick.
+func TestTaskRepository_GetNextBatch_SkipsWaitingTasksWithALiveLease(t *testing.T) {
+	var executed []string
+	db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery("SELECT .* FROM tasks WHERE").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	_, err := repo.GetNextBatch(context.Background(), 10)
+	require.NoError(t, err)
+	require.Len(t, executed, 1)
+	assert.Equal(t, 2, strings.Count(executed[0], "timeout_after IS NULL"),
+		"both the pending and the paused branch must require an empty or expired lease")
+}
+
+func TestTaskRepository_RequeueTask(t *testing.T) {
+	ctx := context.Background()
+	next := time.Now().UTC().Add(time.Minute)
+	state := &domain.TaskState{Progress: 10}
+
+	t.Run("writes the hand-back without touching retry_count, only on a running task", func(t *testing.T) {
+		var executed []string
+		db, mock, repo := setupTaskMockCapturingSQL(t, &executed)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectExec("UPDATE tasks SET").
+			WithArgs(string(domain.TaskStatusPaused), 10.0, sqlmock.AnyArg(), sqlmock.AnyArg(), next, nil,
+				"task-1", "ws-1", string(domain.TaskStatusRunning)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, repo.RequeueTask(ctx, "ws-1", "task-1", domain.TaskStatusPaused, next, 10, state))
+		require.NoError(t, mock.ExpectationsWereMet())
+		require.Len(t, executed, 1)
+		assert.NotContains(t, executed[0], "retry_count")
+	})
+
+	t.Run("a task no longer running is not ours", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		err := repo.RequeueTask(ctx, "ws-1", "task-1", domain.TaskStatusPending, next, 0, nil)
+		assert.ErrorIs(t, err, domain.ErrTaskNotRunning)
+	})
+
+	t.Run("a database failure is wrapped", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec("UPDATE tasks SET").WillReturnError(errors.New("connection reset"))
+
+		err := repo.RequeueTask(ctx, "ws-1", "task-1", domain.TaskStatusPending, next, 0, nil)
+		assert.EqualError(t, err, "failed to requeue task: connection reset")
+	})
+
+	t.Run("a terminal status is refused before any write", func(t *testing.T) {
+		db, mock, repo := setupTaskMock(t)
+		defer func() { _ = db.Close() }()
+
+		err := repo.RequeueTask(ctx, "ws-1", "task-1", domain.TaskStatusCompleted, next, 0, nil)
+		assert.Error(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestTaskRepository_ResetBroadcastTaskTx(t *testing.T) {
+	ctx := context.Background()
+	next := time.Now().UTC().Add(time.Minute)
+	state := &domain.TaskState{SendBroadcast: &domain.SendBroadcastState{BroadcastID: "b1"}}
+
+	begin := func(t *testing.T, executed *[]string) (sqlmock.Sqlmock, *TaskRepository, *sql.Tx) {
+		db, mock, repo := setupTaskMockCapturingSQL(t, executed)
+		t.Cleanup(func() { _ = db.Close() })
+		mock.ExpectBegin()
+		tx, err := db.Begin()
+		require.NoError(t, err)
+		return mock, repo, tx
+	}
+
+	t.Run("starts the task over unless an execution holds it", func(t *testing.T) {
+		var executed []string
+		mock, repo, tx := begin(t, &executed)
+		mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, repo.ResetBroadcastTaskTx(ctx, tx, "ws-1", "task-1", state, next))
+		require.NoError(t, mock.ExpectationsWereMet())
+		require.Len(t, executed, 1)
+		for _, column := range []string{"status = ", "retry_count = ", "created_at = ", "next_run_after = ", "timeout_after = "} {
+			assert.Contains(t, executed[0], column)
+		}
+		assert.Contains(t, executed[0], "timeout_after <=", "a held task is left alone")
+	})
+
+	t.Run("a held task is refused", func(t *testing.T) {
+		mock, repo, tx := begin(t, &[]string{})
+		mock.ExpectExec("UPDATE tasks SET").WillReturnResult(sqlmock.NewResult(0, 0))
+
+		err := repo.ResetBroadcastTaskTx(ctx, tx, "ws-1", "task-1", state, next)
+		var running *domain.ErrTaskAlreadyRunning
+		assert.True(t, errors.As(err, &running), "got %v", err)
+	})
+
+	t.Run("a database failure is wrapped", func(t *testing.T) {
+		mock, repo, tx := begin(t, &[]string{})
+		mock.ExpectExec("UPDATE tasks SET").WillReturnError(errors.New("connection reset"))
+
+		err := repo.ResetBroadcastTaskTx(ctx, tx, "ws-1", "task-1", state, next)
+		assert.EqualError(t, err, "failed to reset task: connection reset")
+	})
+}
+
+// TestTaskRepository_DeleteBroadcastTasksTx removes every send_broadcast task of the broadcast,
+// within the caller's transaction, and counts them.
+func TestTaskRepository_DeleteBroadcastTasksTx(t *testing.T) {
+	db, mock, repo := setupTaskMock(t)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	const query = `DELETE FROM tasks WHERE workspace_id = \$1 AND broadcast_id = \$2 AND type = 'send_broadcast'`
+
+	mock.ExpectBegin()
+	mock.ExpectExec(query).WithArgs("ws1", "bc1").WillReturnResult(sqlmock.NewResult(0, 2))
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	deleted, err := repo.DeleteBroadcastTasksTx(ctx, tx, "ws1", "bc1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), deleted)
+
+	// A broadcast without a task is no error: there is nothing left to run.
+	mock.ExpectExec(query).WithArgs("ws1", "bc1").WillReturnResult(sqlmock.NewResult(0, 0))
+	deleted, err = repo.DeleteBroadcastTasksTx(ctx, tx, "ws1", "bc1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), deleted)
+
+	mock.ExpectExec(query).WithArgs("ws1", "bc1").WillReturnError(errors.New("db down"))
+	_, err = repo.DeleteBroadcastTasksTx(ctx, tx, "ws1", "bc1")
+	require.ErrorContains(t, err, "db down")
+	assert.NoError(t, mock.ExpectationsWereMet())
 }

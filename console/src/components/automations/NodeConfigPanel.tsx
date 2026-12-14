@@ -1,5 +1,5 @@
 import React from 'react'
-import { Typography, Empty } from 'antd'
+import { Button, ConfigProvider, Form, Input, Skeleton } from 'antd'
 import { X } from 'lucide-react'
 import { useLingui } from '@lingui/react/macro'
 import type { Node } from '@xyflow/react'
@@ -15,7 +15,15 @@ import {
   ListStatusBranchConfigForm
 } from './config'
 import { useAutomation } from './context'
-import type { AutomationNodeData } from './utils/flowConverter'
+import { NODE_TYPES } from './nodeTypes'
+import { NodeTypeChip } from './AddNodeButton'
+import { getNodeDescription } from './nodes/constants'
+import { useNodeStatsState } from './stats/nodeStatsState'
+import { StepStats } from './stats/StepStats'
+import { EmailStepStats } from './stats/EmailStepStats'
+import { EmailStepPreview } from './stats/EmailStepPreview'
+import { isSmtpMarketingProvider } from '../broadcasts/access'
+import type { AutomationNodeData, Structural } from './utils/flowConverter'
 import type {
   DelayNodeConfig,
   EmailNodeConfig,
@@ -26,8 +34,37 @@ import type {
   WebhookNodeConfig,
   ListStatusBranchNodeConfig
 } from '../../services/api/automation'
+import type { TreeNode } from '../../services/api/segment'
 
-const { Title } = Typography
+// Mirrors TriggerConfigForm's own trigger config shape, which that module does not export.
+type TriggerFormConfig = {
+  event_kind?: string
+  list_id?: string
+  segment_id?: string
+  custom_event_name?: string
+  updated_fields?: string[]
+  link_url?: string
+  broadcast_id?: string
+  template_id?: string
+  conditions?: TreeNode
+  frequency?: 'once' | 'every_time'
+}
+
+// The per-type forms declare `onChange` against their own concrete config interface. An interface
+// carries no implicit index signature, so a `(config: Record<string, unknown>) => void` handler is
+// assignable to none of them. `Structural<T>` re-expresses each config as an anonymous object type
+// with the same members: it accepts the interface on the way in (parameters are contravariant) and
+// satisfies `Record<string, unknown>` on the way back out into the node's config bag.
+type NodeConfigUpdate =
+  | TriggerFormConfig
+  | Structural<DelayNodeConfig>
+  | Structural<EmailNodeConfig>
+  | Structural<ABTestNodeConfig>
+  | Structural<AddToListNodeConfig>
+  | Structural<RemoveFromListNodeConfig>
+  | Structural<FilterNodeConfig>
+  | Structural<WebhookNodeConfig>
+  | Structural<ListStatusBranchNodeConfig>
 
 interface NodeConfigPanelProps {
   selectedNode: Node<AutomationNodeData> | null
@@ -42,8 +79,9 @@ export const NodeConfigPanel: React.FC<NodeConfigPanelProps> = ({
   workspaceId,
   onClose
 }) => {
-  const { t } = useLingui()
-  const { workspace } = useAutomation()
+  const { t, i18n } = useLingui()
+  const { workspace, canReadTemplates, readOnly, automationId, templates } = useAutomation()
+  const stats = useNodeStatsState()
 
   if (!selectedNode) {
     return null
@@ -51,11 +89,15 @@ export const NodeConfigPanel: React.FC<NodeConfigPanelProps> = ({
 
   const { nodeType, config } = selectedNode.data
 
-  const handleConfigChange = (newConfig: Record<string, unknown>) => {
+  const writeConfig = (newConfig: Record<string, unknown>) => {
     onNodeUpdate(selectedNode.id, {
       ...selectedNode.data,
       config: newConfig
     })
+  }
+
+  const handleConfigChange = (newConfig: NodeConfigUpdate) => {
+    writeConfig(newConfig)
   }
 
   const renderConfigForm = () => {
@@ -63,99 +105,200 @@ export const NodeConfigPanel: React.FC<NodeConfigPanelProps> = ({
       case 'trigger':
         return (
           <TriggerConfigForm
-            config={config as { event_kind?: string; list_id?: string; segment_id?: string; custom_event_name?: string; updated_fields?: string[]; frequency?: 'once' | 'every_time' }}
+            config={config as TriggerFormConfig}
             onChange={handleConfigChange}
             workspaceId={workspaceId}
             workspace={workspace}
+            canReadTemplates={canReadTemplates}
+            readOnly={readOnly}
           />
         )
       case 'delay':
         return (
           <DelayConfigForm
-            config={config as DelayNodeConfig}
+            config={config as Structural<DelayNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       case 'email':
         return (
           <EmailConfigForm
-            config={config as EmailNodeConfig}
+            config={config as Structural<EmailNodeConfig>}
             onChange={handleConfigChange}
             workspaceId={workspaceId}
             workspace={workspace}
+            canReadTemplates={canReadTemplates}
+            readOnly={readOnly}
+            preview={
+              // The form is disabled read-only; the preview's Retry stays usable.
+              <ConfigProvider componentDisabled={false}>
+                <EmailStepPreview
+                  workspace={workspace}
+                  config={config as Partial<EmailNodeConfig>}
+                  canReadTemplates={canReadTemplates}
+                />
+              </ConfigProvider>
+            }
           />
         )
       case 'ab_test':
         return (
           <ABTestConfigForm
-            config={config as ABTestNodeConfig}
+            config={config as Structural<ABTestNodeConfig>}
             onChange={handleConfigChange}
+            readOnly={readOnly}
           />
         )
       case 'add_to_list':
         return (
           <AddToListConfigForm
-            config={config as AddToListNodeConfig}
+            config={config as Structural<AddToListNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       case 'remove_from_list':
         return (
           <RemoveFromListConfigForm
-            config={config as RemoveFromListNodeConfig}
+            config={config as Structural<RemoveFromListNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       case 'filter':
         return (
           <FilterConfigForm
-            config={config as FilterNodeConfig}
+            config={config as Structural<FilterNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       case 'webhook':
         return (
           <WebhookConfigForm
-            config={config as WebhookNodeConfig}
+            config={config as Structural<WebhookNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       case 'list_status_branch':
         return (
           <ListStatusBranchConfigForm
-            config={config as ListStatusBranchNodeConfig}
+            config={config as Structural<ListStatusBranchNodeConfig>}
             onChange={handleConfigChange}
           />
         )
       default:
-        return (
-          <Empty
-            description={t`Configuration for ${nodeType} is not available in Phase 2`}
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-          />
-        )
+        // A branch is made through the API, and edited there.
+        return <p data-unreset className="m-0 text-sm text-ink-3">{t`This step is edited through the API.`}</p>
     }
   }
 
+  // The author's description, else for an email the template it sends, else the step's type.
+  const templateName =
+    nodeType === 'email'
+      ? templates.find((tmpl) => tmpl.id === (config as Partial<EmailNodeConfig>).template_id)?.name
+      : undefined
+  const title = getNodeDescription(config) ?? templateName ?? i18n._(NODE_TYPES[nodeType].label)
+
+  // The step's results: nothing for a draft no contact entered, a word for an unsaved step.
+  const resultsBlock = () => {
+    if (stats.neverRan) return null
+    const heading = stats.period === 'all' ? t`All time` : stats.period === 'last7' ? t`Last 7 days` : t`Last 30 days`
+    let body: React.ReactNode
+    if (!stats.savedNodeIds.has(selectedNode.id)) {
+      body = <p data-unreset className="m-0 text-sm text-ink-3">{t`Save to start counting this step`}</p>
+    } else if (stats.loading) {
+      body = <Skeleton active title={false} paragraph={{ rows: 3 }} />
+    } else if (stats.error) {
+      body = <p data-unreset className="m-0 text-sm text-ink-3">{t`Couldn't load stats`}</p>
+    } else {
+      const nodeStats = stats.nodes?.[selectedNode.id] ?? {
+        node_type: nodeType,
+        visits: 0,
+        completed: 0,
+        failed_attempts: 0,
+        skipped: 0,
+        skip_reasons: {},
+        errors: 0,
+        failed_journeys: 0,
+        in_progress: 0,
+        waiting: 0,
+        retrying: 0,
+        branches: {}
+      }
+      if (nodeType === 'email') {
+        const emailConfig = config as Partial<EmailNodeConfig>
+        const integration = emailConfig.integration_id
+          ? workspace.integrations?.find((i) => i.id === emailConfig.integration_id)
+          : undefined
+        const smtp = integration ? integration.email_provider?.kind === 'smtp' : isSmtpMarketingProvider(workspace)
+        body = (
+          <div className="flex flex-col gap-3">
+            <EmailStepStats
+              email={nodeStats.email}
+              canReadHistory={stats.canReadHistory}
+              smtp={smtp}
+              messages={{ workspaceId: workspace.id, automationId, templateId: emailConfig.template_id }}
+            />
+            <StepStats nodeType={nodeType} config={config} stats={nodeStats} />
+          </div>
+        )
+      } else {
+        body = <StepStats nodeType={nodeType} config={config} stats={nodeStats} />
+      }
+    }
+    return (
+      <section className="flex flex-col gap-2 border-t border-line-soft px-4 py-3" aria-label={heading} data-step-results>
+        <h3 data-unreset className="text-xs font-medium tracking-wide text-ink-3 uppercase">
+          {heading}
+        </h3>
+        {body}
+      </section>
+    )
+  }
+
   return (
-    <div className="bg-white h-full flex flex-col">
-      <div className="p-3 border-b border-gray-200 flex items-center justify-between flex-shrink-0">
-        <Title level={5} style={{ margin: 0, fontSize: '14px' }}>
-          {t`Configure`} {selectedNode.data.label}
-        </Title>
+    <div className="flex h-full flex-col bg-surface" data-step-panel>
+      <div className="flex shrink-0 items-center gap-2 border-b border-line-soft px-4 py-3">
+        <NodeTypeChip type={nodeType} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="text-xs font-medium tracking-wide text-ink-3 uppercase">{i18n._(NODE_TYPES[nodeType].label)}</span>
+          <span className="truncate text-sm font-medium text-ink">{title}</span>
+        </div>
         {onClose && (
-          <button
-            onClick={onClose}
-            className="p-1 hover:bg-gray-100 rounded text-gray-500 hover:text-gray-700 cursor-pointer"
-          >
-            <X size={16} />
-          </button>
+          <Button type="text" size="small" aria-label={t`Close`} icon={<X size={16} aria-hidden="true" />} onClick={onClose} />
         )}
       </div>
-      {/* key by node id so switching between same-type nodes remounts the form
-          and resets any internal form state (defense-in-depth for stale config) */}
-      <div key={selectedNode.id} className="p-3 overflow-y-auto flex-1">
-        {renderConfigForm()}
+      <div className="min-h-0 flex-1 overflow-y-auto" data-step-body>
+        {/* key by node id so switching between same-type nodes remounts the form
+            and resets any internal form state (defense-in-depth for stale config) */}
+        <div key={selectedNode.id} className="px-4 py-3">
+          {/* Read-only disables the forms only: buttons outside them (preview, messages) stay. */}
+          <ConfigProvider componentDisabled={readOnly}>
+            {/* Every node type takes a description, so it is edited here rather than repeated in
+                each of the per-type forms below. It is stored in the node's config. */}
+            <Form layout="vertical" className="nodrag">
+              {/* htmlFor/id by hand: a Form.Item with no `name` generates no field id, so without
+                  these the label is not associated with the input for assistive tech. */}
+              <Form.Item label={t`Description`} htmlFor="node-description">
+                <Input
+                  id="node-description"
+                  value={(config as { description?: string }).description || ''}
+                  // undefined rather than '': clearing the box should drop the key instead of
+                  // storing a blank. Emptiness is judged on the trimmed value, while the value
+                  // itself is stored as typed.
+                  onChange={(e) =>
+                    writeConfig({
+                      ...config,
+                      description: e.target.value.trim() ? e.target.value : undefined
+                    })
+                  }
+                  placeholder={t`e.g., Welcome — day 1`}
+                  maxLength={100}
+                />
+              </Form.Item>
+            </Form>
+            {renderConfigForm()}
+          </ConfigProvider>
+        </div>
+        {resultsBlock()}
       </div>
     </div>
   )

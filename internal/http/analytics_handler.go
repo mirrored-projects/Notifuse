@@ -2,7 +2,7 @@ package http
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 
 	"github.com/Notifuse/notifuse/internal/domain"
@@ -42,6 +42,10 @@ func (h *AnalyticsHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/analytics.schemas", requireAuth(http.HandlerFunc(h.handleGetSchemas)))
 }
 
+// maxAnalyticsQueryBytes bounds the body of an analytics query. A query is a few hundred
+// bytes; the largest the console sends lists ids or paths in an in filter.
+const maxAnalyticsQueryBytes = 1 << 20
+
 // AnalyticsQueryRequest represents the request payload for analytics queries
 type AnalyticsQueryRequest struct {
 	WorkspaceID string          `json:"workspace_id"`
@@ -61,7 +65,12 @@ func (h *AnalyticsHandler) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AnalyticsQueryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(middleware.MaxBytesReader(w, r, maxAnalyticsQueryBytes)).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			h.writeErrorResponse(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
 		h.logger.WithField("error", err.Error()).Error("Failed to decode analytics query request")
 		h.writeErrorResponse(w, http.StatusBadRequest, "Invalid request payload")
 		return
@@ -77,7 +86,12 @@ func (h *AnalyticsHandler) handleQuery(w http.ResponseWriter, r *http.Request) {
 	response, err := h.service.Query(r.Context(), req.WorkspaceID, req.Query)
 	if err != nil {
 		h.logger.WithField("workspace_id", req.WorkspaceID).WithField("error", err.Error()).Error("Analytics query failed")
-		h.writeErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("Query failed: %v", err))
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
+		// The error is logged above. Its text can hold the database's own message, the
+		// generated SQL's internals, which a caller has no use for.
+		h.writeErrorResponse(w, http.StatusInternalServerError, "Query failed")
 		return
 	}
 
@@ -109,7 +123,11 @@ func (h *AnalyticsHandler) handleGetSchemas(w http.ResponseWriter, r *http.Reque
 	schemas, err := h.service.GetSchemas(r.Context(), req.WorkspaceID)
 	if err != nil {
 		h.logger.WithField("workspace_id", req.WorkspaceID).WithField("error", err.Error()).Error("Failed to get analytics schemas")
-		h.writeErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("Failed to get schemas: %v", err))
+		if writeServiceError(w, err, "You do not have access to this workspace") {
+			return
+		}
+		// The error is logged above. Its text can hold the database's own message.
+		h.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get schemas")
 		return
 	}
 

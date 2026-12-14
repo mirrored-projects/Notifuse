@@ -3,8 +3,11 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/domain/mocks"
 	"github.com/golang/mock/gomock"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,6 +135,37 @@ func TestSegmentRepository_CreateSegment(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to create segment")
 	})
 
+	// A deleted segment keeps its row and its ID, so a create of a taken ID says which of the
+	// two it met.
+	for _, deleted := range []bool{false, true} {
+		name := "an ID held by a live segment"
+		if deleted {
+			name = "an ID held by a deleted segment"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+			testSegment := createTestSegment()
+
+			db, sqlMock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+
+			mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+			sqlMock.ExpectExec(`INSERT INTO segments`).
+				WillReturnError(&pq.Error{Code: "23505", Constraint: "segments_pkey"})
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`SELECT status = 'deleted' FROM segments WHERE id = $1`)).
+				WithArgs(testSegment.ID).
+				WillReturnRows(sqlmock.NewRows([]string{"deleted"}).AddRow(deleted))
+
+			err = repo.CreateSegment(context.Background(), "workspace123", testSegment)
+
+			var exists *domain.AlreadyExistsError
+			require.ErrorAs(t, err, &exists)
+			assert.Equal(t, domain.AlreadyExistsError{Entity: "segment", ID: testSegment.ID, Deleted: deleted}, *exists)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+	}
+
 	t.Run("workspace connection error", func(t *testing.T) {
 		repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
 		testSegment := createTestSegment()
@@ -163,7 +198,7 @@ func TestSegmentRepository_GetSegmentByID(t *testing.T) {
 	t.Run("segment found", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		}).AddRow(
 			testSegment.ID,
 			testSegment.Name,
@@ -177,14 +212,17 @@ func TestSegmentRepository_GetSegmentByID(t *testing.T) {
 			nil, // recompute_after
 			testSegment.DBCreatedAt,
 			testSegment.DBUpdatedAt,
-			42, // users_count
+			42,  // users_count
+			nil, // last_error
+			nil, // last_error_at
 		)
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			COALESCE(COUNT(cs.email), 0) as users_count
+			COALESCE(COUNT(cs.email), 0) as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		LEFT JOIN contact_segments cs ON s.id = cs.segment_id AND s.version = cs.version
 		WHERE s.id = $1
@@ -207,7 +245,8 @@ func TestSegmentRepository_GetSegmentByID(t *testing.T) {
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			COALESCE(COUNT(cs.email), 0) as users_count
+			COALESCE(COUNT(cs.email), 0) as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		LEFT JOIN contact_segments cs ON s.id = cs.segment_id AND s.version = cs.version
 		WHERE s.id = $1
@@ -224,7 +263,8 @@ func TestSegmentRepository_GetSegmentByID(t *testing.T) {
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			COALESCE(COUNT(cs.email), 0) as users_count
+			COALESCE(COUNT(cs.email), 0) as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 	`)).WillReturnError(errors.New("database error"))
 
@@ -253,7 +293,7 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 	t.Run("segments found with counts", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		}).AddRow(
 			testSegment.ID,
 			testSegment.Name,
@@ -268,6 +308,8 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 			testSegment.DBCreatedAt,
 			testSegment.DBUpdatedAt,
 			42,
+			nil,
+			nil,
 		).AddRow(
 			"seg456",
 			"Premium Users",
@@ -282,13 +324,16 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 			testSegment.DBCreatedAt,
 			testSegment.DBUpdatedAt,
 			25,
+			nil,
+			nil,
 		)
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			COALESCE(COUNT(cs.email), 0) as users_count
+			COALESCE(COUNT(cs.email), 0) as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		LEFT JOIN contact_segments cs ON s.id = cs.segment_id AND s.version = cs.version
 		WHERE s.status != 'deleted'
@@ -306,7 +351,7 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 	t.Run("segments found without counts", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		}).AddRow(
 			testSegment.ID,
 			testSegment.Name,
@@ -321,13 +366,16 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 			testSegment.DBCreatedAt,
 			testSegment.DBUpdatedAt,
 			0, // No count when withCount=false
+			nil,
+			nil,
 		)
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		WHERE s.status != 'deleted'
 	`)).WillReturnRows(rows)
@@ -342,7 +390,7 @@ func TestSegmentRepository_GetSegments(t *testing.T) {
 	t.Run("no segments found", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		})
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
@@ -398,7 +446,9 @@ func TestSegmentRepository_UpdateSegment(t *testing.T) {
 			generated_sql = $8,
 			generated_args = $9,
 			recompute_after = $10,
-			db_updated_at = $11
+			db_updated_at = $11,
+			last_error = CASE WHEN version <> $6 THEN NULL ELSE last_error END,
+			last_error_at = CASE WHEN version <> $6 THEN NULL ELSE last_error_at END
 		WHERE id = $1
 	`)).WithArgs(
 			testSegment.ID,
@@ -528,7 +578,7 @@ func TestSegmentRepository_AddContactToSegment(t *testing.T) {
 		INSERT INTO contact_segments (email, segment_id, version, matched_at, computed_at)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (email, segment_id)
-		DO UPDATE SET version = $3, computed_at = $5
+		DO UPDATE SET version = GREATEST(contact_segments.version, EXCLUDED.version), computed_at = $5
 	`)).WithArgs(
 			"test@example.com",
 			"seg123",
@@ -634,7 +684,7 @@ func TestSegmentRepository_GetContactSegments(t *testing.T) {
 	t.Run("segments found for contact", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		}).AddRow(
 			testSegment.ID,
 			testSegment.Name,
@@ -649,13 +699,16 @@ func TestSegmentRepository_GetContactSegments(t *testing.T) {
 			testSegment.DBCreatedAt,
 			testSegment.DBUpdatedAt,
 			0,
+			[]byte(`{"kind":"value_conversion","column":"custom_json_1","path":["renewed_at"],"type":"date","email":"other@example.com","value":"2026-02-30","cause":"x","source":"build"}`),
+			testSegment.DBUpdatedAt,
 		)
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		INNER JOIN contact_segments cs ON s.id = cs.segment_id AND s.version = cs.version
 		WHERE cs.email = $1 AND s.status = 'active'
@@ -667,19 +720,22 @@ func TestSegmentRepository_GetContactSegments(t *testing.T) {
 		assert.Len(t, segments, 1)
 		assert.Equal(t, testSegment.ID, segments[0].ID)
 		assert.Equal(t, testSegment.Name, segments[0].Name)
+		assert.Nil(t, segments[0].LastError, "a contact's segments carry no last error")
+		assert.Nil(t, segments[0].LastErrorAt)
 	})
 
 	t.Run("no segments found", func(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
-			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count", "last_error", "last_error_at",
 		})
 
 		sqlMock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		INNER JOIN contact_segments cs ON s.id = cs.segment_id AND s.version = cs.version
 		WHERE cs.email = $1 AND s.status = 'active'
@@ -696,7 +752,8 @@ func TestSegmentRepository_GetContactSegments(t *testing.T) {
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 	`)).WillReturnError(errors.New("database error"))
 
@@ -912,16 +969,17 @@ func TestSegmentRepository_GetSegmentsDueForRecompute(t *testing.T) {
 		rows := sqlmock.NewRows([]string{
 			"id", "name", "color", "tree", "timezone", "version", "status",
 			"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at",
-			"users_count",
+			"users_count", "last_error", "last_error_at",
 		}).
 			AddRow("seg1", "Test Segment", "#FF0000", []byte("{}"), "UTC", int64(1), "active",
-				"SELECT email", []byte("[]"), now, now, now, 0)
+				"SELECT email", []byte("[]"), now, now, now, 0, nil, nil)
 
 		mock.ExpectQuery(regexp.QuoteMeta(`
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		WHERE s.status = 'active'
 			AND s.recompute_after IS NOT NULL
@@ -963,7 +1021,8 @@ func TestSegmentRepository_GetSegmentsDueForRecompute(t *testing.T) {
 		SELECT 
 			s.id, s.name, s.color, s.tree, s.timezone, s.version, s.status,
 			s.generated_sql, s.generated_args, s.recompute_after, s.db_created_at, s.db_updated_at,
-			0 as users_count
+			0 as users_count,
+			s.last_error, s.last_error_at
 		FROM segments s
 		WHERE s.status = 'active'
 			AND s.recompute_after IS NOT NULL
@@ -975,7 +1034,7 @@ func TestSegmentRepository_GetSegmentsDueForRecompute(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{
 				"id", "name", "color", "tree", "timezone", "version", "status",
 				"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at",
-				"users_count",
+				"users_count", "last_error", "last_error_at",
 			}))
 
 		segments, err := repo.GetSegmentsDueForRecompute(ctx, workspaceID, 10)
@@ -1057,5 +1116,584 @@ func TestSegmentRepository_UpdateRecomputeAfter(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to update recompute_after")
 		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+}
+
+// segmentContactDetailRow builds one result row for GetSegmentContactDetails: the
+// contact columns in contactColumns order, followed by the membership's matched_at.
+// Nullable contact fields are left NULL because this query is exercised for its
+// join, ordering and paging — the field-by-field mapping is ScanContact's contract
+// and is pinned by the contact repository tests.
+func segmentContactDetailRow(rows *sqlmock.Rows, email string, ts time.Time, matchedAt time.Time) *sqlmock.Rows {
+	values := append(contactRowValues(email, ts), matchedAt)
+	return rows.AddRow(values...)
+}
+
+// contactRowValues returns one contact row in contactColumns order: the email,
+// the four timestamps set to ts, and every nullable field NULL.
+func contactRowValues(email string, ts time.Time) []driver.Value {
+	values := make([]driver.Value, 0, len(contactColumns)+1)
+	for _, column := range contactColumns {
+		switch column {
+		case "email":
+			values = append(values, email)
+		case "created_at", "updated_at", "db_created_at", "db_updated_at":
+			values = append(values, ts)
+		default:
+			values = append(values, nil)
+		}
+	}
+	return values
+}
+
+func TestSegmentRepository_GetSegmentContactDetails(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	newRows := func() *sqlmock.Rows {
+		return sqlmock.NewRows(append(append([]string{}, contactColumns...), "matched_at"))
+	}
+
+	t.Run("returns contacts ordered by join time descending", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		newest := now
+		middle := now.Add(-time.Hour)
+		oldest := now.Add(-48 * time.Hour)
+
+		rows := newRows()
+		segmentContactDetailRow(rows, "newest@example.com", now, newest)
+		segmentContactDetailRow(rows, "middle@example.com", now, middle)
+		segmentContactDetailRow(rows, "oldest@example.com", now, oldest)
+
+		// The ORDER BY is what makes this endpoint answer "who joined lately", and
+		// the email tiebreaker is what keeps a limit/offset walk stable across pages
+		// when a segment build stamps many rows with the same matched_at.
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`ORDER BY cs.matched_at DESC, cs.email ASC`)).
+			WithArgs("seg123", 50, 0).
+			WillReturnRows(rows)
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 50, 0)
+		require.NoError(t, err)
+		require.Len(t, details, 3)
+
+		assert.Equal(t, "newest@example.com", details[0].Contact.Email)
+		assert.Equal(t, "middle@example.com", details[1].Contact.Email)
+		assert.Equal(t, "oldest@example.com", details[2].Contact.Email)
+
+		assert.Equal(t, newest, details[0].MatchedAt)
+		assert.Equal(t, middle, details[1].MatchedAt)
+		assert.Equal(t, oldest, details[2].MatchedAt)
+
+		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+
+	t.Run("joins the contact record onto the membership", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		rows := newRows()
+		segmentContactDetailRow(rows, "joined@example.com", now, now)
+
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`FROM contact_segments cs
+		JOIN contacts c ON c.email = cs.email
+		WHERE cs.segment_id = $1`)).
+			WithArgs("seg123", 50, 0).
+			WillReturnRows(rows)
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 50, 0)
+		require.NoError(t, err)
+		require.Len(t, details, 1)
+		require.NotNil(t, details[0].Contact)
+		assert.Equal(t, "joined@example.com", details[0].Contact.Email)
+		assert.Equal(t, now, details[0].Contact.CreatedAt)
+		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+
+	t.Run("honours limit and offset", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`LIMIT $2 OFFSET $3`)).
+			WithArgs("seg123", 10, 20).
+			WillReturnRows(newRows())
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 10, 20)
+		require.NoError(t, err)
+		assert.Empty(t, details)
+		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+
+	t.Run("workspace connection error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().
+			GetConnection(ctx, "workspace123").
+			Return(nil, errors.New("connection failed"))
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 50, 0)
+		require.Error(t, err)
+		assert.Nil(t, details)
+		assert.Contains(t, err.Error(), "failed to get workspace connection")
+	})
+
+	t.Run("query error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`FROM contact_segments cs`)).
+			WillReturnError(errors.New("database error"))
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 50, 0)
+		require.Error(t, err)
+		assert.Nil(t, details)
+		assert.Contains(t, err.Error(), "failed to query segment contact details")
+	})
+
+	t.Run("scan error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		// One column short of what the scan expects: the trailing matched_at is
+		// missing, which is exactly what a mismatch between the SELECT list and the
+		// scan destinations would look like.
+		short := sqlmock.NewRows(contactColumns)
+		short.AddRow(contactRowValues("broken@example.com", now)...)
+
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`FROM contact_segments cs`)).
+			WillReturnRows(short)
+
+		details, err := repo.GetSegmentContactDetails(ctx, "workspace123", "seg123", 50, 0)
+		require.Error(t, err)
+		assert.Nil(t, details)
+		assert.Contains(t, err.Error(), "failed to scan segment contact detail")
+	})
+}
+
+func TestSegmentRepository_StartRecompute(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	ctx := context.Background()
+
+	const query = `
+		UPDATE segments
+		SET version = version + 1, status = 'building', db_updated_at = $3
+		WHERE id = $1 AND version = $2 AND status = 'active'
+	`
+
+	t.Run("bumps an active segment still at the expected version", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WithArgs("seg123", int64(3), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		started, err := repo.StartRecompute(ctx, "workspace123", "seg123", 3)
+		require.NoError(t, err)
+		assert.True(t, started)
+		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+
+	t.Run("reports false when the segment moved on", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WithArgs("seg123", int64(3), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		started, err := repo.StartRecompute(ctx, "workspace123", "seg123", 3)
+		require.NoError(t, err)
+		assert.False(t, started)
+	})
+
+	t.Run("wraps an exec error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).WillReturnError(errors.New("boom"))
+
+		started, err := repo.StartRecompute(ctx, "workspace123", "seg123", 3)
+		require.Error(t, err)
+		assert.False(t, started)
+		assert.Contains(t, err.Error(), "failed to start segment recompute")
+	})
+
+	t.Run("wraps a rows affected error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WillReturnResult(sqlmock.NewErrorResult(errors.New("no count")))
+
+		started, err := repo.StartRecompute(ctx, "workspace123", "seg123", 3)
+		require.Error(t, err)
+		assert.False(t, started)
+	})
+
+	t.Run("wraps a connection error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(nil, errors.New("no db"))
+
+		started, err := repo.StartRecompute(ctx, "workspace123", "seg123", 3)
+		require.Error(t, err)
+		assert.False(t, started)
+		assert.Contains(t, err.Error(), "failed to get workspace connection")
+	})
+}
+
+func TestSegmentRepository_UpdateSegmentStatus(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	ctx := context.Background()
+
+	const query = `
+		UPDATE segments
+		SET status = $3, db_updated_at = $4
+		WHERE id = $1 AND version = $2 AND status <> 'deleted'
+	`
+
+	t.Run("sets the status of a segment at the expected version", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WithArgs("seg123", int64(4), "active", sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		updated, err := repo.UpdateSegmentStatus(ctx, "workspace123", "seg123", 4, "active")
+		require.NoError(t, err)
+		assert.True(t, updated)
+		assert.NoError(t, sqlMock.ExpectationsWereMet())
+	})
+
+	t.Run("reports false for a deleted or newer segment", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WithArgs("seg123", int64(4), "active", sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		updated, err := repo.UpdateSegmentStatus(ctx, "workspace123", "seg123", 4, "active")
+		require.NoError(t, err)
+		assert.False(t, updated)
+	})
+
+	t.Run("wraps an exec error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).WillReturnError(errors.New("boom"))
+
+		updated, err := repo.UpdateSegmentStatus(ctx, "workspace123", "seg123", 4, "active")
+		require.Error(t, err)
+		assert.False(t, updated)
+		assert.Contains(t, err.Error(), "failed to update segment status")
+	})
+
+	t.Run("wraps a rows affected error", func(t *testing.T) {
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(db, nil)
+
+		sqlMock.ExpectExec(regexp.QuoteMeta(query)).
+			WillReturnResult(sqlmock.NewErrorResult(errors.New("no count")))
+
+		updated, err := repo.UpdateSegmentStatus(ctx, "workspace123", "seg123", 4, "active")
+		require.Error(t, err)
+		assert.False(t, updated)
+	})
+
+	t.Run("wraps a connection error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, "workspace123").Return(nil, errors.New("no db"))
+
+		updated, err := repo.UpdateSegmentStatus(ctx, "workspace123", "seg123", 4, "active")
+		require.Error(t, err)
+		assert.False(t, updated)
+	})
+}
+
+func TestSegmentRepository_ScansTheLastError(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	db, sqlMock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil).AnyTimes()
+
+	at := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+	columns := []string{
+		"id", "name", "color", "tree", "timezone", "version", "status",
+		"generated_sql", "generated_args", "recompute_after", "db_created_at", "db_updated_at", "users_count",
+		"last_error", "last_error_at",
+	}
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows(columns).AddRow("seg1", "S", "#000", `{"kind":"leaf"}`, "UTC", int64(2), "active",
+			"SELECT email FROM contacts", `[]`, nil, at, at, 0,
+			[]byte(`{"kind":"value_conversion","column":"custom_json_1","path":["renewed_at"],"type":"date","email":"jane@example.com","value":"2026-02-30","cause":"out of range","source":"build"}`),
+			at)
+	}
+	expected := &domain.SegmentLastError{
+		Kind: domain.SegmentLastErrorKindValueConversion, Column: "custom_json_1", Path: []string{"renewed_at"},
+		Type: domain.SegmentValueTypeDate, Email: "jane@example.com", Value: "2026-02-30", Cause: "out of range",
+		Source: domain.SegmentLastErrorSourceBuild,
+	}
+
+	t.Run("GetSegmentByID", func(t *testing.T) {
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`as users_count, s.last_error, s.last_error_at FROM segments s`)).WillReturnRows(row())
+		segment, err := repo.GetSegmentByID(context.Background(), "workspace123", "seg1")
+		require.NoError(t, err)
+		assert.Equal(t, expected, segment.LastError)
+		require.NotNil(t, segment.LastErrorAt)
+		assert.Equal(t, at, *segment.LastErrorAt)
+	})
+
+	for _, withCount := range []bool{true, false} {
+		t.Run(fmt.Sprintf("GetSegments with count %v", withCount), func(t *testing.T) {
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`as users_count, s.last_error, s.last_error_at FROM segments s`)).WillReturnRows(row())
+			segments, err := repo.GetSegments(context.Background(), "workspace123", withCount)
+			require.NoError(t, err)
+			require.Len(t, segments, 1)
+			assert.Equal(t, expected, segments[0].LastError)
+		})
+	}
+
+	t.Run("GetSegmentsDueForRecompute", func(t *testing.T) {
+		sqlMock.ExpectQuery(regexp.QuoteMeta(`as users_count, s.last_error, s.last_error_at FROM segments s`)).WillReturnRows(row())
+		segments, err := repo.GetSegmentsDueForRecompute(context.Background(), "workspace123", 10)
+		require.NoError(t, err)
+		require.Len(t, segments, 1)
+		assert.Equal(t, expected, segments[0].LastError)
+	})
+
+	require.NoError(t, sqlMock.ExpectationsWereMet())
+}
+
+// UpdateSegment binds nothing for the last error: the stored one is kept while the version stays
+// and cleared when it moves. The CASE's behaviour on a real database is pinned by the integration
+// test of segment value errors.
+func TestSegmentRepository_UpdateSegmentNeverWritesTheLastErrorFromTheStruct(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	db, sqlMock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+
+	segment := createTestSegment()
+	segment.LastError = domain.NewOtherSegmentLastError(domain.SegmentLastErrorSourceBuild, "from a stale snapshot")
+
+	sqlMock.ExpectExec(regexp.QuoteMeta(`
+			last_error = CASE WHEN version <> $6 THEN NULL ELSE last_error END,
+			last_error_at = CASE WHEN version <> $6 THEN NULL ELSE last_error_at END
+		WHERE id = $1`)).WithArgs(
+		segment.ID, segment.Name, segment.Color, sqlmock.AnyArg(), segment.Timezone, segment.Version,
+		segment.Status, segment.GeneratedSQL, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+	).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	require.NoError(t, repo.UpdateSegment(context.Background(), "workspace123", segment))
+	require.NoError(t, sqlMock.ExpectationsWereMet())
+}
+
+func TestSegmentRepository_StartRecomputeLeavesTheLastErrorAlone(t *testing.T) {
+	repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+	db, sqlMock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+
+	sqlMock.ExpectExec(`^\s*UPDATE segments\s+SET version = version \+ 1, status = 'building', db_updated_at = \$3\s+WHERE id = \$1 AND version = \$2 AND status = 'active'\s*$`).
+		WithArgs("seg1", int64(2), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	ok, err := repo.StartRecompute(context.Background(), "workspace123", "seg1", 2)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	require.NoError(t, sqlMock.ExpectationsWereMet())
+}
+
+const releaseSegmentWithErrorSQL = `
+		UPDATE segments
+		SET status = 'active',
+			last_error = $3::jsonb,
+			last_error_at = CASE WHEN $3::jsonb IS NULL THEN NULL ELSE NOW() END,
+			db_updated_at = $4
+		WHERE id = $1 AND version = $2 AND status <> 'deleted'
+	`
+
+func TestSegmentRepository_ReleaseSegmentWithError(t *testing.T) {
+	lastErr := &domain.SegmentLastError{Kind: domain.SegmentLastErrorKindValueConversion, Column: "custom_json_1",
+		Path: []string{"renewed_at"}, Type: domain.SegmentValueTypeDate, Email: "jane@example.com",
+		Value: "2026-02-30", Cause: "out of range", Source: domain.SegmentLastErrorSourceBuild}
+
+	cases := []struct {
+		name     string
+		lastErr  *domain.SegmentLastError
+		stored   driver.Value
+		affected int64
+		want     bool
+	}{
+		{"records the error with the status", lastErr,
+			`{"kind":"value_conversion","column":"custom_json_1","path":["renewed_at"],"type":"date","email":"jane@example.com","value":"2026-02-30","cause":"out of range","source":"build"}`,
+			1, true},
+		{"nil clears the error", nil, nil, 1, true},
+		{"the segment moved on", lastErr, sqlmock.AnyArg(), 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+			db, sqlMock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+
+			sqlMock.ExpectExec("^"+regexp.QuoteMeta(strings.TrimSpace(releaseSegmentWithErrorSQL))+"$").
+				WithArgs("seg1", int64(3), tc.stored, sqlmock.AnyArg()).
+				WillReturnResult(sqlmock.NewResult(0, tc.affected))
+
+			updated, err := repo.ReleaseSegmentWithError(context.Background(), "workspace123", "seg1", 3, tc.lastErr)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, updated)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+	}
+
+	t.Run("database error", func(t *testing.T) {
+		repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+		sqlMock.ExpectExec("UPDATE segments").WillReturnError(errors.New("boom"))
+
+		_, err = repo.ReleaseSegmentWithError(context.Background(), "workspace123", "seg1", 3, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "boom")
+	})
+
+	t.Run("connection error", func(t *testing.T) {
+		repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+		mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(nil, errors.New("no db"))
+		_, err := repo.ReleaseSegmentWithError(context.Background(), "workspace123", "seg1", 3, nil)
+		require.Error(t, err)
+	})
+}
+
+const setSegmentLastErrorSQL = `
+		UPDATE segments
+		SET last_error = $3::jsonb, last_error_at = NOW()
+		WHERE id = $1 AND version = $2 AND status <> 'deleted' AND last_error IS NULL
+	`
+
+func TestSegmentRepository_SetSegmentLastError(t *testing.T) {
+	lastErr := domain.NewOtherSegmentLastError(domain.SegmentLastErrorSourceContactQueue, "boom")
+
+	for _, tc := range []struct {
+		name     string
+		affected int64
+		want     bool
+	}{{"written", 1, true}, {"refused by the guard", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+			db, sqlMock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+
+			sqlMock.ExpectExec("^"+regexp.QuoteMeta(strings.TrimSpace(setSegmentLastErrorSQL))+"$").
+				WithArgs("seg1", int64(2), `{"kind":"other","column":"","path":[],"type":"","email":"","value":"","cause":"boom","source":"contact_queue"}`).
+				WillReturnResult(sqlmock.NewResult(0, tc.affected))
+
+			updated, err := repo.SetSegmentLastError(context.Background(), "workspace123", "seg1", 2, lastErr)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, updated)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+	}
+
+	t.Run("a nil error is refused before the database", func(t *testing.T) {
+		repo, _, _ := setupSegmentRepositoryTest(t)
+		_, err := repo.SetSegmentLastError(context.Background(), "workspace123", "seg1", 2, nil)
+		require.Error(t, err)
+	})
+
+	t.Run("database error", func(t *testing.T) {
+		repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+		sqlMock.ExpectExec("UPDATE segments").WillReturnError(errors.New("boom"))
+		_, err = repo.SetSegmentLastError(context.Background(), "workspace123", "seg1", 2, lastErr)
+		require.Error(t, err)
+	})
+}
+
+const clearSegmentLastErrorSQL = `
+		UPDATE segments
+		SET last_error = NULL, last_error_at = NULL
+		WHERE id = $1 AND version = $2
+			AND last_error->>'source' = 'contact_queue' AND last_error->>'email' = $3
+	`
+
+func TestSegmentRepository_ClearSegmentLastErrorForEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		affected int64
+		want     bool
+	}{{"cleared", 1, true}, {"another source or contact", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+			db, sqlMock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+
+			sqlMock.ExpectExec("^"+regexp.QuoteMeta(strings.TrimSpace(clearSegmentLastErrorSQL))+"$").
+				WithArgs("seg1", int64(2), "jane@example.com").
+				WillReturnResult(sqlmock.NewResult(0, tc.affected))
+
+			cleared, err := repo.ClearSegmentLastErrorForEmail(context.Background(), "workspace123", "seg1", 2, "jane@example.com")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cleared)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+	}
+
+	t.Run("database error", func(t *testing.T) {
+		repo, _, mockWorkspaceRepo := setupSegmentRepositoryTest(t)
+		db, sqlMock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil)
+		sqlMock.ExpectExec("UPDATE segments").WillReturnError(errors.New("boom"))
+		_, err = repo.ClearSegmentLastErrorForEmail(context.Background(), "workspace123", "seg1", 2, "jane@example.com")
+		require.Error(t, err)
 	})
 }

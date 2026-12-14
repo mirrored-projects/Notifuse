@@ -7,21 +7,51 @@ import { fileURLToPath } from 'url'
 import { dirname, resolve } from 'path'
 import { readFileSync } from 'fs'
 import path from 'path'
+import { precompress } from './scripts/precompress'
+import { bundleBudget } from './scripts/bundleBudget'
+import { FORBIDDEN_MODULES, MOBILE_FORBIDDEN_MODULES } from './scripts/bundleRules'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
+
+// The API the dev server forwards config.js and the brand-dependent files to.
+// VITE_API_PROXY_TARGET points it elsewhere, which the proxy test does with a stub.
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'https://localapi.notifuse.com:4000'
+const apiProxy = { target: apiProxyTarget, changeOrigin: true, secure: false }
+
+// The entry chunk and its static imports, measured after the split by page plus 5 %.
+const MAX_ENTRY_BYTES = 1_091_000
 
 // https://vitejs.dev/config/
 export default defineConfig({
   base: '/console/',
   plugins: [
-    react({
-      babel: {
-        plugins: ['@lingui/babel-plugin-lingui-macro'],
-      },
-    }),
+    react(),
     tailwindcss(),
-    lingui(),
+    // Lingui macros are compiled by the plugin's native transform rather than a Babel
+    // pass inside plugin-react; it becomes Lingui's default in its next major.
+    // lingui.config.ts extracts messages with the same transform, and
+    // src/__tests__/i18nMacro.test.ts compiles the console with it to find tagged
+    // templates the macro leaves untransformed.
+    //
+    // failOnCompileError: this plugin compiles the .po catalogs the app imports, and by
+    // default it only logs a message that fails to compile (an unbalanced brace, a broken
+    // plural), which then ships. This is the only check on catalog syntax: `lingui
+    // compile` exits 0 on the same error, and --strict would also fail on the
+    // translations still missing.
+    lingui({ macroTransform: true, failOnCompileError: true }),
+    // Writes a .gz beside each large text file of dist/, which the Go server sends to
+    // browsers that accept gzip (build only).
+    precompress(),
+    // Fails the build when the first load of the console grows back: an editor imported by a
+    // shared file, or the entry chunk over its budget (scripts/bundleBudget.ts).
+    bundleBudget({
+      forbidden: FORBIDDEN_MODULES,
+      mobileForbidden: MOBILE_FORBIDDEN_MODULES,
+      maxEntryBytes: MAX_ENTRY_BYTES,
+      mobilePagesDir: resolve(__dirname, 'src/mobile/pages') + '/',
+      maxMobileBytes: 1_600_000,
+    }),
   ],
   server: {
     host: 'notifusedev.com',
@@ -31,17 +61,17 @@ export default defineConfig({
     },
     proxy: {
       '/config.js': {
-        target: 'https://localapi.notifuse.com:4000',
-        changeOrigin: true,
-        secure: false,
+        ...apiProxy,
         rewrite: (path) => path.replace(/^\/console/, '')
       },
       '/console/config.js': {
-        target: 'https://localapi.notifuse.com:4000',
-        changeOrigin: true,
-        secure: false,
+        ...apiProxy,
         rewrite: (path) => path.replace(/^\/console/, '')
-      }
+      },
+      // Served by Go from the instance brand: forwarded with their /console prefix intact.
+      '/console/instance.webmanifest': apiProxy,
+      '/console/site.webmanifest': apiProxy,
+      '/console/browserconfig.xml': apiProxy
     }
   },
   test: {

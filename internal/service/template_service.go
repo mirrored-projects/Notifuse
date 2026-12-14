@@ -19,6 +19,10 @@ type TemplateService struct {
 	authService   domain.AuthService
 	logger        logger.Logger
 	apiEndpoint   string
+	// entitlements answers whether this deployment may author a multilingual variant.
+	// Required at construction, never a trailing variadic: three of the four gates once
+	// shipped dead because the compiler could not see an omitted argument.
+	entitlements domain.EntitlementProvider
 }
 
 // updateEmailMetadataBlocks updates mj-title and mj-preview blocks in the email tree
@@ -140,14 +144,29 @@ func overrideMjmlTag(mjml string, tagName string, content string) string {
 	return mjml
 }
 
-func NewTemplateService(repo domain.TemplateRepository, workspaceRepo domain.WorkspaceRepository, authService domain.AuthService, logger logger.Logger, apiEndpoint string) *TemplateService {
+func NewTemplateService(repo domain.TemplateRepository, workspaceRepo domain.WorkspaceRepository, authService domain.AuthService, logger logger.Logger, apiEndpoint string, entitlements domain.EntitlementProvider) *TemplateService {
 	return &TemplateService{
 		repo:          repo,
 		workspaceRepo: workspaceRepo,
 		authService:   authService,
 		logger:        logger,
 		apiEndpoint:   apiEndpoint,
+		entitlements:  entitlements,
 	}
+}
+
+// isLicensedFor answers the one licence question this service asks.
+//
+// A nil provider leaves the gate inert, which is the state of the many TemplateService
+// constructions that predate licensing — and is NOT the unlicensed state: an unlicensed
+// deployment has a provider, that provider answers CommunityEntitlements, and the gate
+// refuses. Production wiring always passes one, and app_license_wiring_test.go is what says
+// so.
+func (s *TemplateService) isLicensedFor(feature domain.Feature) bool {
+	if s.entitlements == nil {
+		return true
+	}
+	return s.entitlements.Entitlements().Has(feature)
 }
 
 // validateTranslationLanguages checks that all translation language keys are in the workspace's configured languages.
@@ -198,6 +217,18 @@ func (s *TemplateService) CreateTemplate(ctx context.Context, workspaceID string
 			domain.PermissionTypeWrite,
 			"Insufficient permissions: write access to templates required",
 		)
+	}
+
+	// G5. A new template carrying translations is authoring a variant; one without them is
+	// not, and creating templates is never licensed.
+	//
+	// After the permission check, so a user who may not write templates at all is told that
+	// rather than told to buy something — and before every validation below, so an
+	// unlicensed deployment gets the one answer that is actually true of it instead of
+	// "that language is not configured for this workspace", which it would then go and fix
+	// only to be refused again.
+	if len(template.Translations) > 0 && !s.isLicensedFor(domain.FeatureTemplateI18n) {
+		return domain.NewFeatureNotLicensedError(domain.FeatureTemplateI18n)
 	}
 
 	// Set initial version and timestamps
@@ -289,6 +320,56 @@ func (s *TemplateService) GetTemplates(ctx context.Context, workspaceID string, 
 	return templates, nil
 }
 
+// templateUsagePermissions is the read permission each usage type needs.
+var templateUsagePermissions = map[domain.TemplateUsageType]domain.PermissionResource{
+	domain.TemplateUsageTypeBroadcasts:                 domain.PermissionResourceBroadcasts,
+	domain.TemplateUsageTypeTransactionalNotifications: domain.PermissionResourceTransactional,
+	domain.TemplateUsageTypeAutomations:                domain.PermissionResourceAutomations,
+	domain.TemplateUsageTypeLists:                      domain.PermissionResourceLists,
+}
+
+// GetTemplateUsage counts what uses each template, or templateID only. A type the member may
+// not read is not queried: it is left out of the counts and references and listed in
+// HiddenTypes, so the member never sees a 0 for something they cannot see.
+func (s *TemplateService) GetTemplateUsage(ctx context.Context, workspaceID string, templateID string) (*domain.TemplateUsage, error) {
+	ctx, _, userWorkspace, err := s.authService.AuthenticateUserForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to authenticate user: %w", err)
+	}
+
+	if !userWorkspace.HasPermission(domain.PermissionResourceTemplates, domain.PermissionTypeRead) {
+		return nil, domain.NewPermissionError(
+			domain.PermissionResourceTemplates,
+			domain.PermissionTypeRead,
+			"Insufficient permissions: read access to templates required",
+		)
+	}
+
+	readable := []domain.TemplateUsageType{}
+	hidden := []domain.TemplateUsageType{}
+	for _, typ := range domain.TemplateUsageTypes {
+		if userWorkspace.HasPermission(templateUsagePermissions[typ], domain.PermissionTypeRead) {
+			readable = append(readable, typ)
+		} else {
+			hidden = append(hidden, typ)
+		}
+	}
+
+	if len(readable) == 0 {
+		usage := domain.NewTemplateUsage(templateID != "")
+		usage.HiddenTypes = hidden
+		return &usage, nil
+	}
+
+	usage, err := s.repo.GetTemplateUsage(ctx, workspaceID, templateID, readable)
+	if err != nil {
+		s.logger.Error(fmt.Sprintf("Failed to get template usage: %v", err))
+		return nil, fmt.Errorf("failed to get template usage: %w", err)
+	}
+	usage.HiddenTypes = hidden
+	return usage, nil
+}
+
 func (s *TemplateService) UpdateTemplate(ctx context.Context, workspaceID string, template *domain.Template) error {
 	// Authenticate user for workspace
 	var err error
@@ -316,6 +397,13 @@ func (s *TemplateService) UpdateTemplate(ctx context.Context, workspaceID string
 		return fmt.Errorf("failed to check if template exists: %w", err)
 	}
 
+	// GetTemplateByID still returns soft-deleted templates, because sent messages are rendered
+	// from them. Saving a new version here would write it with deleted_at NULL and bring the
+	// template back into every list and picker.
+	if existingTemplate.DeletedAt != nil {
+		return &domain.ErrTemplateNotFound{Message: "template not found"}
+	}
+
 	// The client's base revision (the version its edit was based on) rides in on
 	// template.Version. 0 (unset) preserves legacy last-writer-wins behavior.
 	baseVersion := template.Version
@@ -333,6 +421,41 @@ func (s *TemplateService) UpdateTemplate(ctx context.Context, workspaceID string
 	// Set version from existing template *before* validation to satisfy the check
 	template.Version = existingTemplate.Version
 
+	// integration_id is server-owned: UpdateTemplateRequest has no field for it, so it is nil on
+	// every save. Carry it over from the stored row — nothing else can put it back, and losing it
+	// disarms the delete guard below and leaves the template orphaned when its integration goes.
+	template.IntegrationID = existingTemplate.IntegrationID
+
+	// Translations are far more often absent than deliberately cleared: the console sends them
+	// only while its translations tab is mounted. A nil map means "not part of this edit" and
+	// keeps what is stored; an explicit empty object still clears. requestedTranslations keeps
+	// what the caller actually asked for so the workspace-language check below stays a check on
+	// the caller's intent — re-running it over preserved translations would refuse every save on
+	// a template whose language was later dropped from the workspace.
+	requestedTranslations := template.Translations
+	if template.Translations == nil {
+		template.Translations = existingTemplate.Translations
+	}
+
+	// G5. Against requestedTranslations, not the merged map: a nil map is "not part of this
+	// edit" and preserves what is stored, so comparing the merged value would refuse a save
+	// that never mentioned translations at all.
+	//
+	// Only a widening refuses. Removing a language passes — it is the free way back inside
+	// the licence — and so does any other edit to a template that merely carries
+	// translations, because the console sends the whole template on every save and otherwise
+	// the first unlicensed subject-line change would be refused for a variant nobody
+	// touched.
+	//
+	// The licence check comes before the comparison on purpose: the comparison marshals
+	// every translation twice, and licensed deployments — the only ones that author
+	// translations — would otherwise pay it on every save for a result thrown away.
+	if requestedTranslations != nil &&
+		!s.isLicensedFor(domain.FeatureTemplateI18n) &&
+		domain.TranslationsWiden(existingTemplate.Translations, requestedTranslations) {
+		return domain.NewFeatureNotLicensedError(domain.FeatureTemplateI18n)
+	}
+
 	// Verify editor_mode hasn't changed (prevent switching between visual and code)
 	if template.Email != nil && existingTemplate.Email != nil {
 		existingMode := existingTemplate.Email.EditorMode
@@ -344,20 +467,29 @@ func (s *TemplateService) UpdateTemplate(ctx context.Context, workspaceID string
 			newMode = domain.EditorModeVisual
 		}
 		if existingMode != newMode {
-			return &domain.ErrEditorModeChange{Message: fmt.Sprintf("cannot change editor mode: template was created in '%s' mode", existingMode)}
+			return &domain.ErrEditorModeChange{Message: fmt.Sprintf("cannot change editor mode: template was created in '%s' mode and its mode can't be changed; create a new template in '%s' mode and copy the content with Import or Export MJML", existingMode, newMode)}
 		}
 	}
 
 	// Update mj-title and mj-preview blocks with template metadata
 	s.updateEmailMetadataBlocks(template)
 
-	// Validate template
-	if err := template.Validate(); err != nil {
+	// Validate the template with the translations this edit sends: the stored ones it carries
+	// over were valid when saved, and checking them again would refuse a save that never
+	// touched them (a later rule, other test data). A change of channel is the exception: the
+	// carried translations were valid for the old channel only, so the merged map is checked.
+	merged := template.Translations
+	if template.Channel == existingTemplate.Channel {
+		template.Translations = requestedTranslations
+	}
+	err = template.Validate()
+	template.Translations = merged
+	if err != nil {
 		return fmt.Errorf("invalid template: %w", err)
 	}
 
 	// Cross-validate translation languages against workspace languages
-	if err := s.validateTranslationLanguages(ctx, workspaceID, template.Translations); err != nil {
+	if err := s.validateTranslationLanguages(ctx, workspaceID, requestedTranslations); err != nil {
 		return err
 	}
 
@@ -408,7 +540,7 @@ func (s *TemplateService) DeleteTemplate(ctx context.Context, workspaceID string
 
 	// Prevent deletion of integration-managed templates
 	if template.IntegrationID != nil && *template.IntegrationID != "" {
-		return fmt.Errorf("cannot delete integration-managed template: template is managed by integration %s", *template.IntegrationID)
+		return domain.NewValidationError(fmt.Sprintf("cannot delete integration-managed template: template is managed by integration %s", *template.IntegrationID))
 	}
 
 	// Delete template
@@ -448,6 +580,10 @@ func (s *TemplateService) CompileTemplate(ctx context.Context, payload domain.Co
 		}
 	}
 
+	// Tracked links record against the workspace the caller was authorised for,
+	// never one named in the tracking settings.
+	payload.TrackingSettings.WorkspaceID = payload.WorkspaceID
+
 	// Set endpoint as fallback if not already set
 	if payload.TrackingSettings.Endpoint == "" {
 		payload.TrackingSettings.Endpoint = s.apiEndpoint
@@ -481,11 +617,17 @@ func (s *TemplateService) CompileTemplate(ctx context.Context, payload domain.Co
 		needWebsiteURL = !hasWebsiteURL
 	}
 
-	if needBaseURL || needWebsiteURL {
-		// On a workspace-load failure, fall back to the request's endpoint (and an empty
-		// website URL) rather than failing the preview.
-		baseURL := payload.TrackingSettings.Endpoint
-		websiteURL := ""
+	// The workspace's endpoint and website, read once for whichever needs them. On a
+	// workspace-load failure, fall back to the request's endpoint (and an empty website URL)
+	// rather than failing the preview.
+	var baseURL, websiteURL string
+	workspaceRead := false
+	readWorkspace := func() {
+		if workspaceRead {
+			return
+		}
+		workspaceRead = true
+		baseURL = payload.TrackingSettings.Endpoint
 		if ws, err := s.workspaceRepo.GetByID(ctx, payload.WorkspaceID); err == nil && ws != nil {
 			baseURL = ws.Settings.ResolveEndpoint(s.apiEndpoint)
 			websiteURL = ws.Settings.WebsiteURL
@@ -495,6 +637,10 @@ func (s *TemplateService) CompileTemplate(ctx context.Context, payload domain.Co
 				WithField("error", err.Error()).
 				Warn("CompileTemplate: could not load workspace for template variables; using fallback URLs")
 		}
+	}
+
+	if needBaseURL || needWebsiteURL {
+		readWorkspace()
 		vars := domain.BuildWorkspaceTemplateVars(baseURL, websiteURL)
 
 		if existingWorkspace != nil {
@@ -510,6 +656,17 @@ func (s *TemplateService) CompileTemplate(ctx context.Context, payload domain.Co
 			}
 			payload.TemplateData["workspace"] = vars
 		}
+	}
+
+	// The editor's test data carries preview links (unsubscribe, notification center…) the
+	// console made for john.doe@example.com: they are rebuilt for the test contact, as a send
+	// builds them for its contact. Links of a message really sent are left as they went out.
+	// The workspace is read only when the data holds such a link.
+	if payload.TemplateData != nil {
+		domain.PreviewContactLinks(payload.TemplateData, func() string {
+			readWorkspace()
+			return baseURL
+		}, payload.WorkspaceID, payload.MessageID)
 	}
 
 	resp, err := notifuse_mjml.CompileTemplate(payload)

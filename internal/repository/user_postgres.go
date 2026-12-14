@@ -3,11 +3,12 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"go.opencensus.io/trace"
 
 	"github.com/Notifuse/notifuse/internal/domain"
@@ -24,6 +25,18 @@ func NewUserRepository(db *sql.DB) domain.UserRepository {
 }
 
 func (r *userRepository) CreateUser(ctx context.Context, user *domain.User) error {
+	return insertUserRow(ctx, r.systemDB, user)
+}
+
+// sqlExecer is a *sql.DB or a *sql.Tx, for the writes that run alone or
+// inside another repository's transaction.
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
+}
+
+// insertUserRow writes a users row. Shared by CreateUser and by the OAuth
+// repository, which creates an API key in the transaction of its grant.
+func insertUserRow(ctx context.Context, exec sqlExecer, user *domain.User) error {
 	if user.ID == "" {
 		user.ID = uuid.New().String()
 	}
@@ -43,7 +56,7 @@ func (r *userRepository) CreateUser(ctx context.Context, user *domain.User) erro
 		INSERT INTO users (id, email, name, type, language, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
-	_, err := r.systemDB.ExecContext(ctx, query,
+	_, err := exec.ExecContext(ctx, query,
 		user.ID,
 		user.Email,
 		user.Name,
@@ -53,9 +66,14 @@ func (r *userRepository) CreateUser(ctx context.Context, user *domain.User) erro
 		user.UpdatedAt,
 	)
 	if err != nil {
-		// Check for duplicate key constraint violation (PostgreSQL error code 23505)
-		if strings.Contains(err.Error(), "duplicate key value violates unique constraint") ||
-			strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		// Match the SQLSTATE, never the message: PostgreSQL translates error text per
+		// lc_messages, so a non-English server renders this same 23505 in its own locale
+		// and no text match survives it. Three callers branch on ErrUserExists and each
+		// degrades differently on a miss - setup stops treating an existing root user as
+		// success, the OIDC JIT path stops recovering onto the winner of a create race,
+		// and workspace API-user creation reports an outage instead of a duplicate.
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
 			return &domain.ErrUserExists{Message: "user already exists"}
 		}
 		return fmt.Errorf("failed to create user: %w", err)
@@ -63,6 +81,10 @@ func (r *userRepository) CreateUser(ctx context.Context, user *domain.User) erro
 	return nil
 }
 
+// GetUserByEmail matches the address EXACTLY. That is load-bearing for magic-code and
+// root sign-in, and it is why GetUserByEmailInsensitive exists separately rather than
+// this one being relaxed: only the OIDC bridge wants case-insensitive matching. The
+// two look like duplicates and must not be collapsed into one.
 func (r *userRepository) GetUserByEmail(ctx context.Context, email string) (*domain.User, error) {
 	var user domain.User
 	query := `
@@ -197,12 +219,17 @@ func (r *userRepository) CreateSession(ctx context.Context, session *domain.Sess
 		magicCodeExpires = expiresUTC
 	}
 
+	var authMethod interface{}
+	if session.AuthMethod != "" {
+		authMethod = string(session.AuthMethod)
+	}
+
 	query := `
 		INSERT INTO user_sessions (
 			id, user_id, expires_at, created_at, 
-			magic_code, magic_code_expires_at
+			magic_code, magic_code_expires_at, auth_method, authenticated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`
 	_, err := r.systemDB.ExecContext(ctx, query,
 		session.ID,
@@ -211,6 +238,8 @@ func (r *userRepository) CreateSession(ctx context.Context, session *domain.Sess
 		session.CreatedAt,
 		session.MagicCode,
 		magicCodeExpires,
+		authMethod,
+		session.AuthenticatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create session: %w", err)
@@ -218,41 +247,22 @@ func (r *userRepository) CreateSession(ctx context.Context, session *domain.Sess
 	return nil
 }
 
+// GetSessionByID returns a usable session: one that waits neither for its magic code nor
+// for its second factor. No JWT ever names a pending session; refusing them here is a
+// second line of defence.
 func (r *userRepository) GetSessionByID(ctx context.Context, id string) (*domain.Session, error) {
-	var session domain.Session
-	var magicCode sql.NullString
-	var magicCodeExpires sql.NullTime
-
-	query := `
-		SELECT id, user_id, expires_at, created_at, 
-			magic_code, magic_code_expires_at
+	session, err := scanSession(r.systemDB.QueryRowContext(ctx, `
+		SELECT `+sessionColumns+`
 		FROM user_sessions
-		WHERE id = $1
-	`
-	err := r.systemDB.QueryRowContext(ctx, query, id).Scan(
-		&session.ID,
-		&session.UserID,
-		&session.ExpiresAt,
-		&session.CreatedAt,
-		&magicCode,
-		&magicCodeExpires,
-	)
+		WHERE id = $1 AND challenge_hash IS NULL AND magic_code IS NULL
+	`, id))
 	if err == sql.ErrNoRows {
 		return nil, &domain.ErrSessionNotFound{Message: "session not found"}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get session: %w", err)
 	}
-
-	// Convert nullable types to pointers
-	if magicCode.Valid {
-		session.MagicCode = &magicCode.String
-	}
-	if magicCodeExpires.Valid {
-		session.MagicCodeExpires = &magicCodeExpires.Time
-	}
-
-	return &session, nil
+	return session, nil
 }
 
 func (r *userRepository) DeleteSession(ctx context.Context, id string) error {
@@ -363,7 +373,12 @@ func (r *userRepository) UpdateSession(ctx context.Context, session *domain.Sess
 	return nil
 }
 
-// Delete removes a user by their ID
+// Delete removes a user by their ID.
+//
+// Sessions are cleared by hand below; federated_identities is NOT, because it carries
+// the only foreign key in the system schema and its ON DELETE CASCADE does the work.
+// The dependency is invisible from here — a schema change that drops that FK would
+// leave orphaned SSO identities behind with nothing in this function to notice.
 func (r *userRepository) Delete(ctx context.Context, id string) error {
 	// First delete all sessions for this user
 	deleteSessionsQuery := `DELETE FROM user_sessions WHERE user_id = $1`

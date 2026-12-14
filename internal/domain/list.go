@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/asaskevich/govalidator"
@@ -25,6 +26,10 @@ type List struct {
 	CreatedAt           time.Time          `json:"created_at"`
 	UpdatedAt           time.Time          `json:"updated_at"`
 	DeletedAt           *time.Time         `json:"-" db:"deleted_at"`
+
+	// ActiveCount is the number of active subscribers, set only when lists.list is called
+	// with with_counts.
+	ActiveCount *int `json:"active_count,omitempty"`
 }
 
 // Validate performs validation on the list fields
@@ -158,10 +163,16 @@ func (r *CreateListRequest) Validate() (list *List, workspaceID string, err erro
 
 type GetListsRequest struct {
 	WorkspaceID string `json:"workspace_id"`
+	WithCounts  bool   `json:"with_counts,omitempty"`
 }
 
 func (r *GetListsRequest) FromURLParams(queryParams url.Values) (err error) {
 	r.WorkspaceID = queryParams.Get("workspace_id")
+	if v := queryParams.Get("with_counts"); v != "" {
+		if r.WithCounts, err = strconv.ParseBool(v); err != nil {
+			return fmt.Errorf("invalid get lists request: with_counts must be a boolean")
+		}
+	}
 
 	if r.WorkspaceID == "" {
 		return fmt.Errorf("invalid get lists request: workspace_id is required")
@@ -199,6 +210,16 @@ func (r *GetListRequest) FromURLParams(queryParams url.Values) (err error) {
 	return nil
 }
 
+// UpdateListRequest replaces the stored list wholesale: ListRepository.UpdateList
+// writes every column from the List that Validate builds, so a field the body left
+// out is written as its zero value rather than left alone.
+//
+// For the two booleans that is not survivable. is_double_optin off means new
+// subscribers are activated without a confirmation email — a consent decision — and
+// is_public off drops the list from the public subscription surfaces. Neither can be
+// read out of silence, and the layer that could merge them with the stored row (the
+// service) is not on this path, so the request records which of them the wire
+// actually carried and Validate refuses the ones it did not.
 type UpdateListRequest struct {
 	WorkspaceID         string             `json:"workspace_id"`
 	ID                  string             `json:"id"`
@@ -207,6 +228,33 @@ type UpdateListRequest struct {
 	IsPublic            bool               `json:"is_public"`
 	Description         string             `json:"description,omitempty"`
 	DoubleOptInTemplate *TemplateReference `json:"double_optin_template,omitempty"`
+
+	// Named for omission so that the zero value means "present": a request
+	// assembled in Go has no body to read presence from, and a caller filling the
+	// struct in by hand has stated every field.
+	isDoubleOptinOmitted bool
+	isPublicOmitted      bool
+}
+
+func (r *UpdateListRequest) UnmarshalJSON(data []byte) error {
+	// The alias drops the methods, so this does not recurse.
+	type alias UpdateListRequest
+	if err := json.Unmarshal(data, (*alias)(r)); err != nil {
+		return err
+	}
+
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal(data, &sent); err != nil {
+		return err
+	}
+
+	// A null counts as omitted: there is no bool a null could have meant, so it can only be a
+	// serializer writing out an absent optional — and reading it as false is the silent "off"
+	// this record exists to refuse.
+	r.isDoubleOptinOmitted = jsonKeyOmitted(sent, "is_double_optin")
+	r.isPublicOmitted = jsonKeyOmitted(sent, "is_public")
+
+	return nil
 }
 
 func (r *UpdateListRequest) Validate() (list *List, workspaceID string, err error) {
@@ -228,6 +276,14 @@ func (r *UpdateListRequest) Validate() (list *List, workspaceID string, err erro
 	}
 	if len(r.Name) > 255 {
 		return nil, "", fmt.Errorf("invalid update list request: name length must be between 1 and 255")
+	}
+
+	// An explicit false still turns either flag off; only silence is refused.
+	if r.isDoubleOptinOmitted {
+		return nil, "", fmt.Errorf("invalid update list request: is_double_optin is required; omitting it would turn off confirmed opt-in and activate new subscribers without a confirmation email")
+	}
+	if r.isPublicOmitted {
+		return nil, "", fmt.Errorf("invalid update list request: is_public is required; omitting it would hide the list from the public subscription pages")
 	}
 
 	// Validate optional template references if they exist
@@ -286,6 +342,19 @@ type SubscribeToListsRequest struct {
 	WorkspaceID string   `json:"workspace_id"`
 	Contact     Contact  `json:"contact"`
 	ListIDs     []string `json:"list_ids"`
+	// Resubscribe sets a contact who unsubscribed from a list back to active, with no
+	// double opt-in. Without it they stay unsubscribed. It clears an unsubscribe only,
+	// never a bounce or a complaint, and the public subscribe route ignores it.
+	Resubscribe bool `json:"resubscribe,omitempty"`
+	// Honeypot is the hidden field of a sign-up form, which only a bot fills. The public
+	// subscribe route drops a request that carries it; the authenticated route ignores it.
+	Honeypot string `json:"honeypot,omitempty"`
+	// BotProtectionToken is the Cloudflare Turnstile token of a sign-up form, checked on an
+	// anonymous public subscribe when the workspace protects its sign-ups.
+	BotProtectionToken string `json:"bot_protection_token,omitempty"`
+	// RemoteIP is the client address the public route saw, passed on to the token check.
+	// Set by the handler, never read from the body.
+	RemoteIP string `json:"-"`
 }
 
 func (r *SubscribeToListsRequest) Validate() (err error) {
@@ -403,6 +472,47 @@ func (r *UnsubscribeFromListsRequest) FromJSONBody(body io.Reader) error {
 	return nil
 }
 
+// UnsubscribedListResult reports a list a contact just unsubscribed from along with the
+// short-lived undo token that lets them restore their membership on that list.
+type UnsubscribedListResult struct {
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	ResubscribeToken string `json:"resubscribe_token,omitempty"`
+}
+
+// ResubscribeRequest carries the credentials for the notification center's undo
+// resubscribe endpoint (POST /resubscribe): the contact's email_hmac and the short-lived
+// token minted when they unsubscribed from the list.
+type ResubscribeRequest struct {
+	WorkspaceID string `json:"wid"`
+	Email       string `json:"email"`
+	EmailHMAC   string `json:"email_hmac"`
+	ListID      string `json:"lid"`
+	Token       string `json:"token"`
+}
+
+func (r *ResubscribeRequest) FromJSONBody(body io.Reader) error {
+	if err := json.NewDecoder(body).Decode(r); err != nil {
+		return fmt.Errorf("invalid request body: %w", err)
+	}
+	if r.WorkspaceID == "" {
+		return fmt.Errorf("wid is required")
+	}
+	if r.Email == "" {
+		return fmt.Errorf("email is required")
+	}
+	if r.EmailHMAC == "" {
+		return fmt.Errorf("email_hmac is required")
+	}
+	if r.ListID == "" {
+		return fmt.Errorf("lid is required")
+	}
+	if r.Token == "" {
+		return fmt.Errorf("token is required")
+	}
+	return nil
+}
+
 // ListService provides operations for managing lists
 type ListService interface {
 	// SubscribeToLists subscribes a contact to a list
@@ -417,13 +527,14 @@ type ListService interface {
 	// GetListByID retrieves a list by ID
 	GetListByID(ctx context.Context, workspaceID string, id string) (*List, error)
 
-	// GetLists retrieves all lists
-	GetLists(ctx context.Context, workspaceID string) ([]*List, error)
+	// GetLists retrieves all lists. withCounts also sets each list's ActiveCount.
+	GetLists(ctx context.Context, workspaceID string, withCounts bool) ([]*List, error)
 
 	// UpdateList updates an existing list
 	UpdateList(ctx context.Context, workspaceID string, list *List) error
 
-	// DeleteList deletes a list by ID
+	// DeleteList deletes a list by ID. While live automations use the list it deletes nothing
+	// and returns *ErrListInUse, which names them only to a caller who may read automations.
 	DeleteList(ctx context.Context, workspaceID string, id string) error
 
 	GetListStats(ctx context.Context, workspaceID string, id string) (*ListStats, error)
@@ -439,10 +550,16 @@ type ListRepository interface {
 	// GetLists retrieves all lists
 	GetLists(ctx context.Context, workspaceID string) ([]*List, error)
 
+	// CountActiveContactsByList returns the number of active subscribers of each list
+	// that has any, keyed by list ID.
+	CountActiveContactsByList(ctx context.Context, workspaceID string) (map[string]int, error)
+
 	// UpdateList updates an existing list
 	UpdateList(ctx context.Context, workspaceID string, list *List) error
 
-	// DeleteList deletes a list
+	// DeleteList deletes a list and removes its members. While live automations use the list
+	// (Automation.RequiredListIDs) it deletes nothing and returns *ErrListInUse naming them,
+	// checked in the deletion's own transaction.
 	DeleteList(ctx context.Context, workspaceID string, id string) error
 
 	GetListStats(ctx context.Context, workspaceID string, id string) (*ListStats, error)
@@ -455,4 +572,94 @@ type ErrListNotFound struct {
 
 func (e *ErrListNotFound) Error() string {
 	return e.Message
+}
+
+// ErrListExists is returned on a UNIQUE violation (PG 23505) of the lists primary key:
+// the id is taken. The handler turns it into a 400 naming the problem; without it the
+// caller gets a 500 "Failed to create list" and no way to learn the id is in use.
+//
+// Deleted reports that the id belongs to a soft-deleted list. Deletion only stamps
+// deleted_at, so the row keeps its id while lists.get and lists.list no longer show it:
+// without saying so, the author is told the id is in use by a list nobody can see.
+type ErrListExists struct {
+	Message string
+	Deleted bool
+}
+
+func (e *ErrListExists) Error() string {
+	return e.Message
+}
+
+// ListRef names a list in an answer that has to tell the caller which ones are involved.
+type ListRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Missing marks a list with no row at all, named by its id: one that does not exist,
+	// rather than one that was deleted.
+	Missing bool `json:"missing,omitempty"`
+}
+
+// label is how a message names the list: by name, or by id when there is no row to take a
+// name from.
+func (l ListRef) label() string {
+	if l.Name != "" {
+		return l.Name
+	}
+	return l.ID
+}
+
+// ErrListInUse refuses the deletion of a list that live automations require (see
+// Automation.RequiredListIDs). Paused and draft automations do not hold a list: they cannot go
+// live again while it is deleted.
+//
+// It answers 409: nothing is wrong with the request, the list is in use, and pausing the
+// automations it names, or counts, is what lets the deletion through.
+type ErrListInUse struct {
+	ListID   string
+	ListName string
+	// Automations names the live automations that use the list. It is empty in the refusal
+	// given to a caller who may not read automations (WithoutAutomations), which counts them
+	// instead.
+	Automations []AutomationRef
+	// AutomationCount is how many live automations use the list, whether or not they are named.
+	AutomationCount int
+}
+
+// NewErrListInUse refuses the deletion of a list, naming the live automations that use it.
+func NewErrListInUse(listID, listName string, automations []AutomationRef) *ErrListInUse {
+	return &ErrListInUse{
+		ListID:          listID,
+		ListName:        listName,
+		Automations:     automations,
+		AutomationCount: len(automations),
+	}
+}
+
+// WithoutAutomations is the same refusal for a caller who may not read automations: it says how
+// many use the list and names none of them, since a name or an id would disclose an automation
+// across a permission the caller does not have.
+func (e *ErrListInUse) WithoutAutomations() *ErrListInUse {
+	return &ErrListInUse{ListID: e.ListID, ListName: e.ListName, AutomationCount: e.AutomationCount}
+}
+
+func (e *ErrListInUse) Error() string {
+	list := quoted(ListRef{ID: e.ListID, Name: e.ListName}.label())
+	if len(e.Automations) == 0 {
+		if e.AutomationCount == 1 {
+			return fmt.Sprintf("cannot delete list %s while 1 live automation uses it: ask someone with access to automations to pause it", list)
+		}
+		return fmt.Sprintf("cannot delete list %s while %d live automations use it: ask someone with access to automations to pause them",
+			list, e.AutomationCount)
+	}
+
+	names := make([]string, len(e.Automations))
+	for i, automation := range e.Automations {
+		names[i] = automation.Name
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf("cannot delete list %s while the live automation %s uses it: pause the automation first, or change it to stop using the list",
+			list, quotedNames(names))
+	}
+	return fmt.Sprintf("cannot delete list %s while the live automations %s use it: pause the automations first, or change them to stop using the list",
+		list, quotedNames(names))
 }

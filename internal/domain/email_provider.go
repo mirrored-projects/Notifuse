@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -12,7 +13,6 @@ import (
 
 //go:generate mockgen -destination mocks/mock_email_service.go -package mocks github.com/Notifuse/notifuse/internal/domain EmailServiceInterface
 //go:generate mockgen -destination mocks/mock_http_client.go -package mocks github.com/Notifuse/notifuse/internal/domain HTTPClient
-//go:generate mockgen -destination mocks/mock_ses_client.go -package mocks github.com/Notifuse/notifuse/internal/domain SESClient
 //go:generate mockgen -destination mocks/mock_email_provider_service.go -package mocks github.com/Notifuse/notifuse/internal/domain EmailProviderService
 
 // HTTPClient defines the interface for HTTP operations
@@ -171,6 +171,43 @@ func (e *EmailProvider) GetSender(id string) *EmailSender {
 	}
 
 	return nil
+}
+
+// ErrSenderNotFound is returned when a sender chosen for a send is not one of the
+// integration's senders.
+var ErrSenderNotFound = errors.New("sender not found")
+
+// HasSender reports whether the integration has a sender with this ID.
+func (e *EmailProvider) HasSender(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := range e.Senders {
+		if e.Senders[i].ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveSender returns the sender an email leaves from. A sender chosen for this send
+// (a broadcast variation's, or a transactional email_options.sender_id) must be one of
+// the integration's senders and never falls back: sending from another address than the
+// one chosen is never right. Without one, the template's sender applies, else the
+// integration's default, as GetSender does.
+func (e *EmailProvider) ResolveSender(chosenID string, templateSenderID string) (*EmailSender, error) {
+	if chosenID != "" {
+		for i := range e.Senders {
+			if e.Senders[i].ID == chosenID {
+				return &e.Senders[i], nil
+			}
+		}
+		return nil, fmt.Errorf("%w: %s", ErrSenderNotFound, chosenID)
+	}
+	if sender := e.GetSender(templateSenderID); sender != nil {
+		return sender, nil
+	}
+	return nil, errors.New("no sender configured for email provider")
 }
 
 // EncryptSecretKeys encrypts all secret keys in the email provider
@@ -345,12 +382,15 @@ func (e *EmailProvider) DecryptSecretKeys(passphrase string) error {
 }
 
 type EmailOptions struct {
-	FromName           *string      `json:"from_name,omitempty"`       // Override default sender from name
-	Subject            *string      `json:"subject,omitempty"`         // Override template subject
-	SubjectPreview     *string      `json:"subject_preview,omitempty"` // Override template preheader
-	CC                 []string     `json:"cc,omitempty"`
-	BCC                []string     `json:"bcc,omitempty"`
-	ReplyTo            string       `json:"reply_to,omitempty"`
+	FromName       *string  `json:"from_name,omitempty"`       // Override default sender from name
+	Subject        *string  `json:"subject,omitempty"`         // Override template subject
+	SubjectPreview *string  `json:"subject_preview,omitempty"` // Override template preheader
+	CC             []string `json:"cc,omitempty"`
+	BCC            []string `json:"bcc,omitempty"`
+	ReplyTo        string   `json:"reply_to,omitempty"`
+	// SenderID picks one of the integration's senders for this message, in place of the
+	// template's. Request-only: message history does not store the From.
+	SenderID           string       `json:"sender_id,omitempty"`
 	Attachments        []Attachment `json:"attachments,omitempty"`
 	ListUnsubscribeURL string       `json:"list_unsubscribe_url,omitempty"` // RFC-8058 one-click unsubscribe URL
 }
@@ -395,12 +435,25 @@ type SendEmailProviderRequest struct {
 	Provider      *EmailProvider `validate:"required"`
 	EmailOptions  EmailOptions
 
+	// TextContent is the text/plain alternative sent with Content. Optional: when it is
+	// empty, EmailService.SendEmail generates it from Content, the final HTML, so its links
+	// are the links the HTML carries (tracked or not, as decided for the recipient).
+	TextContent string
+
 	// CapturedMessageID, when non-nil, is written by providers that OVERWRITE the RFC
 	// Message-ID at send time (e.g. Amazon SES) with the provider-returned MessageId, so
 	// the caller can store the recipient-visible Message-ID for reply matching. It is a
 	// pointer so the written value survives the by-value request copy through the send
 	// chain. nil for providers/callers that don't need it.
 	CapturedMessageID *string
+
+	// DKIMSnapshot, when non-nil, holds the workspace's DKIM keys as already read by the
+	// caller for this send or batch. A non-nil empty slice means "read, no key": no
+	// lookup is made. nil means EmailService reads them (through its cache).
+	DKIMSnapshot *[]DKIMKey `json:"-"`
+	// DKIM is the key the send is signed with, set by EmailService.SendEmail for a
+	// provider Notifuse signs for, nil when the sender's domain has no published key.
+	DKIM *DKIMSigningKey `json:"-"`
 }
 
 // Validate ensures all required fields are present and valid
@@ -481,10 +534,10 @@ func (r *SendEmailRequest) Validate() error {
 
 // EmailServiceInterface defines the interface for the email service
 type EmailServiceInterface interface {
-	TestEmailProvider(ctx context.Context, workspaceID string, provider EmailProvider, to string) error
+	TestEmailProvider(ctx context.Context, workspaceID string, integrationID string, provider EmailProvider, to string) error
 	SendEmail(ctx context.Context, request SendEmailProviderRequest, isMarketing bool) error
 	SendEmailForTemplate(ctx context.Context, request SendEmailRequest) error
-	VisitLink(ctx context.Context, messageID string, workspaceID string, clickedURL string, requestHost string) error
+	VisitLink(ctx context.Context, messageID string, workspaceID string, clickedURL string, ownHosts []string, verified bool) error
 	OpenEmail(ctx context.Context, messageID string, workspaceID string) error
 }
 

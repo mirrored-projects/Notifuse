@@ -168,7 +168,7 @@ func TestGetTaskRequest_FromURLParams(t *testing.T) {
 	t.Run("valid params", func(t *testing.T) {
 		values := url.Values{
 			"workspace_id": []string{"ws-123"},
-			"id":           []string{"task-456"},
+			"id":           []string{"46646646-6466-4466-8466-466466466466"},
 		}
 
 		req := &GetTaskRequest{}
@@ -176,7 +176,7 @@ func TestGetTaskRequest_FromURLParams(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, "ws-123", req.WorkspaceID)
-		assert.Equal(t, "task-456", req.ID)
+		assert.Equal(t, "46646646-6466-4466-8466-466466466466", req.ID)
 	})
 
 	t.Run("missing params", func(t *testing.T) {
@@ -196,7 +196,7 @@ func TestDeleteTaskRequest_FromURLParams(t *testing.T) {
 	t.Run("valid params", func(t *testing.T) {
 		values := url.Values{
 			"workspace_id": []string{"ws-123"},
-			"id":           []string{"task-456"},
+			"id":           []string{"46646646-6466-4466-8466-466466466466"},
 		}
 
 		req := &DeleteTaskRequest{}
@@ -204,13 +204,13 @@ func TestDeleteTaskRequest_FromURLParams(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, "ws-123", req.WorkspaceID)
-		assert.Equal(t, "task-456", req.ID)
+		assert.Equal(t, "46646646-6466-4466-8466-466466466466", req.ID)
 	})
 
 	t.Run("missing workspace", func(t *testing.T) {
 		values := url.Values{
 			// Missing workspace_id
-			"id": []string{"task-456"},
+			"id": []string{"46646646-6466-4466-8466-466466466466"},
 		}
 
 		req := &DeleteTaskRequest{}
@@ -724,7 +724,7 @@ func TestExecuteTaskRequest_Validate(t *testing.T) {
 	t.Run("valid request", func(t *testing.T) {
 		req := &ExecuteTaskRequest{
 			WorkspaceID: "ws-123",
-			ID:          "task-456",
+			ID:          "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -733,7 +733,7 @@ func TestExecuteTaskRequest_Validate(t *testing.T) {
 
 	t.Run("missing workspace_id", func(t *testing.T) {
 		req := &ExecuteTaskRequest{
-			ID: "task-456",
+			ID: "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -797,6 +797,28 @@ func TestTask_IsRecurring(t *testing.T) {
 		}
 		assert.True(t, task.IsRecurring())
 	})
+}
+
+func TestTask_HasRetriesLeft(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryCount int
+		maxRetries int
+		want       bool
+	}{
+		{name: "no failed attempt yet", retryCount: 0, maxRetries: 3, want: true},
+		{name: "the last retry still to come", retryCount: 2, maxRetries: 3, want: true},
+		{name: "budget spent", retryCount: 3, maxRetries: 3, want: false},
+		{name: "past the budget", retryCount: 4, maxRetries: 3, want: false},
+		{name: "no retries allowed", retryCount: 0, maxRetries: 0, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := &Task{RetryCount: tt.retryCount, MaxRetries: tt.maxRetries}
+			assert.Equal(t, tt.want, task.HasRetriesLeft())
+		})
+	}
 }
 
 func TestIntegrationSyncState_JSON(t *testing.T) {
@@ -935,7 +957,7 @@ func TestResetTaskRequest_Validate(t *testing.T) {
 	t.Run("valid request", func(t *testing.T) {
 		req := &ResetTaskRequest{
 			WorkspaceID: "ws-123",
-			ID:          "task-456",
+			ID:          "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -944,7 +966,7 @@ func TestResetTaskRequest_Validate(t *testing.T) {
 
 	t.Run("missing workspace_id", func(t *testing.T) {
 		req := &ResetTaskRequest{
-			ID: "task-456",
+			ID: "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -955,7 +977,7 @@ func TestResetTaskRequest_Validate(t *testing.T) {
 	t.Run("empty workspace_id", func(t *testing.T) {
 		req := &ResetTaskRequest{
 			WorkspaceID: "",
-			ID:          "task-456",
+			ID:          "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -989,7 +1011,7 @@ func TestTriggerTaskRequest_Validate(t *testing.T) {
 	t.Run("valid request", func(t *testing.T) {
 		req := &TriggerTaskRequest{
 			WorkspaceID: "ws-123",
-			ID:          "task-456",
+			ID:          "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -998,7 +1020,7 @@ func TestTriggerTaskRequest_Validate(t *testing.T) {
 
 	t.Run("missing workspace_id", func(t *testing.T) {
 		req := &TriggerTaskRequest{
-			ID: "task-456",
+			ID: "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -1009,7 +1031,7 @@ func TestTriggerTaskRequest_Validate(t *testing.T) {
 	t.Run("empty workspace_id", func(t *testing.T) {
 		req := &TriggerTaskRequest{
 			WorkspaceID: "",
-			ID:          "task-456",
+			ID:          "46646646-6466-4466-8466-466466466466",
 		}
 
 		err := req.Validate()
@@ -1044,7 +1066,7 @@ func TestTask_RecurringFields(t *testing.T) {
 		interval := int64(60)
 		integrationID := "int-123"
 		task := &Task{
-			ID:                "task-1",
+			ID:                "11111111-1111-4111-8111-111111111111",
 			WorkspaceID:       "ws-1",
 			Type:              "sync_integration",
 			RecurringInterval: &interval,
@@ -1058,7 +1080,7 @@ func TestTask_RecurringFields(t *testing.T) {
 
 	t.Run("task without recurring fields", func(t *testing.T) {
 		task := &Task{
-			ID:          "task-1",
+			ID:          "11111111-1111-4111-8111-111111111111",
 			WorkspaceID: "ws-1",
 			Type:        "send_broadcast",
 		}
@@ -1066,5 +1088,78 @@ func TestTask_RecurringFields(t *testing.T) {
 		assert.Nil(t, task.RecurringInterval)
 		assert.Nil(t, task.IntegrationID)
 		assert.False(t, task.IsRecurring())
+	})
+}
+
+// Every request that names a task refuses an ID that is not a UUID.
+func TestTaskRequests_IDMustBeAUUID(t *testing.T) {
+	const valid = "11111111-1111-4111-8111-111111111111"
+	// uuid.Parse reads the urn and braced forms; PostgreSQL's uuid type refuses the urn one.
+	for _, id := range []string{"not-a-uuid", "task-1", valid + "x", "urn:uuid:" + valid, "{" + valid + "}"} {
+		params := url.Values{"workspace_id": {"ws"}, "id": {id}}
+		assert.EqualError(t, (&GetTaskRequest{}).FromURLParams(params), "task id must be a UUID", id)
+		assert.EqualError(t, (&DeleteTaskRequest{}).FromURLParams(params), "task id must be a UUID", id)
+		assert.EqualError(t, (&ExecuteTaskRequest{WorkspaceID: "ws", ID: id}).Validate(), "task id must be a UUID", id)
+		assert.EqualError(t, (&ResetTaskRequest{WorkspaceID: "ws", ID: id}).Validate(), "task id must be a UUID", id)
+		assert.EqualError(t, (&TriggerTaskRequest{WorkspaceID: "ws", ID: id}).Validate(), "task id must be a UUID", id)
+	}
+	params := url.Values{"workspace_id": {"ws"}, "id": {valid}}
+	assert.NoError(t, (&GetTaskRequest{}).FromURLParams(params))
+	assert.NoError(t, (&DeleteTaskRequest{}).FromURLParams(params))
+	assert.NoError(t, (&ExecuteTaskRequest{WorkspaceID: "ws", ID: valid}).Validate())
+	assert.NoError(t, (&ResetTaskRequest{WorkspaceID: "ws", ID: valid}).Validate())
+	assert.NoError(t, (&TriggerTaskRequest{WorkspaceID: "ws", ID: valid}).Validate())
+}
+
+func TestIsPermanentTaskType(t *testing.T) {
+	assert.True(t, IsPermanentTaskType(TaskTypeProcessContactSegmentQueue))
+	assert.True(t, IsPermanentTaskType(TaskTypeCheckSegmentRecompute))
+	assert.Equal(t, "process_contact_segment_queue", TaskTypeProcessContactSegmentQueue, "the type is stored in tasks rows")
+	assert.Equal(t, "check_segment_recompute", TaskTypeCheckSegmentRecompute, "the type is stored in tasks rows")
+	for _, other := range []string{"send_broadcast", "build_segment", "sync_integration", WebAnalyticsBackfillTaskType, ""} {
+		assert.False(t, IsPermanentTaskType(other), other)
+	}
+}
+
+func TestPermanentTaskMessage(t *testing.T) {
+	assert.Equal(t, "Contact segment queue processing task", PermanentTaskMessage(TaskTypeProcessContactSegmentQueue))
+	assert.Equal(t, "Check segments for daily recompute", PermanentTaskMessage(TaskTypeCheckSegmentRecompute))
+	assert.Empty(t, PermanentTaskMessage("send_broadcast"))
+}
+
+func TestPermanentTaskRestore_Changed(t *testing.T) {
+	assert.False(t, PermanentTaskRestore{}.Changed())
+	assert.True(t, PermanentTaskRestore{Revived: 1}.Changed())
+	assert.True(t, PermanentTaskRestore{Created: 1}.Changed())
+	assert.True(t, PermanentTaskRestore{Removed: 1}.Changed())
+}
+
+func TestTask_RetryDelay(t *testing.T) {
+	task := func(retryCount, retryInterval int) *Task {
+		return &Task{Type: TaskTypeProcessContactSegmentQueue, MaxRetries: 3, RetryCount: retryCount, RetryInterval: retryInterval}
+	}
+
+	t.Run("RetryInterval while retries are left", func(t *testing.T) {
+		for count := 0; count < 3; count++ {
+			assert.Equal(t, 60*time.Second, task(count, 60).RetryDelay(), "count %d", count)
+		}
+	})
+
+	t.Run("doubles after each failure past the retries, up to the cap", func(t *testing.T) {
+		assert.Equal(t, 120*time.Second, task(3, 60).RetryDelay())
+		assert.Equal(t, 240*time.Second, task(4, 60).RetryDelay())
+		assert.Equal(t, 480*time.Second, task(5, 60).RetryDelay())
+		assert.Equal(t, 900*time.Second, task(6, 60).RetryDelay(), "16 minutes is capped at 15")
+		assert.Equal(t, MaxPermanentTaskRetryDelay, task(1000, 60).RetryDelay())
+	})
+
+	t.Run("a long interval is capped too", func(t *testing.T) {
+		assert.Equal(t, MaxPermanentTaskRetryDelay, task(3, 3600).RetryDelay())
+	})
+
+	t.Run("no positive interval falls back to the default", func(t *testing.T) {
+		assert.Equal(t, DefaultTaskRetryInterval, task(0, 0).RetryDelay())
+		assert.Equal(t, DefaultTaskRetryInterval, task(0, -5).RetryDelay())
+		assert.Equal(t, 2*DefaultTaskRetryInterval, task(3, 0).RetryDelay())
 	})
 }

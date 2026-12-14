@@ -7,6 +7,8 @@ import type { ABTestNodeConfig, ABTestVariant } from '../../../services/api/auto
 interface ABTestConfigFormProps {
   config: ABTestNodeConfig
   onChange: (config: ABTestNodeConfig) => void
+  /** Read-only: a field that sets its own `disabled` ignores the panel's ConfigProvider. */
+  readOnly?: boolean
 }
 
 const VARIANT_IDS = ['A', 'B', 'C', 'D']
@@ -18,7 +20,7 @@ const DEFAULT_VARIANTS: ABTestVariant[] = [
   { id: 'B', name: 'Variant B', weight: 50, next_node_id: '' }
 ]
 
-export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onChange }) => {
+export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onChange, readOnly = false }) => {
   const { t } = useLingui()
   const variants = config?.variants?.length > 0 ? config.variants : DEFAULT_VARIANTS
 
@@ -27,9 +29,11 @@ export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onCh
   React.useEffect(() => {
     if (!initializedRef.current && (!config?.variants || config.variants.length === 0)) {
       initializedRef.current = true
-      onChange({ variants: DEFAULT_VARIANTS })
+      // Spread: replacing the whole config here would wipe sibling keys the panel owns,
+      // such as the node description.
+      onChange({ ...config, variants: DEFAULT_VARIANTS })
     }
-  }, [config?.variants, onChange])
+  }, [config, onChange])
 
   const totalWeight = variants.reduce((sum, v) => sum + (v.weight || 0), 0)
   const isWeightValid = totalWeight === 100
@@ -112,7 +116,7 @@ export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onCh
   return (
     <Form layout="vertical" className="nodrag">
       <Form.Item
-        label={<span>{t`Test Variants`} <span className="text-red-500">*</span></span>}
+        label={<span>{t`Test variants`} <span className="text-red-500">*</span></span>}
         required={false}
       >
         <div className="space-y-2">
@@ -140,7 +144,7 @@ export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onCh
                 type="text"
                 icon={<DeleteOutlined />}
                 onClick={() => handleRemoveVariant(index)}
-                disabled={variants.length <= MIN_VARIANTS}
+                disabled={readOnly || variants.length <= MIN_VARIANTS}
                 danger
               />
             </div>
@@ -157,7 +161,7 @@ export const ABTestConfigForm: React.FC<ABTestConfigFormProps> = ({ config, onCh
             icon={<PlusOutlined />}
             className="!mt-2"
           >
-            {t`Add Variant`}
+            {t`Add variant`}
           </Button>
         )}
       </Form.Item>

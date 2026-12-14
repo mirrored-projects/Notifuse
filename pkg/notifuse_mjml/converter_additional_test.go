@@ -151,6 +151,11 @@ func TestFormatAttributesAndHelpers(t *testing.T) {
 	if !strings.Contains(got, ` href="https://example.com?a=1&amp;b=2"`) {
 		t.Fatalf("href not formatted as expected: %s", got)
 	}
+	// A double quote in a value is escaped as &quot;, the ordinary XML escaping:
+	// safe-mjml escapes every attribute value it writes, so the doubled form gomjml
+	// v0.14.1 needed (&amp;quot;) would now reach the browser as the text &quot;.
+	// See escapeAttributeValue and the end-to-end round trip in
+	// TestAttributeValueRoundTripThroughGomjml.
 	if !strings.Contains(got, ` title="He said &quot;Hi&quot;"`) {
 		t.Fatalf("title not escaped/quoted: %s", got)
 	}
@@ -295,7 +300,7 @@ func TestFormatAttributesWithLiquid(t *testing.T) {
 		"fontSize":        "16px",                     // Should not be processed
 	}
 
-	result := formatAttributesWithLiquid(attrs, templateData, "test-block")
+	result := formatAttributesWithLiquid(nil, attrs, templateData, "test-block", false)
 
 	// Check that URL attributes were processed
 	if !strings.Contains(result, `href="https://example.com/profile"`) {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Notifuse/notifuse/pkg/crypto"
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
 	"github.com/asaskevich/govalidator"
 	"github.com/stretchr/testify/assert"
@@ -226,7 +227,7 @@ func TestWorkspace_Validate(t *testing.T) {
 		{
 			name: "ID too long",
 			workspace: Workspace{
-				ID:   string(make([]byte, 21)), // 21 chars
+				ID:   strings.Repeat("a", 21),
 				Name: "Test Workspace",
 				Settings: WorkspaceSettings{
 					WebsiteURL:      "https://example.com",
@@ -811,6 +812,7 @@ func TestInviteMemberRequest_Validate(t *testing.T) {
 			request: InviteMemberRequest{
 				WorkspaceID: "test123",
 				Email:       "test@example.com",
+				Permissions: NewFullPermissions(),
 			},
 			wantErr: false,
 		},
@@ -819,6 +821,7 @@ func TestInviteMemberRequest_Validate(t *testing.T) {
 			request: InviteMemberRequest{
 				WorkspaceID: "",
 				Email:       "test@example.com",
+				Permissions: NewFullPermissions(),
 			},
 			wantErr: true,
 		},
@@ -827,6 +830,7 @@ func TestInviteMemberRequest_Validate(t *testing.T) {
 			request: InviteMemberRequest{
 				WorkspaceID: "test123",
 				Email:       "",
+				Permissions: NewFullPermissions(),
 			},
 			wantErr: true,
 		},
@@ -835,6 +839,36 @@ func TestInviteMemberRequest_Validate(t *testing.T) {
 			request: InviteMemberRequest{
 				WorkspaceID: "test123",
 				Email:       "invalid-email",
+				Permissions: NewFullPermissions(),
+			},
+			wantErr: true,
+		},
+		{
+			name: "nil permissions",
+			request: InviteMemberRequest{
+				WorkspaceID: "test123",
+				Email:       "test@example.com",
+				Permissions: nil,
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty permissions",
+			request: InviteMemberRequest{
+				WorkspaceID: "test123",
+				Email:       "test@example.com",
+				Permissions: UserPermissions{},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown resource",
+			request: InviteMemberRequest{
+				WorkspaceID: "test123",
+				Email:       "test@example.com",
+				Permissions: UserPermissions{
+					PermissionResource("nope"): ResourcePermissions{Read: true},
+				},
 			},
 			wantErr: true,
 		},
@@ -966,6 +1000,144 @@ func TestCreateWorkspaceRequest_Validate_FirstValidationFails(t *testing.T) {
 	err := request.Validate(passphrase)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid create workspace request")
+}
+
+// The workspace name limit counts characters, as the console's counter does, so an
+// accented name that fits the counter is not refused for its byte length.
+func TestWorkspaceRequests_Validate_NameLength(t *testing.T) {
+	passphrase := "test-passphrase"
+	settings := WorkspaceSettings{
+		WebsiteURL:      "https://example.com",
+		Timezone:        "UTC",
+		DefaultLanguage: "en",
+		Languages:       []string{"en"},
+	}
+	validators := []struct {
+		name   string
+		prefix string
+		check  func(name string) error
+	}{
+		{
+			name:   "CreateWorkspaceRequest",
+			prefix: "invalid create workspace request: ",
+			check: func(name string) error {
+				req := CreateWorkspaceRequest{ID: "test123", Name: name, Settings: settings}
+				return req.Validate(passphrase)
+			},
+		},
+		{
+			name:   "UpdateWorkspaceRequest",
+			prefix: "invalid update workspace request: ",
+			check: func(name string) error {
+				req := UpdateWorkspaceRequest{ID: "test123", Name: name, Settings: settings}
+				return req.Validate(passphrase)
+			},
+		},
+	}
+
+	for _, v := range validators {
+		t.Run(v.name, func(t *testing.T) {
+			assert.NoError(t, v.check(strings.Repeat("a", 32)))
+			require.Greater(t, len(strings.Repeat("é", 32)), 32, "the accented name must be over the limit in bytes")
+			assert.NoError(t, v.check(strings.Repeat("é", 32)), "accented characters count as one each")
+
+			err := v.check(strings.Repeat("a", 33))
+			require.Error(t, err)
+			assert.Equal(t, v.prefix+"name length must be between 1 and 32", err.Error())
+
+			err = v.check(strings.Repeat("é", 33))
+			require.Error(t, err)
+			assert.Equal(t, v.prefix+"name length must be between 1 and 32", err.Error())
+		})
+	}
+}
+
+func TestValidateWorkspaceID(t *testing.T) {
+	assert.NoError(t, validateWorkspaceID(strings.Repeat("a", 20)))
+
+	tests := []struct {
+		id      string
+		wantErr string
+	}{
+		{id: "", wantErr: "id is required"},
+		{id: "acme-co", wantErr: "id must be alphanumeric"},
+		{id: strings.Repeat("a", 21), wantErr: "id length must be between 1 and 20"},
+	}
+	for _, tt := range tests {
+		err := validateWorkspaceID(tt.id)
+		require.Error(t, err, tt.id)
+		assert.Equal(t, tt.wantErr, err.Error())
+	}
+}
+
+// A new workspace's ID is stored in VARCHAR(20) columns, so a longer one is refused here
+// rather than by the insert: by the create request and by the entity check the service runs
+// on every create. Update and delete look an existing ID up and keep their limit.
+func TestWorkspaceRequests_Validate_IDLength(t *testing.T) {
+	passphrase := "test-passphrase"
+	settings := WorkspaceSettings{
+		WebsiteURL:      "https://example.com",
+		Timezone:        "UTC",
+		DefaultLanguage: "en",
+		Languages:       []string{"en"},
+	}
+
+	create := func(id string) error {
+		req := CreateWorkspaceRequest{ID: id, Name: "Test Workspace", Settings: settings}
+		return req.Validate(passphrase)
+	}
+	assert.NoError(t, create(strings.Repeat("a", 20)))
+	err := create(strings.Repeat("a", 21))
+	require.Error(t, err)
+	assert.Equal(t, "invalid create workspace request: id length must be between 1 and 20", err.Error())
+
+	update := UpdateWorkspaceRequest{ID: strings.Repeat("a", 21), Name: "Test Workspace", Settings: settings}
+	assert.NoError(t, update.Validate(passphrase), "an update names an existing workspace and keeps its ID check")
+
+	del := DeleteWorkspaceRequest{ID: strings.Repeat("a", 21)}
+	assert.NoError(t, del.Validate(), "a delete names an existing workspace and keeps its ID check")
+
+	entity := func(id string) error {
+		w := Workspace{ID: id, Name: "Test Workspace", Settings: settings}
+		return w.Validate(passphrase)
+	}
+	assert.NoError(t, entity(strings.Repeat("a", 20)))
+	err = entity(strings.Repeat("a", 21))
+	require.Error(t, err)
+	assert.Equal(t, "invalid workspace: id length must be between 1 and 20", err.Error())
+}
+
+func TestValidateNewWorkspaceID(t *testing.T) {
+	assert.NoError(t, ValidateNewWorkspaceID("acmeco"))
+
+	err := ValidateNewWorkspaceID("AcmeCo")
+	require.Error(t, err)
+	assert.Equal(t, "id must contain only lowercase letters and digits", err.Error())
+
+	err = ValidateNewWorkspaceID(strings.Repeat("a", 21))
+	require.Error(t, err)
+	assert.Equal(t, "id length must be between 1 and 20", err.Error())
+}
+
+// The workspace database is created under the lowercase form of its name, so a new ID with
+// an uppercase letter is refused. The entity check also runs on every update, so it leaves
+// the case of a stored workspace's ID alone.
+func TestWorkspaceRequests_Validate_IDCase(t *testing.T) {
+	passphrase := "test-passphrase"
+	settings := WorkspaceSettings{
+		WebsiteURL:      "https://example.com",
+		Timezone:        "UTC",
+		DefaultLanguage: "en",
+		Languages:       []string{"en"},
+	}
+
+	create := CreateWorkspaceRequest{ID: "AcmeCo", Name: "Test Workspace", Settings: settings}
+	err := create.Validate(passphrase)
+	require.Error(t, err)
+	assert.Equal(t, "invalid create workspace request: id must contain only lowercase letters and digits", err.Error())
+
+	stored := Workspace{ID: "AcmeCo", Name: "Test Workspace", Settings: settings}
+	assert.NoError(t, stored.Validate(passphrase))
 }
 
 func TestFileManagerSettings_Validate(t *testing.T) {
@@ -2434,6 +2606,85 @@ func TestCreateAPIKeyRequest_Validate(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "email prefix with hyphen",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "ci-bot_2",
+			},
+			wantErr: false,
+		},
+		{
+			name: "email prefix with uppercase",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "CiBot",
+			},
+			wantErr: true,
+		},
+		{
+			name: "email prefix with space",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "ci bot",
+			},
+			wantErr: true,
+		},
+		{
+			name: "email prefix with at sign",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "ci@bot",
+			},
+			wantErr: true,
+		},
+		{
+			name: "email prefix at the length limit",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: strings.Repeat("a", 64),
+			},
+			wantErr: false,
+		},
+		{
+			name: "email prefix over the length limit",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: strings.Repeat("a", 65),
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid permissions",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "api",
+				Permissions: UserPermissions{
+					PermissionResourceTransactional: ResourcePermissions{Write: true},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "empty permissions",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "api",
+				Permissions: UserPermissions{},
+			},
+			wantErr: false,
+		},
+		{
+			name: "unknown permission resource",
+			request: CreateAPIKeyRequest{
+				WorkspaceID: "workspace-123",
+				EmailPrefix: "api",
+				Permissions: UserPermissions{
+					PermissionResource("unicorns"): ResourcePermissions{Read: true},
+				},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -3725,20 +3976,25 @@ func TestSetBlogSettingsRequest_Validate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			workspaceID, enabled, settings, err := tc.request.Validate()
+			workspaceID, enabled, settings, settingsSpecified, err := tc.request.Validate()
 			if tc.wantErr {
 				assert.Error(t, err)
 				if tc.errMsg != "" {
 					assert.Contains(t, err.Error(), tc.errMsg)
 				}
 				assert.Empty(t, workspaceID)
-				assert.False(t, enabled)
+				assert.Nil(t, enabled)
 				assert.Nil(t, settings)
+				assert.False(t, settingsSpecified)
 			} else {
 				assert.NoError(t, err)
 				assert.Equal(t, tc.request.WorkspaceID, workspaceID)
-				assert.Equal(t, tc.wantEnabled, enabled)
+				// Every request here is built in Go, so the flag and the settings are
+				// always specified: a struct literal has no body to have left a key out of.
+				require.NotNil(t, enabled)
+				assert.Equal(t, tc.wantEnabled, *enabled)
 				assert.Equal(t, tc.wantSettings, settings)
+				assert.True(t, settingsSpecified)
 			}
 		})
 	}
@@ -4452,9 +4708,9 @@ func TestUserPermissions_Value(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "empty permissions",
+			name:    "empty non-nil permissions",
 			input:   UserPermissions{},
-			wantNil: true,
+			wantNil: false,
 			wantErr: false,
 		},
 		{
@@ -5384,6 +5640,12 @@ func TestWorkspaceSettings_ValidateLanguages(t *testing.T) {
 			languages:   []string{"fr"},
 			wantErr:     false,
 		},
+		{
+			name:        "Slovak and Czech workspace",
+			defaultLang: "sk",
+			languages:   []string{"sk", "cs"},
+			wantErr:     false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -5421,6 +5683,9 @@ func TestWorkspaceSettings_ResolveEndpoint(t *testing.T) {
 		expected string
 	}{
 		{name: "custom endpoint set", custom: stringPtr("https://track.example.com"), expected: "https://track.example.com"},
+		// Stored as typed; a trailing slash would compose "https://host//path" links.
+		{name: "custom endpoint trailing slash trimmed", custom: stringPtr("https://track.example.com/"), expected: "https://track.example.com"},
+		{name: "custom endpoint repeated trailing slashes trimmed", custom: stringPtr("https://track.example.com//"), expected: "https://track.example.com"},
 		{name: "custom endpoint nil falls back to api", custom: nil, expected: apiEndpoint},
 		{name: "custom endpoint empty falls back to api", custom: stringPtr(""), expected: apiEndpoint},
 	}
@@ -5430,5 +5695,659 @@ func TestWorkspaceSettings_ResolveEndpoint(t *testing.T) {
 			ws := &WorkspaceSettings{CustomEndpointURL: tc.custom}
 			assert.Equal(t, tc.expected, ws.ResolveEndpoint(apiEndpoint))
 		})
+	}
+}
+
+func TestAllPermissionResources(t *testing.T) {
+	assert.Equal(t, []PermissionResource{
+		"contacts",
+		"segments",
+		"lists",
+		"templates",
+		"blog",
+		"broadcasts",
+		"transactional",
+		"automations",
+		"message_history",
+		"web_analytics",
+		"webhook_subscriptions",
+		"webhook_events",
+		"llm",
+		"workspace",
+	}, AllPermissionResources)
+}
+
+func TestNewFullPermissions(t *testing.T) {
+	t.Run("grants read and write on every resource", func(t *testing.T) {
+		permissions := NewFullPermissions()
+
+		for _, resource := range AllPermissionResources {
+			granted, ok := permissions[resource]
+			require.True(t, ok, "resource %s is missing", resource)
+			assert.True(t, granted.Read, "resource %s is missing read", resource)
+			assert.True(t, granted.Write, "resource %s is missing write", resource)
+		}
+		assert.Len(t, permissions, len(AllPermissionResources))
+	})
+
+	t.Run("returns a fresh map on every call", func(t *testing.T) {
+		first := NewFullPermissions()
+		second := NewFullPermissions()
+
+		first[PermissionResourceContacts] = ResourcePermissions{}
+
+		assert.Equal(t, ResourcePermissions{Read: true, Write: true}, second[PermissionResourceContacts])
+	})
+
+	t.Run("does not share the FullPermissions map", func(t *testing.T) {
+		permissions := NewFullPermissions()
+
+		delete(permissions, PermissionResourceContacts)
+		permissions[PermissionResourceWorkspace] = ResourcePermissions{Read: false, Write: false}
+
+		assert.Equal(t, ResourcePermissions{Read: true, Write: true}, FullPermissions[PermissionResourceContacts])
+		assert.Equal(t, ResourcePermissions{Read: true, Write: true}, FullPermissions[PermissionResourceWorkspace])
+	})
+}
+
+func TestUserPermissions_Validate(t *testing.T) {
+	t.Run("accepts every known resource", func(t *testing.T) {
+		for _, resource := range AllPermissionResources {
+			permissions := UserPermissions{resource: ResourcePermissions{Read: true, Write: true}}
+			assert.NoError(t, permissions.Validate(), "resource %s was rejected", resource)
+		}
+	})
+
+	t.Run("accepts the full set", func(t *testing.T) {
+		assert.NoError(t, NewFullPermissions().Validate())
+	})
+
+	t.Run("accepts nil", func(t *testing.T) {
+		var permissions UserPermissions
+		assert.NoError(t, permissions.Validate())
+	})
+
+	t.Run("accepts empty", func(t *testing.T) {
+		assert.NoError(t, UserPermissions{}.Validate())
+	})
+
+	t.Run("rejects an unknown resource and names it", func(t *testing.T) {
+		permissions := UserPermissions{
+			PermissionResourceContacts:       ResourcePermissions{Read: true},
+			PermissionResource("dashboards"): ResourcePermissions{Read: true},
+		}
+
+		err := permissions.Validate()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "dashboards")
+	})
+}
+
+func TestUserPermissions_ValueNilVersusEmpty(t *testing.T) {
+	t.Run("nil map is SQL NULL", func(t *testing.T) {
+		var permissions UserPermissions
+
+		value, err := permissions.Value()
+
+		require.NoError(t, err)
+		assert.Nil(t, value)
+	})
+
+	t.Run("empty non-nil map marshals to an empty object", func(t *testing.T) {
+		value, err := UserPermissions{}.Value()
+
+		require.NoError(t, err)
+		assert.Equal(t, []byte("{}"), value)
+	})
+
+	t.Run("populated map round-trips through Scan", func(t *testing.T) {
+		original := UserPermissions{
+			PermissionResourceSegments:             ResourcePermissions{Read: true, Write: false},
+			PermissionResourceWebhookSubscriptions: ResourcePermissions{Read: true, Write: true},
+			PermissionResourceWebhookEvents:        ResourcePermissions{Read: true, Write: false},
+		}
+
+		value, err := original.Value()
+		require.NoError(t, err)
+
+		var scanned UserPermissions
+		require.NoError(t, scanned.Scan(value))
+		assert.Equal(t, original, scanned)
+	})
+}
+
+// The address is what a Zapier connection persists, and it is server-derived: ZapierSettings
+// carries nothing encrypted, so its Validate takes no passphrase.
+func TestIntegration_Validate_ZapierIntegration(t *testing.T) {
+	passphrase := "test-passphrase"
+
+	t.Run("accepts a zapier integration carrying its minted address", func(t *testing.T) {
+		integration := Integration{
+			ID:             "int-zapier",
+			Name:           "Marketing",
+			Type:           IntegrationTypeZapier,
+			ZapierSettings: &ZapierSettings{APIKeyEmail: "zapier-marketing-3f9a1c02@v3.notifuse.com"},
+		}
+
+		assert.NoError(t, integration.Validate(passphrase))
+	})
+
+	// The create switches in the service layer fill no zapier settings, and demo_service is a
+	// service-layer caller that never reaches CreateIntegrationRequest.Validate. This is the
+	// layer that closes that path.
+	t.Run("rejects a zapier integration with no settings", func(t *testing.T) {
+		integration := Integration{
+			ID:   "int-zapier",
+			Name: "Marketing",
+			Type: IntegrationTypeZapier,
+		}
+
+		err := integration.Validate(passphrase)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "zapier settings are required")
+	})
+
+	t.Run("rejects a zapier integration whose address is blank", func(t *testing.T) {
+		integration := Integration{
+			ID:             "int-zapier",
+			Name:           "Marketing",
+			Type:           IntegrationTypeZapier,
+			ZapierSettings: &ZapierSettings{},
+		}
+
+		err := integration.Validate(passphrase)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid zapier settings")
+	})
+
+	// The rejecting default had no test of its own until the zapier case was threaded in front
+	// of it, and it is load-bearing: Workspace.Validate loops every stored integration through
+	// here, so a type this switch does not know makes the whole workspace unsavable.
+	t.Run("still rejects a genuinely unknown type", func(t *testing.T) {
+		integration := Integration{ID: "int-x", Name: "Mystery", Type: "unknown-type"}
+
+		err := integration.Validate(passphrase)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported integration type: unknown-type")
+	})
+}
+
+// Driven from a raw body rather than a struct literal because the point of the rejection is
+// what an API client can and cannot express: the body below carries zapier_settings the way a
+// hopeful client would, the request type has no such field to receive it, and the call is
+// refused regardless.
+func TestCreateIntegrationRequest_Validate_RejectsZapier(t *testing.T) {
+	body := []byte(`{
+		"workspace_id": "workspace123",
+		"name": "Marketing",
+		"type": "zapier",
+		"zapier_settings": {"api_key_email": "zapier-marketing-3f9a1c02@v3.notifuse.com"}
+	}`)
+
+	var req CreateIntegrationRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+
+	err := req.Validate("test-passphrase")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "connectZapier")
+}
+
+// UpdateWorkspace runs this on every general-settings save, so a stored zapier record has to
+// pass or connecting Zapier would lock the workspace out of its own settings screen.
+func TestWorkspace_Validate_WithZapierIntegration(t *testing.T) {
+	workspace := Workspace{
+		ID:   "testws",
+		Name: "Test Workspace",
+		Settings: WorkspaceSettings{
+			WebsiteURL:      "https://example.com",
+			LogoURL:         "https://example.com/logo.png",
+			Timezone:        "UTC",
+			DefaultLanguage: "en",
+			Languages:       []string{"en"},
+			FileManager: FileManagerSettings{
+				Endpoint:  "https://s3.amazonaws.com",
+				Bucket:    "my-bucket",
+				AccessKey: "AKIAIOSFODNN7EXAMPLE",
+			},
+		},
+		Integrations: Integrations{{
+			ID:             "int-zapier",
+			Name:           "Marketing",
+			Type:           IntegrationTypeZapier,
+			ZapierSettings: &ZapierSettings{APIKeyEmail: "zapier-marketing-3f9a1c02@v3.notifuse.com"},
+		}},
+	}
+
+	assert.NoError(t, workspace.Validate("test-passphrase"))
+}
+
+// Asserted after BeforeSave alone, never across a BeforeSave/AfterLoad round trip: a symmetric
+// encrypt-decrypt pair would pass a round trip just as happily, and what matters is that the
+// address reaches the column readable. Nothing on a zapier record is a secret worth encrypting
+// — the token the address belongs to is handed over once at connect time and never stored.
+func TestIntegration_BeforeSave_ZapierAddressStaysPlaintext(t *testing.T) {
+	const address = "zapier-marketing-3f9a1c02@v3.notifuse.com"
+	integration := Integration{
+		ID:             "int-zapier",
+		Name:           "Marketing",
+		Type:           IntegrationTypeZapier,
+		ZapierSettings: &ZapierSettings{APIKeyEmail: address},
+	}
+
+	require.NoError(t, integration.BeforeSave("test-passphrase"))
+
+	assert.Equal(t, address, integration.ZapierSettings.APIKeyEmail)
+}
+
+// The wire contract behind the email-integration wipe: "no provider in the body"
+// and "an empty provider in the body" have to stay distinguishable after the
+// decode, because the service can only preserve what it can still see.
+func TestUpdateIntegrationRequest_ProviderSpecified(t *testing.T) {
+	decode := func(t *testing.T, body string) UpdateIntegrationRequest {
+		t.Helper()
+		var req UpdateIntegrationRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		return req
+	}
+
+	t.Run("key absent", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","integration_id":"i1","name":"Renamed"}`)
+		assert.False(t, req.ProviderSpecified())
+		assert.Equal(t, "Renamed", req.Name, "the rest of the body still decodes")
+	})
+
+	t.Run("key null - read as absent", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","integration_id":"i1","name":"Renamed","provider":null}`)
+		assert.False(t, req.ProviderSpecified(),
+			"an email integration with no provider is not a state a caller can mean")
+	})
+
+	t.Run("key present", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","integration_id":"i1","name":"Renamed","provider":{"kind":"smtp"}}`)
+		assert.True(t, req.ProviderSpecified())
+		assert.Equal(t, EmailProviderKindSMTP, req.Provider.Kind)
+	})
+
+	t.Run("key present but empty - an explicit clear", func(t *testing.T) {
+		req := decode(t, `{"workspace_id":"ws1","integration_id":"i1","name":"Renamed","provider":{}}`)
+		assert.True(t, req.ProviderSpecified())
+	})
+
+	t.Run("built in Go - counts as specified", func(t *testing.T) {
+		// A request assembled in code has no body to read a key set from, so it has
+		// to keep meaning exactly what its fields say.
+		req := UpdateIntegrationRequest{Provider: EmailProvider{Kind: EmailProviderKindSES}}
+		assert.True(t, req.ProviderSpecified())
+	})
+}
+
+// The wire contract behind the settings wipe. Every field workspaces.update copies
+// has a meaningful zero, so the decode is the last place that can still tell an
+// absent key from a deliberate blank.
+func TestUpdateWorkspaceRequest_PreserveOmitted(t *testing.T) {
+	storedEndpoint := "https://track.example.com"
+	stored := WorkspaceSettings{
+		WebsiteURL: "https://stored.example.com",
+		LogoURL:    "https://stored.example.com/logo.png",
+		CoverURL:   "https://stored.example.com/cover.png",
+		FileManager: FileManagerSettings{
+			Endpoint:           "https://s3.example.com",
+			Bucket:             "stored-bucket",
+			AccessKey:          "AKIASTORED",
+			EncryptedSecretKey: "STORED-CIPHERTEXT",
+		},
+		TransactionalEmailProviderID: "provider-transactional",
+		MarketingEmailProviderID:     "provider-marketing",
+		EmailTrackingEnabled:         true,
+		CustomEndpointURL:            &storedEndpoint,
+	}
+
+	decode := func(t *testing.T, body string) WorkspaceSettings {
+		t.Helper()
+		var req UpdateWorkspaceRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		return req.Settings
+	}
+
+	t.Run("keys the body leaves out come back from the stored workspace", func(t *testing.T) {
+		got := decode(t, `{"id":"ws1","name":"Renamed","settings":{"timezone":"UTC","default_language":"en","languages":["en"]}}`)
+		got.PreserveOmitted(stored)
+
+		assert.Equal(t, stored.WebsiteURL, got.WebsiteURL)
+		assert.Equal(t, stored.LogoURL, got.LogoURL)
+		assert.Equal(t, stored.CoverURL, got.CoverURL)
+		assert.Equal(t, stored.FileManager, got.FileManager)
+		assert.Equal(t, stored.TransactionalEmailProviderID, got.TransactionalEmailProviderID)
+		assert.Equal(t, stored.MarketingEmailProviderID, got.MarketingEmailProviderID)
+		assert.True(t, got.EmailTrackingEnabled)
+		assert.Equal(t, stored.CustomEndpointURL, got.CustomEndpointURL)
+		assert.Equal(t, "UTC", got.Timezone, "the keys the body did carry are untouched")
+	})
+
+	t.Run("a key that is there wins, whatever its value", func(t *testing.T) {
+		got := decode(t, `{"id":"ws1","name":"Renamed","settings":{
+			"timezone":"UTC","default_language":"en","languages":["en"],
+			"email_tracking_enabled": false,
+			"logo_url": null,
+			"marketing_email_provider_id": "",
+			"custom_endpoint_url": "https://new.example.com"
+		}}`)
+		got.PreserveOmitted(stored)
+
+		assert.False(t, got.EmailTrackingEnabled, "an explicit false must still turn tracking off")
+		assert.Empty(t, got.LogoURL, "null clears: it is how the console clears a URL")
+		assert.Empty(t, got.MarketingEmailProviderID, "an empty string still unassigns")
+		require.NotNil(t, got.CustomEndpointURL)
+		assert.Equal(t, "https://new.example.com", *got.CustomEndpointURL)
+	})
+
+	t.Run("settings built in Go apply whole", func(t *testing.T) {
+		// No body means no key set to read absence from, so the fields have to mean
+		// exactly what they say — otherwise every Go caller silently stops updating.
+		got := WorkspaceSettings{Timezone: "UTC"}
+		got.PreserveOmitted(stored)
+
+		assert.Empty(t, got.WebsiteURL)
+		assert.False(t, got.EmailTrackingEnabled)
+		assert.Empty(t, got.FileManager.EncryptedSecretKey)
+	})
+
+	t.Run("settings decoded outside an update request record nothing", func(t *testing.T) {
+		// Only UpdateWorkspaceRequest.UnmarshalJSON records absences, so a stored row
+		// read back from the database is still applied whole.
+		var got WorkspaceSettings
+		require.NoError(t, json.Unmarshal([]byte(`{"timezone":"UTC"}`), &got))
+		got.PreserveOmitted(stored)
+
+		assert.Empty(t, got.WebsiteURL)
+		assert.False(t, got.EmailTrackingEnabled)
+	})
+}
+
+// The wire contract behind the blog going dark: blog_enabled has two meaningful
+// values, so the decode is the last place that can tell an absent key from a
+// deliberate "off".
+func TestSetBlogSettingsRequest_EnabledFlagPresence(t *testing.T) {
+	decode := func(t *testing.T, body string) *bool {
+		t.Helper()
+		var req SetBlogSettingsRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		_, enabled, _, _, err := req.Validate()
+		require.NoError(t, err)
+		return enabled
+	}
+
+	t.Run("key absent", func(t *testing.T) {
+		assert.Nil(t, decode(t, `{"workspace_id":"ws1","blog_settings":{"title":"My Blog"}}`))
+	})
+
+	t.Run("key null - read as absent", func(t *testing.T) {
+		assert.Nil(t, decode(t, `{"workspace_id":"ws1","blog_enabled":null}`),
+			"there is no bool a null could have meant")
+	})
+
+	t.Run("explicit false", func(t *testing.T) {
+		enabled := decode(t, `{"workspace_id":"ws1","blog_enabled":false}`)
+		require.NotNil(t, enabled, "turning the blog off must stay expressible")
+		assert.False(t, *enabled)
+	})
+
+	t.Run("explicit true", func(t *testing.T) {
+		enabled := decode(t, `{"workspace_id":"ws1","blog_enabled":true}`)
+		require.NotNil(t, enabled)
+		assert.True(t, *enabled)
+	})
+
+	t.Run("built in Go - counts as specified", func(t *testing.T) {
+		req := SetBlogSettingsRequest{WorkspaceID: "ws1", BlogEnabled: true}
+		_, enabled, _, _, err := req.Validate()
+		require.NoError(t, err)
+		require.NotNil(t, enabled)
+		assert.True(t, *enabled)
+	})
+}
+
+// The wire contract behind a blog losing its configuration: the stored settings are
+// replaced by whatever the request carries, so the decode is the last place that can tell
+// an absent blog_settings from a deliberate null.
+func TestSetBlogSettingsRequest_BlogSettingsPresence(t *testing.T) {
+	decode := func(t *testing.T, body string) (*BlogSettings, bool) {
+		t.Helper()
+		var req SetBlogSettingsRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		_, _, settings, specified, err := req.Validate()
+		require.NoError(t, err)
+		return settings, specified
+	}
+
+	t.Run("key absent", func(t *testing.T) {
+		settings, specified := decode(t, `{"workspace_id":"ws1","blog_enabled":false}`)
+		assert.False(t, specified, "a body flipping the switch says nothing about the configuration")
+		assert.Nil(t, settings)
+	})
+
+	t.Run("key null - an explicit clear, not an absence", func(t *testing.T) {
+		settings, specified := decode(t, `{"workspace_id":"ws1","blog_settings":null}`)
+		assert.True(t, specified, "an object has a null that means something")
+		assert.Nil(t, settings)
+	})
+
+	t.Run("key present", func(t *testing.T) {
+		settings, specified := decode(t, `{"workspace_id":"ws1","blog_settings":{"title":"My Blog"}}`)
+		assert.True(t, specified)
+		require.NotNil(t, settings)
+		assert.Equal(t, "My Blog", settings.Title)
+	})
+
+	t.Run("built in Go - counts as specified", func(t *testing.T) {
+		req := SetBlogSettingsRequest{WorkspaceID: "ws1"}
+		_, _, settings, specified, err := req.Validate()
+		require.NoError(t, err)
+		assert.True(t, specified, "a request with no body to have left a key out of means what its fields say")
+		assert.Nil(t, settings)
+	})
+}
+
+func TestOptInPermissionResources(t *testing.T) {
+	t.Run("is exactly the audit log", func(t *testing.T) {
+		assert.Equal(t, []PermissionResource{"audit_logs"}, OptInPermissionResources)
+	})
+
+	t.Run("is not part of full access", func(t *testing.T) {
+		// AllPermissionResources defines "full access" for grantsFullPermissions,
+		// the console tag and telemetry; every stored map predates any resource
+		// added to it. An opt-in resource must never land there.
+		for _, resource := range OptInPermissionResources {
+			assert.NotContains(t, AllPermissionResources, resource)
+			_, granted := NewFullPermissions()[resource]
+			assert.False(t, granted, "NewFullPermissions must not imply %s", resource)
+		}
+	})
+
+	t.Run("is a known key for Validate", func(t *testing.T) {
+		permissions := UserPermissions{
+			PermissionResourceAuditLogs: {Read: true, Write: false},
+		}
+		assert.NoError(t, permissions.Validate())
+	})
+
+	t.Run("is denied unless granted, and owners bypass", func(t *testing.T) {
+		fullMember := &UserWorkspace{Role: "member", Permissions: NewFullPermissions()}
+		assert.False(t, fullMember.HasPermission(PermissionResourceAuditLogs, PermissionTypeRead),
+			"a full-access member does not read the audit log without an explicit grant")
+
+		granted := NewFullPermissions()
+		granted[PermissionResourceAuditLogs] = ResourcePermissions{Read: true}
+		grantedMember := &UserWorkspace{Role: "member", Permissions: granted}
+		assert.True(t, grantedMember.HasPermission(PermissionResourceAuditLogs, PermissionTypeRead))
+		assert.False(t, grantedMember.HasPermission(PermissionResourceAuditLogs, PermissionTypeWrite))
+
+		owner := &UserWorkspace{Role: "owner"}
+		assert.True(t, owner.HasPermission(PermissionResourceAuditLogs, PermissionTypeRead))
+	})
+}
+
+// CheckStoredWorkspace opens stored documents as a load does, so what it refuses is
+// exactly what would make every load of the workspace fail.
+func TestCheckStoredWorkspace(t *testing.T) {
+	const key = "key-the-workspace-is-stored-under-32b"
+	const otherKey = "another-key-nothing-was-stored-under"
+
+	encrypt := func(t *testing.T, plaintext, passphrase string) string {
+		t.Helper()
+		value, err := crypto.EncryptString(plaintext, passphrase)
+		require.NoError(t, err)
+		return value
+	}
+	// stored returns the documents a workspace saved under key holds: an SES
+	// integration whose SMTP settings, which it does not use, carry inactiveSMTPPassword.
+	stored := func(t *testing.T, sesSecret, inactiveSMTPPassword string) ([]byte, []byte) {
+		t.Helper()
+		settings, err := json.Marshal(WorkspaceSettings{
+			EncryptedSecretKey: encrypt(t, "workspace-key", key),
+			Timezone:           "UTC",
+		})
+		require.NoError(t, err)
+		integrations, err := json.Marshal(Integrations{{
+			ID:   "ses-1",
+			Type: IntegrationTypeEmail,
+			EmailProvider: EmailProvider{
+				Kind: EmailProviderKindSES,
+				SES:  &AmazonSESSettings{Region: "eu-west-1", AccessKey: "AK", EncryptedSecretKey: sesSecret},
+				SMTP: &SMTPSettings{Host: "smtp.example.com", Port: 587, EncryptedPassword: inactiveSMTPPassword},
+			},
+		}})
+		require.NoError(t, err)
+		return settings, integrations
+	}
+
+	t.Run("documents a workspace saved under the key opens", func(t *testing.T) {
+		settings, integrations := stored(t, encrypt(t, "ses-secret", key), "")
+
+		assert.NoError(t, CheckStoredWorkspace(settings, integrations, key))
+	})
+
+	t.Run("a workspace key under another key fails", func(t *testing.T) {
+		settings, integrations := stored(t, encrypt(t, "ses-secret", key), "")
+
+		err := CheckStoredWorkspace(settings, integrations, otherKey)
+
+		assert.ErrorIs(t, err, crypto.ErrUndecryptable)
+	})
+
+	t.Run("a credential of the active provider under another key fails, naming the integration", func(t *testing.T) {
+		settings, integrations := stored(t, encrypt(t, "ses-secret", otherKey), "")
+
+		err := CheckStoredWorkspace(settings, integrations, key)
+
+		assert.ErrorIs(t, err, crypto.ErrUndecryptable)
+		assert.Contains(t, err.Error(), "ses-1")
+	})
+
+	t.Run("a value no key opens under a provider the integration does not use passes", func(t *testing.T) {
+		settings, integrations := stored(t, encrypt(t, "ses-secret", key), "not a ciphertext")
+
+		assert.NoError(t, CheckStoredWorkspace(settings, integrations, key))
+	})
+
+	t.Run("documents that do not decode fail as such", func(t *testing.T) {
+		settings, integrations := stored(t, encrypt(t, "ses-secret", key), "")
+
+		for name, docs := range map[string][2][]byte{
+			"settings":     {[]byte(`{"encrypted_secret_key": 3}`), integrations},
+			"integrations": {settings, []byte(`{"not": "a list"}`)},
+		} {
+			err := CheckStoredWorkspace(docs[0], docs[1], key)
+			require.Error(t, err, name)
+			assert.NotErrorIs(t, err, crypto.ErrUndecryptable, name)
+		}
+	})
+
+	t.Run("a workspace without integrations opens", func(t *testing.T) {
+		settings, _ := stored(t, "", "")
+
+		assert.NoError(t, CheckStoredWorkspace(settings, nil, key))
+	})
+}
+
+func TestUserWorkspaceWithEmail_NameJSON(t *testing.T) {
+	t.Run("a member with a name carries it", func(t *testing.T) {
+		raw, err := json.Marshal(UserWorkspaceWithEmail{Email: "ada@example.com", Name: "Ada Lovelace"})
+		require.NoError(t, err)
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, "Ada Lovelace", decoded["name"])
+	})
+
+	t.Run("a member without a name has no name key", func(t *testing.T) {
+		raw, err := json.Marshal(UserWorkspaceWithEmail{Email: "ada@example.com"})
+		require.NoError(t, err)
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.NotContains(t, decoded, "name")
+	})
+}
+
+func TestWorkspaceSettings_MCP_JSONRoundTrip(t *testing.T) {
+	t.Run("a stored switch survives Value and Scan", func(t *testing.T) {
+		settings := WorkspaceSettings{Timezone: "UTC", MCP: &MCPSettings{Disabled: true}}
+		value, err := settings.Value()
+		require.NoError(t, err)
+
+		var raw map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(value.([]byte), &raw))
+		assert.JSONEq(t, `{"disabled":true}`, string(raw["mcp"]))
+
+		var scanned WorkspaceSettings
+		require.NoError(t, scanned.Scan(value))
+		require.NotNil(t, scanned.MCP)
+		assert.True(t, scanned.MCP.Disabled)
+		assert.False(t, (&Workspace{Settings: scanned}).MCPEnabled())
+	})
+
+	t.Run("an explicit enabled switch is written and read back", func(t *testing.T) {
+		settings := WorkspaceSettings{Timezone: "UTC", MCP: &MCPSettings{Disabled: false}}
+		data, err := json.Marshal(settings)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"mcp":{"disabled":false}`)
+
+		var decoded WorkspaceSettings
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.NotNil(t, decoded.MCP)
+		assert.False(t, decoded.MCP.Disabled)
+		assert.True(t, (&Workspace{Settings: decoded}).MCPEnabled())
+	})
+
+	t.Run("no switch writes no key", func(t *testing.T) {
+		data, err := json.Marshal(WorkspaceSettings{Timezone: "UTC"})
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), `"mcp"`)
+	})
+
+	t.Run("a row saved before the field existed reads as enabled", func(t *testing.T) {
+		var scanned WorkspaceSettings
+		require.NoError(t, scanned.Scan([]byte(`{"timezone":"UTC","email_tracking_enabled":true,"default_language":"en","languages":["en"]}`)))
+		assert.Nil(t, scanned.MCP)
+		assert.True(t, (&Workspace{Settings: scanned}).MCPEnabled())
+	})
+}
+
+// The data retention settings have their own writer: a partial workspaces.update that omits
+// them keeps the stored ones.
+func TestWorkspaceSettings_PreserveOmittedKeepsDataRetention(t *testing.T) {
+	stored := WorkspaceSettings{DataRetention: &DataRetentionSettings{Revision: 2,
+		Policy: &DataRetentionPolicy{Categories: map[RetentionCategory]int{RetentionInactiveContacts: 1095}}}}
+	var request UpdateWorkspaceRequest
+	if err := json.Unmarshal([]byte(`{"id": "ws", "name": "Acme", "settings": {"timezone": "UTC"}}`), &request); err != nil {
+		t.Fatal(err)
+	}
+	request.Settings.PreserveOmitted(stored)
+	if request.Settings.DataRetention != stored.DataRetention {
+		t.Fatalf("data_retention was not kept: %+v", request.Settings.DataRetention)
 	}
 }

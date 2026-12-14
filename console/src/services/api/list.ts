@@ -17,6 +17,8 @@ export interface List {
   double_optin_template?: TemplateReference
   created_at: string
   updated_at: string
+  // Active subscribers, only with lists.list with_counts.
+  active_count?: number
 }
 
 export interface CreateListRequest {
@@ -32,6 +34,8 @@ export interface CreateListRequest {
 export interface GetListsRequest {
   workspace_id: string
   with_templates?: boolean
+  // Adds active_count to each list.
+  with_counts?: boolean
 }
 
 export interface GetListRequest {
@@ -74,6 +78,20 @@ export interface DeleteListResponse {
   status: string
 }
 
+export interface AutomationRef {
+  id: string
+  name: string
+}
+
+// The body of the 409 lists.delete answers while live automations use the list. `automations`
+// names them, and is empty for a caller who may not read automations; `automations_count`
+// counts them either way.
+export interface ListInUseError {
+  error: string
+  automations: AutomationRef[]
+  automations_count: number
+}
+
 export interface ListStats {
   total_active: number
   total_pending: number
@@ -98,6 +116,14 @@ export interface SubscribeToListsRequest {
   workspace_id: string
   contact: Contact
   list_ids: string[]
+  /** Sets a contact who unsubscribed back to active; without it they stay unsubscribed. */
+  resubscribe?: boolean
+}
+
+/** The membership each requested list ended up in. */
+export interface SubscribeToListsResponse {
+  success: boolean
+  contact_lists?: { list_id: string; status: string }[]
 }
 
 export const listsApi = {
@@ -110,6 +136,7 @@ export const listsApi = {
 
     // Add required param
     searchParams.append('workspace_id', params.workspace_id)
+    if (params.with_counts) searchParams.append('with_counts', 'true')
 
     return api.get<GetListsResponse>(`/api/lists.list?${searchParams.toString()}`)
   },
@@ -142,7 +169,7 @@ export const listsApi = {
     return api.get<GetListStatsResponse>(`/api/lists.stats?${searchParams.toString()}`)
   },
 
-  subscribe: async (params: SubscribeToListsRequest): Promise<{ success: boolean }> => {
+  subscribe: async (params: SubscribeToListsRequest): Promise<SubscribeToListsResponse> => {
     return api.post('/api/lists.subscribe', params)
   }
 }
