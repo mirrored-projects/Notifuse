@@ -100,7 +100,7 @@ func TestResolveBounceMailboxSecrets(t *testing.T) {
 		require.Error(t, err)
 		var validation domain.ValidationError
 		require.True(t, errors.As(err, &validation), "a 400 the console can show, not a 500")
-		assert.Equal(t, "enter the bounce mailbox "+secret+" again: the mailbox host or account changed", validation.Message)
+		assert.Equal(t, "enter the bounce mailbox "+secret+" again: the mailbox host, port, TLS or account changed", validation.Message)
 	}
 
 	t.Run("a foreign ciphertext is replaced by the stored one", func(t *testing.T) {
@@ -146,6 +146,42 @@ func TestResolveBounceMailboxSecrets(t *testing.T) {
 		requireReentry(t, err, "password")
 	})
 
+	t.Run("a port or TLS change without a new password is refused", func(t *testing.T) {
+		changes := map[string]func(*domain.SMTPSettings){
+			"port":              func(s *domain.SMTPSettings) { s.BounceMailboxPort = 995 },
+			"TLS off":           func(s *domain.SMTPSettings) { s.BounceMailboxTLS = false },
+			"TLS off, port 143": func(s *domain.SMTPSettings) { s.BounceMailboxTLS, s.BounceMailboxPort = false, 143 },
+		}
+		for name, change := range changes {
+			t.Run(name, func(t *testing.T) {
+				stored := storedBasicMailbox(t)
+				in := editOf(stored)
+				change(in.SMTP)
+				_, err := resolve(t, stored, in)
+				requireReentry(t, err, "password")
+			})
+		}
+	})
+
+	t.Run("TLS switched back on without a new password is refused", func(t *testing.T) {
+		stored := storedBasicMailbox(t)
+		stored.SMTP.BounceMailboxTLS, stored.SMTP.BounceMailboxPort = false, 143
+		in := editOf(stored)
+		in.SMTP.BounceMailboxTLS, in.SMTP.BounceMailboxPort = true, 993
+		_, err := resolve(t, stored, in)
+		requireReentry(t, err, "password")
+	})
+
+	t.Run("a port or TLS change with a new password is accepted", func(t *testing.T) {
+		stored := storedBasicMailbox(t)
+		in := editOf(stored)
+		in.SMTP.BounceMailboxTLS, in.SMTP.BounceMailboxPort = false, 143
+		in.SMTP.BounceMailboxPassword = "typed-again"
+		got, err := resolve(t, stored, in)
+		require.NoError(t, err)
+		assert.Empty(t, got.EncryptedBounceMailboxPassword, "cleared, so validation encrypts the typed one")
+	})
+
 	t.Run("an account change without a new password is refused", func(t *testing.T) {
 		stored := storedBasicMailbox(t)
 		in := editOf(stored)
@@ -176,6 +212,8 @@ func TestResolveBounceMailboxSecrets(t *testing.T) {
 	t.Run("OAuth2 Microsoft: a changed target without a new client secret is refused", func(t *testing.T) {
 		changes := map[string]func(*domain.SMTPSettings){
 			"host":      func(s *domain.SMTPSettings) { s.BounceMailboxHost = "imap.attacker.example" },
+			"port":      func(s *domain.SMTPSettings) { s.BounceMailboxPort = 143 },
+			"TLS off":   func(s *domain.SMTPSettings) { s.BounceMailboxTLS = false },
 			"username":  func(s *domain.SMTPSettings) { s.BounceMailboxUsername = "other@a.example" },
 			"provider":  func(s *domain.SMTPSettings) { s.BounceMailboxOAuth2Provider = "google" },
 			"tenant":    func(s *domain.SMTPSettings) { s.BounceMailboxOAuth2TenantID = "tenant-b" },
@@ -379,6 +417,37 @@ func TestUpdateIntegration_BounceMailboxSecrets(t *testing.T) {
 		var validation domain.ValidationError
 		require.True(t, errors.As(err, &validation), "got %v", err)
 		assert.Contains(t, validation.Message, "enter the bounce mailbox password again")
+	})
+
+	t.Run("downgrade: TLS off on port 143 with the password left blank is refused", func(t *testing.T) {
+		// Signed in over plain IMAP, the stored password would cross the network in clear.
+		stored := storedBasicMailbox(t)
+		in := editOf(stored)
+		in.SMTP.BounceMailboxTLS, in.SMTP.BounceMailboxPort = false, 143
+		_, err := updateFromBody(t, stored, in)
+		var validation domain.ValidationError
+		require.True(t, errors.As(err, &validation), "got %v", err)
+		assert.Contains(t, validation.Message, "enter the bounce mailbox password again")
+	})
+
+	t.Run("a port change with the password left blank is refused", func(t *testing.T) {
+		stored := storedBasicMailbox(t)
+		in := editOf(stored)
+		in.SMTP.BounceMailboxPort = 995
+		_, err := updateFromBody(t, stored, in)
+		var validation domain.ValidationError
+		require.True(t, errors.As(err, &validation), "got %v", err)
+		assert.Contains(t, validation.Message, "enter the bounce mailbox password again")
+	})
+
+	t.Run("a blank port is the stored 993, not a change", func(t *testing.T) {
+		stored := storedBasicMailbox(t)
+		in := editOf(stored)
+		in.SMTP.BounceMailboxPort = 0
+		got, err := updateFromBody(t, stored, in)
+		require.NoError(t, err)
+		assert.Equal(t, "a-password", got.EmailProvider.SMTP.BounceMailboxPassword)
+		assert.Equal(t, 993, got.EmailProvider.SMTP.BounceMailboxPort)
 	})
 
 	t.Run("a new password replaces the stored one", func(t *testing.T) {

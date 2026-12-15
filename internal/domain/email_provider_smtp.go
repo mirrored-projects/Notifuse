@@ -265,9 +265,9 @@ func (s *SMTPSettings) ValidateBounceMailbox(passphrase string) error {
 
 	// A blank password passes with its ciphertext. That ciphertext is never the
 	// client's: request validation drops it, and the service layer puts back the
-	// stored one, for the same mailbox host and account only, before it validates
-	// again and saves (email_provider_bounce_secrets.go). By the time one is seen
-	// here it is this mailbox's own, stored secret.
+	// stored one, for the same mailbox target only (host, port, TLS and username),
+	// before it validates again and saves (email_provider_bounce_secrets.go). By the
+	// time one is seen here it is this mailbox's own, stored secret.
 	if s.bounceSecretMissing(s.BounceMailboxPassword, s.EncryptedBounceMailboxPassword) {
 		return fmt.Errorf("bounce mailbox password is required")
 	}

@@ -23,7 +23,7 @@ package domain
 //     ValidateBounceMailbox and EncryptSecretKeys;
 //   - a secret's ciphertext is made from a typed plaintext, or, on an update that leaves the
 //     secret blank, copied from the stored integration by UpdateIntegration, for the same
-//     mailbox host and account only: host and username, and for OAuth2 also the provider,
+//     mailbox target only: host, port, TLS and username, and for OAuth2 also the provider,
 //     tenant and client ID (service/bounce_mailbox_secrets.go);
 //   - a mailbox switched off (no host) keeps no credentials at all: they are dropped on the
 //     request paths, before every save and on every load, so none is stored, decrypted or
@@ -157,7 +157,7 @@ func (e *EmailProvider) ValidateForCreate(passphrase string) error {
 // ValidateForUpdate validates the provider of an integration update. The credentials the
 // client may not send are dropped, and a bounce mailbox secret left blank is not required
 // here: UpdateIntegration fills it from the stored integration, refuses it when the mailbox
-// host or account changed, and validates the result again without this allowance.
+// target changed, and validates the result again without this allowance.
 func (e *EmailProvider) ValidateForUpdate(passphrase string) error {
 	smtp := e.SMTP
 	if smtp == nil {

@@ -814,7 +814,7 @@ msgstr "{brand} signa cada correu abans de lliurar-lo al vostre servidor, i la s
 msgid "{brand} stops signing emails from {domain}. You can then remove its DNS record."
 msgstr "{brand} deixa de signar els correus de {domain}. Després podeu eliminar el seu registre DNS."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:264
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:265
 msgid "{brand} will create a tenant in your AWS account, give it its own suppression list, and associate this integration's configuration set and sender identities with it. AWS bills per tenant per month, based on volume."
 msgstr "{brand} crearà un tenant al vostre compte d'AWS, li donarà la seva pròpia llista de supressió i hi associarà el conjunt de configuració i les identitats de remitent d'aquesta integració. AWS factura per tenant i per mes, segons el volum."
 
@@ -1466,7 +1466,7 @@ msgstr "{pending, plural, one {Desactivar el doble opt-in no canvia el # contact
 #~ msgid "{percent} % of the {total} contacts"
 #~ msgstr "{percent} % dels {total} contactes"
 
-#: src/components/settings/integrations/providerDetails.ts:169
+#: src/components/settings/integrations/providerDetails.ts:193
 msgid "{perMinuteText} emails/min"
 msgstr "{perMinuteText} correus/min"
 
@@ -1904,8 +1904,8 @@ msgstr "</{tag}> no tanca cap etiqueta oberta."
 msgid "<0>API_ENDPOINT</0> must use https and have no path. It is <1>{0}</1>."
 msgstr "<0>API_ENDPOINT</0> ha d'usar https i no tenir cap camí. Ara és <1>{0}</1>."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:972
-#: src/components/settings/integrations/providerDetails.ts:170
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:975
+#: src/components/settings/integrations/providerDetails.ts:194
 msgid "≈ {perHour} per hour · ≈ {perDay} per day"
 msgstr "≈ {perHour} per hora · ≈ {perDay} per dia"
 
@@ -2050,7 +2050,7 @@ msgstr "48 h"
 msgid "500 - Medium"
 msgstr "500 - Mitjà"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:579
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:581
 msgid "587 for STARTTLS, 465 for TLS from the first byte, 25 unencrypted"
 msgstr "587 per a STARTTLS, 465 per a TLS des del primer byte, 25 sense xifrar"
 
@@ -2111,7 +2111,7 @@ msgstr "90 dies"
 msgid "900 - Black"
 msgstr "900 - Negre"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:199
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:226
 msgid "993 for TLS, 143 unencrypted"
 msgstr "993 per a TLS, 143 sense xifrar"
 
@@ -2577,15 +2577,15 @@ msgstr "Accés"
 #~ msgid "Access Key"
 #~ msgstr "Clau d'accés"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:440
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:442
 msgid "Access key ID"
 msgstr "ID de clau d'accés"
 
 #: src/components/integrations/FirecrawlIntegration.tsx:97
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:708
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:746
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:778
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:801
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:710
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:748
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:780
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:803
 msgid "Account"
 msgstr "Compte"
 
@@ -2751,7 +2751,7 @@ msgstr "Afegir {name}"
 msgid "Add {name} integration"
 msgstr "Afegir la integració amb {name}"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:192
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:193
 msgid "Add {providerName} integration"
 msgstr "Afegir la integració amb {providerName}"
 
@@ -2978,8 +2978,8 @@ msgstr "Afegir proveïdor"
 #~ msgid "Add rule"
 #~ msgstr ""
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:950
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:987
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:953
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:990
 msgid "Add sender"
 msgstr "Afegir remitent"
 
@@ -3170,7 +3170,7 @@ msgid "Administrator"
 msgstr "Administrador"
 
 #: src/components/email_builder/blocks/AdvancedSection.tsx:13
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:482
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:484
 #: src/components/setup/SmtpPanel.tsx:232
 #: src/components/setup/SsoPanel.tsx:129
 msgid "Advanced"
@@ -3839,10 +3839,10 @@ msgstr "Comanda API"
 msgid "API documentation"
 msgstr "Documentació de l'API"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:710
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:711
 #: src/components/settings/integrations/EmailProviderDrawer.tsx:712
-#: src/components/settings/integrations/providerDetails.ts:132
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:713
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:714
+#: src/components/settings/integrations/providerDetails.ts:156
 #: src/components/setup/AdministratorPanel.tsx:53
 msgid "API endpoint"
 msgstr "Punt final de l'API"
@@ -3874,28 +3874,28 @@ msgstr "L'identificador API ha de tenir com a màxim {TRANSACTIONAL_ID_MAX_LENGT
 #: src/components/integrations/LLMIntegration.tsx:201
 #: src/components/integrations/LLMIntegration.tsx:201
 #: src/components/logs/auditDisplay.ts:22
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:716
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:753
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:780
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:803
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:718
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:755
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:782
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:805
 #: src/components/settings/integrations/IntegrationCatalogue.tsx:50
-#: src/components/settings/integrations/providerDetails.ts:34
-#: src/components/settings/integrations/providerDetails.ts:36
-#: src/components/settings/integrations/providerDetails.ts:37
-#: src/components/settings/integrations/providerDetails.ts:39
+#: src/components/settings/integrations/providerDetails.ts:38
+#: src/components/settings/integrations/providerDetails.ts:40
+#: src/components/settings/integrations/providerDetails.ts:41
+#: src/components/settings/integrations/providerDetails.ts:43
 #: src/components/settings/MCPSettings.tsx:233
 #: src/components/settings/ZapierSettings.tsx:261
 #: src/pages/OAuthAuthorizePage.tsx:478
 msgid "API key"
 msgstr "Clau API"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:719
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:756
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:784
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:721
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:758
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:786
 msgid "API Key"
 msgstr "Clau API"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:807
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:809
 msgid "API Key (starts with SG.)"
 msgstr "Clau API (comença per SG.)"
 
@@ -3956,7 +3956,8 @@ msgstr "URL de l'API"
 msgid "Application"
 msgstr "Aplicació"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:652
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:654
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:166
 msgid "Application (Client) ID"
 msgstr "ID d'aplicació (client)"
 
@@ -4262,7 +4263,7 @@ msgstr "Com a mínim {0}"
 msgid "at least one"
 msgstr "almenys una de les"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:885
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:888
 msgid "At least one"
 msgstr "Almenys un"
 
@@ -4393,8 +4394,8 @@ msgstr "Ganxo de correu d'autenticació"
 #~ msgstr "Secret del ganxo de correu d'autenticació"
 
 #: src/components/settings/AppsSettings.tsx:138
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:606
-#: src/components/settings/integrations/providerDetails.ts:66
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:608
+#: src/components/settings/integrations/providerDetails.ts:70
 msgid "Authentication"
 msgstr "Autenticació"
 
@@ -4667,11 +4668,11 @@ msgstr "Profunditat de desplaçament mitjana"
 #~ msgid "AWS Access Key"
 #~ msgstr "Clau d'accés AWS"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:427
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:429
 msgid "AWS account"
 msgstr "Compte d'AWS"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:467
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:469
 msgid "AWS bills per tenant per month. Turning it on asks to confirm, then creates the tenant after saving."
 msgstr "AWS factura per tenant i per mes. En activar-ho es demana confirmació i el tenant es crea en desar."
 
@@ -4679,7 +4680,7 @@ msgstr "AWS factura per tenant i per mes. En activar-ho es demana confirmació i
 msgid "AWS keys, optional tenant isolation"
 msgstr "Claus d'AWS, aïllament de tenant opcional"
 
-#: src/components/settings/integrations/providerDetails.ts:85
+#: src/components/settings/integrations/providerDetails.ts:109
 msgid "AWS region"
 msgstr "Regió d'AWS"
 
@@ -4867,7 +4868,7 @@ msgstr "Base64 de la cadena completa: cat fullchain.pem | base64 -w 0"
 msgid "Base64 of the private key: cat privkey.pem | base64 -w 0"
 msgstr "Base64 de la clau privada: cat privkey.pem | base64 -w 0"
 
-#: src/components/settings/integrations/providerDetails.ts:70
+#: src/components/settings/integrations/providerDetails.ts:74
 msgid "Basic (username and password)"
 msgstr "Bàsica (usuari i contrasenya)"
 
@@ -5000,7 +5001,8 @@ msgstr "Facturació"
 
 #: src/components/file_manager/buttonSettings.tsx:252
 #: src/components/integrations/SupabaseIntegration.tsx:155
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:364
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:366
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:113
 msgid "Blank keeps the current one."
 msgstr "Deixeu-ho buit per conservar el valor actual."
 
@@ -5294,7 +5296,7 @@ msgid "Bounce"
 msgstr "Rebot"
 
 #: src/components/settings/integrations/providerDetails.ts:87
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:183
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:210
 msgid "Bounce address"
 msgstr "Adreça de rebot"
 
@@ -5335,7 +5337,7 @@ msgstr "Testimoni d'actualització OAuth2 de la bústia de rebots"
 msgid "Bounce mailbox password"
 msgstr "Contrasenya de la bústia de rebots"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:180
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:207
 msgid "Bounce processing"
 msgstr "Processament de rebots"
 
@@ -5654,7 +5656,7 @@ msgstr "Difusions i correus d'automatitzacions"
 #~ msgid "Broadcasts and automation emails are sent at up to this rate. Keep it at or below your provider's sending limit, minus your transactional traffic."
 #~ msgstr "Les difusions i els correus d'automatització s'envien fins a aquesta velocitat. Mantingueu-la igual o per sota del límit d'enviament del vostre proveïdor, menys el vostre trànsit transaccional."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:961
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:964
 msgid "Broadcasts and automation emails go out at up to this rate"
 msgstr "Les difusions i els correus d'automatitzacions surten com a màxim a aquest ritme"
 
@@ -5972,8 +5974,8 @@ msgstr "No es pot provar al navegador"
 #: src/components/settings/DomainsSettings.tsx:446
 #: src/components/settings/EditPermissionsDrawer.tsx:122
 #: src/components/settings/integrations/EmailProviderCard.tsx:194
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:931
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:993
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:934
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:996
 #: src/components/settings/integrations/TestEmailModal.tsx:68
 #: src/components/settings/integrations/useIntegrationActions.ts:126
 #: src/components/settings/MCPSettings.tsx:220
@@ -6850,27 +6852,29 @@ msgstr "Consentiment de seguiment de clics (granted o denied)"
 msgid "Clicks were not tracked"
 msgstr "No es van registrar els clics"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:650
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:666
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:652
 #: src/components/settings/integrations/EmailProviderDrawer.tsx:668
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:670
 #: src/components/settings/SystemSettingsDrawer.tsx:649
 #: src/components/setup/SsoPanel.tsx:78
 msgid "Client ID"
 msgstr "Client ID"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:653
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:669
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:655
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:671
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:167
 #: src/components/setup/SsoPanel.tsx:79
 msgid "Client ID is required"
 msgstr "El Client ID és obligatori"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:655
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:671
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:657
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:673
 #: src/components/setup/SsoPanel.tsx:86
 msgid "Client secret"
 msgstr "Client Secret"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:675
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:677
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:178
 #: src/components/settings/SystemSettingsDrawer.tsx:659
 msgid "Client Secret"
 msgstr "Client Secret"
@@ -6879,12 +6883,13 @@ msgstr "Client Secret"
 msgid "Client secret is required"
 msgstr "El secret de client és obligatori"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:660
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:676
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:662
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:678
 msgid "Client Secret is required"
 msgstr "El Client Secret és obligatori"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:659
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:661
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:178
 msgid "Client Secret Value"
 msgstr "Valor del Client Secret"
 
@@ -6919,7 +6924,7 @@ msgstr "Clonar plantilla"
 #: src/components/contacts/sheet/ContactDetailsBody.tsx:173
 #: src/components/layout/DrawerControls.tsx:109
 #: src/components/logs/MessageDetail.tsx:100
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:838
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:840
 #: src/components/settings/WebhookDetail.tsx:594
 #: src/components/settings/WorkspaceMembers.tsx:721
 #: src/components/templates/ImportErrorsModal.tsx:36
@@ -6937,7 +6942,7 @@ msgstr "Tancar sense desar"
 
 #: src/components/blog/CategoryDrawer.tsx:153
 #: src/components/broadcasts/compose/BroadcastCompose.tsx:231
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:834
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:836
 msgid "Close without saving?"
 msgstr "Voleu tancar sense desar?"
 
@@ -7291,9 +7296,9 @@ msgstr "Condicions"
 msgid "Configuration saved"
 msgstr "Configuració desada"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:485
-#: src/components/settings/integrations/providerDetails.ts:90
-#: src/components/settings/integrations/providerDetails.ts:97
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:487
+#: src/components/settings/integrations/providerDetails.ts:114
+#: src/components/settings/integrations/providerDetails.ts:121
 msgid "Configuration set"
 msgstr "Conjunt de configuració"
 
@@ -8473,7 +8478,7 @@ msgstr "Crear una automatització, inclosos nodes de webhook, de correu i de lli
 msgid "Create an email template"
 msgstr "Crear una plantilla de correu"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:263
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:264
 msgid "Create an SES tenant for this integration?"
 msgstr "Voleu crear un tenant SES per a aquesta integració?"
 
@@ -8600,7 +8605,7 @@ msgstr "Crear plantilla"
 #~ msgid "Create Template"
 #~ msgstr "Crear plantilla"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:265
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:266
 msgid "Create tenant"
 msgstr "Crear tenant"
 
@@ -8612,7 +8617,8 @@ msgstr "Creeu la plantilla per enviar-la com a prova"
 msgid "Create the workspace"
 msgstr "Crea l'espai de treball"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:656
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:658
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:174
 msgid "Create this in Azure Portal > App registrations > Your App > Certificates & secrets"
 msgstr "Creeu-ho a Azure Portal > Registres d'aplicacions > La vostra aplicació > Certificats i secrets"
 
@@ -8719,7 +8725,7 @@ msgstr "Ha creat una clau API per a l'aplicació <0>{target}</0> i l'ha connecta
 msgid "Created At"
 msgstr "Creat el"
 
-#: src/components/settings/integrations/providerDetails.ts:102
+#: src/components/settings/integrations/providerDetails.ts:126
 msgid "Created by Register webhooks, in the menu"
 msgstr "Es crea amb «Registra els webhooks», al menú"
 
@@ -8870,7 +8876,7 @@ msgstr "JSON de l'arbre de segment actual"
 msgid "Current workspace"
 msgstr "Espai de treball actual"
 
-#: src/components/settings/integrations/providerDetails.ts:93
+#: src/components/settings/integrations/providerDetails.ts:117
 msgid "custom"
 msgstr "personalitzat"
 
@@ -9393,7 +9399,7 @@ msgid "default"
 msgstr "Per defecte"
 
 #: src/components/integrations/LLMIntegration.tsx:259
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:905
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:908
 #: src/components/templates/TemplateTranslationsTab.tsx:453
 msgid "Default"
 msgstr "Per defecte"
@@ -9478,7 +9484,7 @@ msgstr "Per defecte: {fallbackTitle}"
 #~ msgid "Defaults to meta title"
 #~ msgstr "Per defecte és el meta títol"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:600
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:602
 msgid "Defaults to SMTP host"
 msgstr "Per defecte, l'amfitrió SMTP"
 
@@ -9574,7 +9580,7 @@ msgstr "El node de retard ha de tenir una durada superior a 0"
 #: src/components/settings/DomainsSettings.tsx:364
 #: src/components/settings/integrations/EmailProviderCard.tsx:193
 #: src/components/settings/integrations/EmailProviderCard.tsx:231
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:930
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:933
 #: src/components/settings/integrations/useIntegrationActions.ts:125
 #: src/components/settings/WebhookDetail.tsx:339
 #: src/components/settings/WebhookDetail.tsx:347
@@ -9830,7 +9836,7 @@ msgstr "Suprimeix la regla"
 msgid "Delete segment"
 msgstr "Eliminar segment"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:926
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:929
 msgid "Delete sender"
 msgstr "Eliminar remitent"
 
@@ -9893,7 +9899,7 @@ msgstr "Eliminar aquesta operació?"
 msgid "Delete this rule?"
 msgstr "Eliminar aquesta regla?"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:927
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:930
 msgid "Delete this sender?"
 msgstr "Eliminar aquest remitent?"
 
@@ -10290,7 +10296,7 @@ msgstr "Desactivar webhook"
 
 #: src/components/settings/AppsSettings.tsx:180
 #: src/components/settings/BlogSettings.tsx:246
-#: src/components/settings/integrations/providerDetails.ts:54
+#: src/components/settings/integrations/providerDetails.ts:58
 #: src/components/settings/WebAnalyticsSettings.tsx:221
 #: src/components/settings/WebhookDetail.tsx:269
 #: src/components/settings/WebhooksSettings.tsx:314
@@ -10510,8 +10516,8 @@ msgstr "no és igual a"
 #: src/components/settings/DomainsSettings.tsx:453
 #: src/components/settings/GeneralSettings.tsx:241
 #: src/components/settings/GeneralSettings.tsx:366
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:748
-#: src/components/settings/integrations/providerDetails.ts:144
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:750
+#: src/components/settings/integrations/providerDetails.ts:168
 #: src/components/settings/integrations/SMTPDkimPanel.tsx:62
 #: src/components/setup/BridgePanel.tsx:46
 msgid "Domain"
@@ -10938,7 +10944,7 @@ msgstr "Editar {name}"
 msgid "Edit {name} integration"
 msgstr "Editar la integració amb {name}"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:192
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:193
 msgid "Edit {providerName} integration"
 msgstr "Editar la integració amb {providerName}"
 
@@ -11093,7 +11099,7 @@ msgstr "Editar regla"
 msgid "Edit segment"
 msgstr "Editar segment"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:987
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:990
 msgid "Edit sender"
 msgstr "Editar remitent"
 
@@ -11102,7 +11108,7 @@ msgstr "Editar remitent"
 #~ msgstr "Editar remitent"
 
 #. placeholder {0}: sender.email
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:919
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:922
 msgid "Edit sender {0}"
 msgstr "Editar remitent {0}"
 
@@ -11199,8 +11205,8 @@ msgstr "Editat {ago}"
 msgid "Editor mode"
 msgstr "Mode de l'editor"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:598
-#: src/components/settings/integrations/providerDetails.ts:76
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:600
+#: src/components/settings/integrations/providerDetails.ts:80
 #: src/components/setup/SmtpPanel.tsx:239
 msgid "EHLO hostname"
 msgstr "Nom d'amfitrió EHLO"
@@ -11238,7 +11244,7 @@ msgstr "Transcorregut"
 #: src/components/logs/MessagesTab.tsx:485
 #: src/components/segment/segmentLabels.ts:17
 #: src/components/settings/AppsSettings.tsx:242
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1003
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1006
 #: src/components/transactional/TransactionalDetail.tsx:408
 #: src/components/transactional/UpsertTransactionalNotificationDrawer.tsx:483
 #: src/pages/SignInPage.tsx:323
@@ -11263,7 +11269,8 @@ msgstr "Adreça de correu electrònic"
 msgid "Email Address"
 msgstr "Adreça de correu electrònic"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:641
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:643
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:151
 msgid "Email address is required for OAuth2"
 msgstr "L'adreça de correu és obligatòria per a OAuth2"
 
@@ -11361,7 +11368,7 @@ msgid "Email Integration"
 msgstr "Integració de correu"
 
 #: src/components/contacts/ContactUpsertDrawer.tsx:538
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1005
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1008
 msgid "Email is required"
 msgstr "El correu és obligatori"
 
@@ -11626,7 +11633,7 @@ msgstr "Correus enviats, oberts, clicats… pàgines vistes i visites al lloc"
 msgid "Emails your provider refused and that will not be retried."
 msgstr "Correus que el vostre proveïdor ha rebutjat i que no es tornaran a intentar."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:977
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:980
 msgid "emails/min"
 msgstr "correus/min"
 
@@ -11739,7 +11746,7 @@ msgstr "Activar webhook"
 
 #: src/components/settings/AppsSettings.tsx:180
 #: src/components/settings/BlogSettings.tsx:241
-#: src/components/settings/integrations/providerDetails.ts:54
+#: src/components/settings/integrations/providerDetails.ts:58
 #: src/components/settings/SystemSettingsDrawer.tsx:535
 #: src/components/settings/SystemSettingsDrawer.tsx:620
 #: src/components/settings/WebAnalyticsSettings.tsx:216
@@ -11747,7 +11754,7 @@ msgstr "Activar webhook"
 msgid "Enabled"
 msgstr "Activat"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:587
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:589
 msgid "Encryption"
 msgstr "Xifratge"
 
@@ -11818,7 +11825,7 @@ msgstr "Introduïu una clau de llicència"
 msgid "Enter a name for this block"
 msgstr "Introduïu un nom per a aquest bloc"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:875
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:877
 msgid "Enter a name for this integration"
 msgstr "Introduïu un nom per a aquesta integració"
 
@@ -11953,8 +11960,12 @@ msgid "Enter image URL or select from storage"
 msgstr "Introduïu URL de la imatge o seleccioneu de l'emmagatzematge"
 
 #: src/components/settings/integrations/SMTPBouncePanel.tsx:102
-msgid "Enter it again: the mailbox host or account changed."
-msgstr "Torneu a introduir el valor: l'amfitrió o el compte de la bústia ha canviat."
+#~ msgid "Enter it again: the mailbox host or account changed."
+#~ msgstr "Torneu a introduir el valor: l'amfitrió o el compte de la bústia ha canviat."
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:115
+msgid "Enter it again: the mailbox host, port, TLS or account changed."
+msgstr "Torneu a introduir el valor: ha canviat l'amfitrió, el port, el TLS o el compte de la bústia."
 
 #: src/components/contacts/InlineEditableField.tsx:197
 msgid "Enter JSON..."
@@ -12135,7 +12146,7 @@ msgstr "Enumerar totes les adreces de subscriptor d'una llista (també necessita
 msgid "Envelope"
 msgstr "Sobre"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:184
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:211
 msgid "Envelope sender (Return-Path) of outgoing emails, so bounces go to this address instead of the sender's"
 msgstr "Remitent del sobre (Return-Path) dels correus sortints, perquè els rebots arribin a aquesta adreça en lloc de la del remitent"
 
@@ -12919,7 +12930,7 @@ msgstr "No s'ha pogut descarregar el fitxer"
 msgid "Failed to download files"
 msgstr "No s'han pogut descarregar els fitxers"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:300
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:301
 msgid "Failed to enable reputation isolation"
 msgstr "No s'ha pogut activar l'aïllament de reputació"
 
@@ -13113,7 +13124,7 @@ msgid "Failed to save Firecrawl integration"
 msgstr "No s'ha pogut desar la integració de Firecrawl"
 
 #: src/components/integrations/SupabaseIntegration.tsx:132
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:342
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:344
 msgid "Failed to save integration"
 msgstr "No s'ha pogut desar la integració"
 
@@ -13556,16 +13567,20 @@ msgstr "Filtres — esborrats"
 #~ msgid "Filters:"
 #~ msgstr "Filtres:"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:651
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:653
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:164
 msgid "Find this in Azure Portal > App registrations > Your App > Overview"
 msgstr "Trobeu-ho a Azure Portal > Registres d'aplicacions > La vostra aplicació > Visió general"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:646
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:648
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:155
 msgid "Find this in Azure Portal > Azure Active Directory > Overview"
 msgstr "Trobeu-ho a Azure Portal > Azure Active Directory > Visió general"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:667
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:672
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:669
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:674
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:165
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:175
 msgid "Find this in Google Cloud Console > APIs & Services > Credentials"
 msgstr "Trobeu-ho a Google Cloud Console > APIs i serveis > Credencials"
 
@@ -13696,6 +13711,7 @@ msgstr "Menú plegat"
 
 #: src/components/file_manager/FileGrid.tsx:48
 #: src/components/file_manager/FilePreview.tsx:60
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:269
 msgid "Folder"
 msgstr "Carpeta"
 
@@ -13852,8 +13868,8 @@ msgstr "per a variables de plantilla"
 msgid "for template variables,"
 msgstr "per a variables de plantilla,"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:722
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:794
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:724
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:796
 msgid "For testing only"
 msgstr "Només per a proves"
 
@@ -14386,7 +14402,8 @@ msgstr "Cal saber"
 msgid "Google Fonts"
 msgstr "Google Fonts"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:633
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:635
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:143
 msgid "Google Workspace / Gmail"
 msgstr "Google Workspace / Gmail"
 
@@ -14701,7 +14718,7 @@ msgstr "URL del hook"
 msgid "Horizontal divider"
 msgstr "Divisor horitzontal"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:572
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:574
 #: src/components/setup/SmtpPanel.tsx:163
 #: src/components/transactional/ApiCommandDrawer.tsx:143
 msgid "Host"
@@ -14744,7 +14761,7 @@ msgstr "Quantes"
 msgid "How much a reasoning model thinks. Default for other models; some providers ignore it"
 msgstr "Quant pensa un model de raonament. Per defecte per a altres models; alguns proveïdors ho ignoren"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:222
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:249
 msgid "How often {brand} reads the mailbox"
 msgstr "Cada quant {brand} llegeix la bústia"
 
@@ -15159,41 +15176,41 @@ msgstr "Amplada de la imatge"
 msgid "Images used in emails or blog posts will stop displaying."
 msgstr "Les imatges utilitzades en correus o entrades del blog deixaran de mostrar-se."
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:229
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:232
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:256
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:259
 msgid "IMAP authentication"
 msgstr "Autenticació IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:137
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:161
 msgid "IMAP client ID"
 msgstr "Client ID IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:147
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:171
 msgid "IMAP client secret"
 msgstr "Client Secret IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:206
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:233
 msgid "IMAP encryption"
 msgstr "Xifratge IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:191
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:218
 msgid "IMAP host"
 msgstr "Amfitrió IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:108
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:114
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:132
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:138
 msgid "IMAP OAuth2 provider"
 msgstr "Proveïdor OAuth2 d'IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:198
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:225
 msgid "IMAP port"
 msgstr "Port IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:157
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:182
 msgid "IMAP refresh token"
 msgstr "Token d'actualització IMAP"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:130
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:154
 msgid "IMAP tenant ID"
 msgstr "ID de tenant IMAP"
 
@@ -15457,7 +15474,7 @@ msgstr "Contactes inactius"
 #~ msgid "inbound replies"
 #~ msgstr "respostes entrants"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:558
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:560
 msgid "Inbound topic ARN"
 msgstr "ARN del topic d'entrada"
 
@@ -15625,11 +15642,11 @@ msgstr "Instal·lar el fragment de seguiment"
 #: src/components/integrations/LLMIntegration.tsx:176
 #: src/components/integrations/SupabaseIntegration.tsx:174
 #: src/components/integrations/TurnstileIntegration.tsx:73
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:871
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:873
 msgid "Integration"
 msgstr "Integració"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:332
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:333
 msgid "Integration created successfully"
 msgstr "Integració creada correctament"
 
@@ -15656,7 +15673,7 @@ msgstr "ID de la integració"
 msgid "Integration not found or not an email provider"
 msgstr "Integració no trobada o no és un proveïdor de correu"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:323
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:324
 msgid "Integration updated successfully"
 msgstr "Integració actualitzada correctament"
 
@@ -15926,11 +15943,11 @@ msgstr "és cert"
 msgid "Is Weekend"
 msgstr "És cap de setmana"
 
-#: src/components/settings/integrations/providerDetails.ts:111
+#: src/components/settings/integrations/providerDetails.ts:135
 msgid "isolated"
 msgstr "aïllat"
 
-#: src/components/settings/integrations/providerDetails.ts:118
+#: src/components/settings/integrations/providerDetails.ts:142
 msgid "isolation requested but not provisioned"
 msgstr "aïllament sol·licitat però no aprovisionat"
 
@@ -16036,7 +16053,7 @@ msgstr "El seu darrer càlcul ha fallat. Obriu el segment per veure'n el motiu."
 msgid "Its name and its template are set by the integration. You can change the description and the tracking."
 msgstr "El nom i la plantilla els defineix la integració. Podeu canviar la descripció i el seguiment."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:458
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:460
 msgid "Its own SES reputation and suppression list, so another workspace's bounces can't pause this one"
 msgstr "La seva pròpia reputació de SES i llista de supressió, perquè els rebots d'un altre espai de treball no puguin aturar aquest"
 
@@ -16119,7 +16136,7 @@ msgstr "Justificar"
 #: src/components/layout/SaveBar.tsx:122
 #: src/components/lists/ListDrawer.tsx:215
 #: src/components/segment/SegmentDrawer.tsx:183
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:839
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:841
 #: src/components/templates/CreateTemplateDrawer.tsx:721
 #: src/components/templates/CreateTemplateDrawer.tsx:899
 #: src/components/templates/useTemplateConflictModal.tsx:43
@@ -16144,7 +16161,7 @@ msgstr "Continua"
 msgid "Keep importing"
 msgstr "Continua la importació"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:973
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:976
 msgid "Keep it at or below your provider's limit, minus your transactional traffic."
 msgstr "Manteniu-lo al límit del vostre proveïdor o per sota, descomptant el vostre trànsit transaccional."
 
@@ -16482,7 +16499,7 @@ msgstr "Deixa-ho en blanc per conservar la clau secreta actual"
 msgid "Leave blank to use the default Firecrawl API (api.firecrawl.dev)"
 msgstr "Deixeu en blanc per utilitzar l'API de Firecrawl per defecte (api.firecrawl.dev)"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:691
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:693
 msgid "Leave empty for a server that takes mail without login"
 msgstr "Deixeu-ho buit per a un servidor que accepta correu sense inici de sessió"
 
@@ -16506,7 +16523,7 @@ msgstr "Deixeu buit per activar amb qualsevol canvi de camp"
 msgid "Leave empty to use a random contact from the broadcast audience."
 msgstr "Deixeu-ho buit per utilitzar un contacte aleatori del públic de la difusió."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:486
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:488
 msgid "Leave empty to use the one {brand} manages for this integration."
 msgstr "Deixeu-ho buit per utilitzar el que {brand} gestiona per a aquesta integració."
 
@@ -17343,20 +17360,20 @@ msgstr "Magenta"
 msgid "Magic code sent to your email"
 msgstr "Codi màgic enviat al teu correu"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:638
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:640
 msgid "Mailbox address"
 msgstr "Adreça de la bústia"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:124
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:148
 msgid "Mailbox email address"
 msgstr "Adreça de correu de la bústia"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:172
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:174
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:198
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:201
 msgid "Mailbox password"
 msgstr "Contrasenya de la bústia"
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:168
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:194
 msgid "Mailbox username"
 msgstr "Usuari de la bústia"
 
@@ -17380,11 +17397,11 @@ msgstr "Llistes de correu, la seva configuració i estadístiques, i les files d
 msgid "Mailjet"
 msgstr "Mailjet"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:781
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:783
 msgid "Mailjet › Account settings › API keys"
 msgstr "Mailjet › Account settings › API keys"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:777
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:779
 msgid "Mailjet rewrites unsubscribe links, so it can send transactional emails only."
 msgstr "Mailjet reescriu els enllaços de baixa, de manera que només pot enviar correus transaccionals."
 
@@ -17409,7 +17426,7 @@ msgstr "Posar en actiu una versió de tema al domini públic del blog, substitui
 msgid "Make an automation live and install its database trigger, so contacts begin flowing through it"
 msgstr "Posar en actiu una automatització i instal·lar-ne el disparador de base de dades, de manera que els contactes comencin a fluir-hi"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:913
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:916
 msgid "Make default"
 msgstr "Establir per defecte"
 
@@ -17445,7 +17462,7 @@ msgstr "Gestionar dominis"
 #~ msgid "Manage your workspace members"
 #~ msgstr "Gestioneu els membres del vostre espai de treball"
 
-#: src/components/settings/integrations/providerDetails.ts:93
+#: src/components/settings/integrations/providerDetails.ts:117
 msgid "managed"
 msgstr "gestionat"
 
@@ -17803,8 +17820,8 @@ msgstr "ID de missatge"
 msgid "Message not found"
 msgstr "Missatge no trobat"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:737
-#: src/components/settings/integrations/providerDetails.ts:150
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:739
+#: src/components/settings/integrations/providerDetails.ts:174
 msgid "Message stream"
 msgstr "Flux de missatges"
 
@@ -17851,8 +17868,8 @@ msgstr "metadades"
 msgid "Metadata"
 msgstr "Metadades"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:608
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:611
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:610
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:613
 msgid "Method"
 msgstr "Mètode"
 
@@ -17864,7 +17881,8 @@ msgstr "Mètriques"
 msgid "Metrics and dimensions"
 msgstr "Mètriques i dimensions"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:632
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:634
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:142
 msgid "Microsoft 365 / Office 365"
 msgstr "Microsoft 365 / Office 365"
 
@@ -17873,6 +17891,7 @@ msgid "Middle"
 msgstr "Mig"
 
 #: src/components/blog/PostDrawer.tsx:914
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:253
 msgid "min"
 msgstr "Mínim"
 
@@ -18167,7 +18186,7 @@ msgstr "El meu webhook"
 #~ msgid "my-custom-class"
 #~ msgstr "la-meva-classe-personalitzada"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:534
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:536
 msgid "my-tenant"
 msgstr "el-meu-tenant"
 
@@ -18190,8 +18209,8 @@ msgstr "N/D"
 #: src/components/settings/GeneralSettings.tsx:160
 #: src/components/settings/GeneralSettings.tsx:189
 #: src/components/settings/GeneralSettings.tsx:266
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:873
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1011
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:875
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1014
 #: src/components/settings/WebhooksSettings.tsx:531
 #: src/components/settings/WorkspaceMembers.tsx:316
 #: src/components/transactional/UpsertTransactionalNotificationDrawer.tsx:395
@@ -18225,7 +18244,7 @@ msgstr "Nom i slug"
 msgid "Name and slug required"
 msgstr "Nom i slug obligatoris"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1011
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1014
 #: src/components/web_analytics/filters/FilterFormDrawer.tsx:205
 msgid "Name is required"
 msgstr "El nom és obligatori"
@@ -18276,7 +18295,7 @@ msgstr "Dona nom a aquesta connexió a {brand} i a la clau API que crea a Config
 #~ msgid "Names this connection in Notifuse, and the API key it creates in Settings → Team."
 #~ msgstr "Dona nom a aquesta connexió a Notifuse i a la clau API que crea a Configuració → Equip."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:482
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:484
 msgid "Names you manage yourself in AWS"
 msgstr "Noms que gestioneu vosaltres mateixos a AWS"
 
@@ -18296,7 +18315,7 @@ msgstr "Barra de navegació"
 msgid "Needed first: the blog is served at its root"
 msgstr "Cal primer: el blog se serveix a la seva arrel"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:470
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:472
 msgid "Needs these extra IAM permissions: ses:CreateTenant, ses:CreateTenantResourceAssociation, ses:GetTenant, ses:PutTenantSuppressionAttributes, ses:ListEmailIdentities. Add ses:ListTenants and ses:ListTenantResources for the pickers below, and ses:DeleteTenant plus ses:DeleteTenantResourceAssociation so the tenant is removed with the integration instead of billing forever."
 msgstr "Necessita aquests permisos IAM addicionals: ses:CreateTenant, ses:CreateTenantResourceAssociation, ses:GetTenant, ses:PutTenantSuppressionAttributes, ses:ListEmailIdentities. Afegiu ses:ListTenants i ses:ListTenantResources per als selectors de sota, i ses:DeleteTenant més ses:DeleteTenantResourceAssociation perquè el tenant s'elimini amb la integració en lloc de facturar per sempre."
 
@@ -18551,7 +18570,7 @@ msgstr "Següent pas"
 #: src/components/settings/integrations/EmailProviderCard.tsx:160
 #: src/components/settings/integrations/EmailProviderCard.tsx:176
 #: src/components/settings/integrations/EmailRoles.tsx:35
-#: src/components/settings/integrations/providerDetails.ts:63
+#: src/components/settings/integrations/providerDetails.ts:67
 #: src/components/settings/PermissionsMatrix.tsx:273
 #: src/components/settings/WebhookDetail.tsx:292
 #: src/components/settings/WebhookDetail.tsx:396
@@ -19217,7 +19236,7 @@ msgid "No sender"
 msgstr "Sense remitent"
 
 #: src/components/settings/integrations/EmailProviderCard.tsx:302
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:947
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:950
 msgid "No senders configured"
 msgstr "No s'han configurat remitents"
 
@@ -19561,7 +19580,7 @@ msgstr "No es compten més enllà de {countMax}"
 msgid "Not created"
 msgstr "Sense crear"
 
-#: src/components/settings/integrations/providerDetails.ts:100
+#: src/components/settings/integrations/providerDetails.ts:124
 msgid "Not created yet"
 msgstr "Encara no creat"
 
@@ -19625,7 +19644,7 @@ msgstr "No coincideixen"
 msgid "Not named"
 msgstr "Sense nom"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:266
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:267
 msgid "Not now"
 msgstr "Ara no"
 
@@ -19877,7 +19896,7 @@ msgstr "Notifuse està a punt"
 #~ msgid "Notifuse will create a tenant in your AWS account, give it its own suppression list, and associate this integration's configuration set and sender identities with it. AWS bills per tenant per month, based on volume."
 #~ msgstr "Notifuse crearà un tenant al vostre compte d'AWS, li donarà la seva pròpia llista de supressió i hi associarà el conjunt de configuració i les identitats de remitent d'aquesta integració. AWS factura per tenant i per mes, segons el volum."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:497
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:499
 msgid "notifuse-…"
 msgstr "notifuse-…"
 
@@ -19935,7 +19954,8 @@ msgstr "Nombre de pàgines vistes durant la visita"
 #~ msgid "Number of posts to display per page on the homepage"
 #~ msgstr "Nombre de publicacions per mostrar per pàgina a la pàgina d'inici"
 
-#: src/components/settings/integrations/providerDetails.ts:69
+#: src/components/settings/integrations/providerDetails.ts:73
+#: src/components/settings/integrations/providerDetails.ts:101
 msgid "OAuth2 ({oauthProvider})"
 msgstr "OAuth2 ({oauthProvider})"
 
@@ -19947,12 +19967,12 @@ msgstr "OAuth2 ({oauthProvider})"
 msgid "OAuth2 client secret"
 msgstr "Secret de client OAuth2"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:608
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:610
 msgid "OAuth2 for Microsoft 365 or Google Workspace mailboxes"
 msgstr "OAuth2 per a bústies de Microsoft 365 o Google Workspace"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:622
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:628
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:624
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:630
 msgid "OAuth2 provider"
 msgstr "Proveïdor OAuth2"
 
@@ -19972,7 +19992,8 @@ msgstr "Clau d'objecte: {segment}"
 msgid "Oblique"
 msgstr "Oblic"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:679
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:681
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:183
 msgid "Obtain this using the OAuth2 playground or your own OAuth flow"
 msgstr "Obteniu-ho utilitzant el OAuth2 playground o el vostre propi flux OAuth"
 
@@ -20009,7 +20030,7 @@ msgstr "de {total} correus únics"
 msgid "of {tracked} tracked"
 msgstr "de {tracked} amb seguiment"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:441
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:443
 msgid "Of an IAM user allowed to send with SES"
 msgstr "D'un usuari d'IAM autoritzat a enviar amb SES"
 
@@ -20095,7 +20116,7 @@ msgstr "Al mòbil, la imatge ocupa tota l'amplada encara que s'hagi definit una 
 msgid "On the card"
 msgstr "A la targeta"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:874
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:876
 msgid "On the card, and in every sender picker"
 msgstr "A la targeta i a cada selector de remitent"
 
@@ -20111,7 +20132,7 @@ msgstr "En aquesta pàgina"
 msgid "On tracked emails"
 msgstr "Sobre els correus amb seguiment"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:588
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:590
 msgid "On: STARTTLS, or TLS from the first byte on port 465. Off: plain text"
 msgstr "Activat: STARTTLS, o TLS des del primer byte al port 465. Desactivat: text sense xifrar"
 
@@ -20187,7 +20208,7 @@ msgstr "Inscriure només els contactes que coincideixin amb aquestes condicions.
 #~ msgid "Only enroll contacts matching these conditions. Optional."
 #~ msgstr ""
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:559
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:561
 msgid "Only for a receipt rule you set up yourself; registering webhooks fills it"
 msgstr "Només per a una regla de recepció que configureu vosaltres; registrar els webhooks l'omple"
 
@@ -20620,6 +20641,7 @@ msgstr "opcional"
 #: src/components/analytics/GetStartedChecklist.tsx:367
 #: src/components/analytics/GetStartedChecklist.tsx:387
 #: src/components/contacts/csv-import/ColumnsStep.tsx:215
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:207
 #: src/components/settings/SystemSettingsDrawer.tsx:453
 #: src/components/settings/SystemSettingsDrawer.tsx:466
 #: src/components/settings/SystemSettingsDrawer.tsx:521
@@ -20943,14 +20965,14 @@ msgstr "Partició {0} de {partitionTotal}"
 msgid "Partitions already rewritten keep their new values."
 msgstr "Les particions ja reescrites mantenen els seus valors nous."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:695
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:697
 #: src/components/settings/integrations/providerDetails.ts:31
 #: src/components/setup/SmtpPanel.tsx:200
 #: src/components/transactional/ApiCommandDrawer.tsx:147
 msgid "Password"
 msgstr "Contrasenya"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:698
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:700
 msgid "Password (optional)"
 msgstr "Contrasenya (opcional)"
 
@@ -21391,7 +21413,7 @@ msgstr "Opcions de reproducció"
 msgid "Please add at least one author"
 msgstr "Si us plau, afegiu com a mínim un autor"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:306
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:307
 msgid "Please add at least one sender before saving"
 msgstr "Si us plau, afegiu com a mínim un remitent abans de desar"
 
@@ -21468,7 +21490,7 @@ msgstr "Si us plau, introduïu un títol de publicació"
 #~ msgid "Please enter a property name"
 #~ msgstr "Introduïu un nom de propietat"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:967
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:970
 msgid "Please enter a rate limit"
 msgstr "Si us plau, introduïu un límit d'enviament"
 
@@ -21493,7 +21515,8 @@ msgid "Please enter a valid 6-digit code!"
 msgstr "Si us plau, introdueix un codi de 6 dígits vàlid!"
 
 #: src/components/contacts/ContactUpsertDrawer.tsx:539
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1006
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1009
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:214
 msgid "Please enter a valid email"
 msgstr "Si us plau, introduïu un correu vàlid"
 
@@ -21571,7 +21594,7 @@ msgstr "Si us plau, introduïu el nom de l'espai de treball"
 msgid "Please enter your API key"
 msgstr "Si us plau, introduïu la vostra clau API"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:360
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:362
 msgid "Please fill in all required fields before testing"
 msgstr "Si us plau, ompliu tots els camps obligatoris abans de provar"
 
@@ -21663,7 +21686,8 @@ msgstr "Si us plau, seleccioneu un tipus d'esdeveniment"
 msgid "Please select an MJML file"
 msgstr "Si us plau, seleccioneu un fitxer MJML"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:625
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:627
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:135
 msgid "Please select an OAuth2 provider"
 msgstr "Si us plau, seleccioneu un proveïdor OAuth2"
 
@@ -21692,7 +21716,7 @@ msgstr "Seleccioneu o introduïu un model"
 #~ msgid "Point at an area, or select it, to see the API calls its Read and Write switches allow."
 #~ msgstr "Apunteu a una àrea, o seleccioneu-la, per veure les crides API que permeten els seus interruptors de Lectura i Escriptura."
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:221
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:248
 msgid "Poll interval"
 msgstr "Interval de consulta"
 
@@ -21700,8 +21724,8 @@ msgstr "Interval de consulta"
 msgid "Popular Google Font"
 msgstr "Font popular de Google"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:578
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:582
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:580
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:584
 #: src/components/setup/SmtpPanel.tsx:171
 #: src/components/transactional/ApiCommandDrawer.tsx:144
 msgid "Port"
@@ -21777,11 +21801,11 @@ msgstr "Codi postal"
 msgid "Postmark"
 msgstr "Postmark"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:731
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:733
 msgid "Postmark › your server › API Tokens"
 msgstr "Postmark › el vostre servidor › API Tokens"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:738
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:740
 msgid "Postmark Message Stream ID (e.g. \"outbound\" for transactional, \"broadcast\" for marketing)"
 msgstr "ID del Message Stream de Postmark (p. ex. \"outbound\" per a transaccional, \"broadcast\" per a màrqueting)"
 
@@ -22288,11 +22312,11 @@ msgstr "Prova ràpida"
 msgid "Ran the reading of past activity again in <0>{target}</0>"
 msgstr "Ha tornat a llegir l'activitat passada a <0>{target}</0>"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:960
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:963
 msgid "Rate for marketing"
 msgstr "Ritme d'enviament per al màrqueting"
 
-#: src/components/settings/integrations/providerDetails.ts:168
+#: src/components/settings/integrations/providerDetails.ts:192
 msgid "Rate limit for marketing"
 msgstr "Límit d'enviament per al màrqueting"
 
@@ -22304,7 +22328,7 @@ msgstr "Límit d'enviament per al màrqueting"
 #~ msgid "Rate limit for marketing emails (emails per minute)"
 #~ msgstr "Límit de velocitat per a correus de màrqueting (correus per minut)"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:968
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:971
 msgid "Rate limit must be at least 1"
 msgstr "El límit d'enviament ha de ser com a mínim 1"
 
@@ -22896,15 +22920,16 @@ msgstr "Actualitzar el feed de dades de la difusió cridant l'URL externa config
 msgid "Refresh the list"
 msgstr "Actualitzar la llista"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:678
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:680
 msgid "Refresh token"
 msgstr "Token d'actualització"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:682
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:684
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:186
 msgid "Refresh Token"
 msgstr "Token d'actualització"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:683
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:685
 msgid "Refresh Token is required for Google"
 msgstr "El token d'actualització és obligatori per a Google"
 
@@ -22938,11 +22963,11 @@ msgstr "Ha regenerat una clau DKIM de <0>{target}</0>"
 msgid "Regenerated the secret of the webhook <0>{target}</0>"
 msgstr "Ha regenerat el secret del webhook <0>{target}</0>"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:429
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:430
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:759
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:762
-#: src/components/settings/integrations/providerDetails.ts:145
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:431
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:432
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:761
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:764
+#: src/components/settings/integrations/providerDetails.ts:169
 #: src/components/web_analytics/lib/dimensions.ts:103
 msgid "Region"
 msgstr "Regió"
@@ -23150,7 +23175,7 @@ msgid "Remove member"
 msgstr "Treure membre"
 
 #. placeholder {0}: sender.email
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:937
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:940
 msgid "Remove sender {0}"
 msgstr "Treure el remitent {0}"
 
@@ -23423,19 +23448,19 @@ msgstr "Informar d'un problema"
 msgid "Reporting"
 msgstr "Informes"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:454
-#: src/components/settings/integrations/providerDetails.ts:108
-#: src/components/settings/integrations/providerDetails.ts:117
-#: src/components/settings/integrations/providerDetails.ts:124
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:456
+#: src/components/settings/integrations/providerDetails.ts:132
+#: src/components/settings/integrations/providerDetails.ts:141
+#: src/components/settings/integrations/providerDetails.ts:148
 msgid "Reputation"
 msgstr "Reputació"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:291
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:292
 msgid "Reputation isolation is active for this integration"
 msgstr "L'aïllament de reputació està actiu per a aquesta integració"
 
 #. placeholder {0}: result.unverified_senders.join(', ')
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:288
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:289
 msgid "Reputation isolation is on. These senders have no verified identity and will fail to send: {0}"
 msgstr "L'aïllament de reputació està activat. Aquests remitents no tenen cap identitat verificada i no podran enviar: {0}"
 
@@ -24097,10 +24122,10 @@ msgstr "Mostra {sample} % · guanyador triat manualment"
 msgid "Sample values"
 msgstr "Valors de mostra"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:722
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:794
-#: src/components/settings/integrations/providerDetails.ts:138
-#: src/components/settings/integrations/providerDetails.ts:157
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:724
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:796
+#: src/components/settings/integrations/providerDetails.ts:162
+#: src/components/settings/integrations/providerDetails.ts:181
 msgid "Sandbox mode"
 msgstr "Mode sandbox"
 
@@ -24126,8 +24151,8 @@ msgstr "Mode sandbox"
 #: src/components/segment/SegmentDrawer.tsx:302
 #: src/components/settings/AIAssistantSettings.tsx:237
 #: src/components/settings/CustomFieldsConfiguration.tsx:388
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:855
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:996
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:857
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:999
 #: src/components/settings/integrations/useIntegrationDrawers.tsx:94
 #: src/components/settings/SignupProtectionSettings.tsx:270
 #: src/components/settings/SystemSettingsDrawer.tsx:299
@@ -24606,7 +24631,7 @@ msgstr "secret"
 msgid "Secret"
 msgstr "Secret"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:445
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:447
 msgid "Secret access key"
 msgstr "Clau d'accés secreta"
 
@@ -24616,14 +24641,14 @@ msgstr "Secret copiat al porta-retalls"
 
 #: src/components/integrations/TurnstileIntegration.tsx:98
 #: src/components/integrations/TurnstileIntegration.tsx:98
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:787
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:789
 #: src/components/settings/integrations/providerDetails.ts:30
-#: src/components/settings/integrations/providerDetails.ts:38
+#: src/components/settings/integrations/providerDetails.ts:42
 msgid "Secret key"
 msgstr "Clau secreta"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:448
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:791
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:450
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:793
 msgid "Secret Key"
 msgstr "Clau secreta"
 
@@ -24937,7 +24962,7 @@ msgstr "Seleccioneu una altra mètrica per veure el gràfic"
 msgid "Select Avatar"
 msgstr "Seleccionar avatar"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:432
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:434
 msgid "Select AWS Region"
 msgstr "Seleccionar regió AWS"
 
@@ -25205,7 +25230,7 @@ msgstr "Enviar un correu transaccional real a qualsevol adreça; afegir-hi cc o 
 msgid "Send a scheduled broadcast back to draft, before it starts sending"
 msgstr "Tornar a esborrany una difusió programada, abans que comenci l'enviament"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:852
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:854
 #: src/components/settings/integrations/TestEmailModal.tsx:62
 msgid "Send a test email"
 msgstr "Envia un correu de prova"
@@ -25380,7 +25405,7 @@ msgstr "Remitent"
 msgid "Sender changed. You can now resume the broadcast."
 msgstr "Remitent canviat. Ara podeu reprendre la difusió."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:1012
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:1015
 msgid "Sender name"
 msgstr "Nom del remitent"
 
@@ -25394,8 +25419,8 @@ msgid "Sender of variation {name}"
 msgstr "Remitent de la variant {name}"
 
 #: src/components/settings/integrations/EmailProviderCard.tsx:289
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:885
 #: src/components/settings/integrations/EmailProviderDrawer.tsx:888
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:891
 msgid "Senders"
 msgstr "Remitents"
 
@@ -25449,7 +25474,7 @@ msgstr "L'enviament s'ha pausat. Podeu reprendre'l en qualsevol moment."
 msgid "Sending it needs an email provider"
 msgstr "Per enviar-la cal un proveïdor de correu"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:957
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:960
 msgid "Sending rate"
 msgstr "Ritme d'enviament"
 
@@ -25649,8 +25674,8 @@ msgstr "Separats"
 msgid "Separated by spaces. openid is always included. Unverified emails are refused unless OIDC_ALLOW_UNVERIFIED_EMAIL is set."
 msgstr "Separats per espais. openid sempre s'hi inclou. Els correus no verificats es rebutgen tret que es defineixi OIDC_ALLOW_UNVERIFIED_EMAIL."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:570
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:728
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:572
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:730
 #: src/components/settings/SMTPBridgeSettings.tsx:25
 msgid "Server"
 msgstr "Servidor"
@@ -25675,12 +25700,12 @@ msgstr "El servidor s'ha reiniciat correctament!"
 #~ msgid "Server restarted successfully! You can now sign in."
 #~ msgstr "Servidor reiniciat correctament! Ara podeu iniciar sessió."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:730
-#: src/components/settings/integrations/providerDetails.ts:35
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:732
+#: src/components/settings/integrations/providerDetails.ts:39
 msgid "Server token"
 msgstr "Testimoni del servidor"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:734
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:736
 msgid "Server Token"
 msgstr "Token del servidor"
 
@@ -25692,7 +25717,7 @@ msgstr "Token del servidor, flux de missatges"
 msgid "SES paused sending for this tenant."
 msgstr "SES ha aturat l'enviament per a aquest tenant."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:503
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:505
 msgid "SES tenant"
 msgstr "Tenant SES"
 
@@ -26092,7 +26117,7 @@ msgstr "Títol per compartir"
 msgid "Shared"
 msgstr "Compartits"
 
-#: src/components/settings/integrations/providerDetails.ts:125
+#: src/components/settings/integrations/providerDetails.ts:149
 msgid "shared with the rest of this AWS account"
 msgstr "compartit amb la resta d'aquest compte d'AWS"
 
@@ -26226,7 +26251,7 @@ msgstr "Es mostra al selector de model de l'assistent"
 msgid "Shown in the browser tab, in the menu when there is no logo, and in the emails this instance sends."
 msgstr "Es mostra a la pestanya del navegador, al menú quan no hi ha logotip i als correus que envia aquesta instància."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:788
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:790
 msgid "Shown next to the API key"
 msgstr "Es mostra al costat de la clau API"
 
@@ -26595,7 +26620,7 @@ msgstr "Domini SMTP"
 msgid "SMTP guides:"
 msgstr "Guies SMTP:"
 
-#: src/components/settings/integrations/providerDetails.ts:61
+#: src/components/settings/integrations/providerDetails.ts:65
 msgid "SMTP host"
 msgstr "Amfitrió SMTP"
 
@@ -26645,7 +26670,7 @@ msgstr "El proveïdor SMTP no suporta webhooks de lliurament, per tant l'estat d
 msgid "SMTP senders use this domain. Change those senders first."
 msgstr "Hi ha remitents SMTP que fan servir aquest domini. Canvieu primer aquests remitents."
 
-#: src/components/settings/integrations/providerDetails.ts:62
+#: src/components/settings/integrations/providerDetails.ts:66
 msgid "SMTP user"
 msgstr "Usuari SMTP"
 
@@ -26985,7 +27010,7 @@ msgstr "Comença la primera vegada que un contacte clica cada enllaç d'un email
 msgid "starts with"
 msgstr "comença per"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:804
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:806
 msgid "Starts with SG."
 msgstr "Comença per SG."
 
@@ -27789,7 +27814,7 @@ msgstr "Plantilles"
 msgid "Templates that already contain this block do not change."
 msgstr "Les plantilles que ja contenen aquest bloc no canvien."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:928
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:931
 msgid "Templates using this sender will need to be updated to use a different sender."
 msgstr "Les plantilles que utilitzen aquest remitent hauran de ser actualitzades per utilitzar un remitent diferent."
 
@@ -27799,13 +27824,13 @@ msgid "Templating markup allowed"
 msgstr "Marcatge de plantilles permès"
 
 #. placeholder {0}: result.tenant_name
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:279
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:280
 msgid "Tenant {0} exists in AWS but could not be saved here. Save again to finish — you are already being billed for it."
 msgstr "El tenant {0} existeix a AWS però no s'ha pogut desar aquí. Torneu a desar per acabar — ja se us està facturant."
 
 #. placeholder {0}: result.tenant_name
 #. placeholder {1}: (result.missing_permissions ?? []).join(', ') || 'none reported'
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:284
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:285
 msgid "Tenant {0} was created but its configuration set is not associated, so it is not in use yet. Missing permissions: {1}"
 msgstr "El tenant {0} s'ha creat però el seu conjunt de configuració no està associat, de manera que encara no s'utilitza. Permisos que falten: {1}"
 
@@ -27821,15 +27846,16 @@ msgstr "El tenant {name} existeix i el conjunt de configuració {set} hi està a
 msgid "Tenant {name} exists. No configuration set to check it against yet: register webhooks or name one."
 msgstr "El tenant {name} existeix. Encara no hi ha cap conjunt de configuració amb què comprovar-lo: registreu els webhooks o indiqueu-ne un."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:645
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:647
 msgid "Tenant ID"
 msgstr "ID de tenant"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:648
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:650
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:157
 msgid "Tenant ID is required for Microsoft"
 msgstr "L'ID de tenant és obligatori per a Microsoft"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:457
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:459
 msgid "Tenant isolation"
 msgstr "Aïllament de tenant"
 
@@ -28216,7 +28242,7 @@ msgstr "El blog servit al teu domini personalitzat: la seva identitat, pàgines,
 msgid "The blog's pages stop being served. Its posts and settings are kept, and come back when you turn it on again."
 msgstr "Les pàgines del blog deixen de servir-se. Els seus articles i ajustos es conserven i tornen quan el tornis a activar."
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:125
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:149
 msgid "The bounce mailbox's address, which signs in with OAuth2"
 msgstr "L'adreça de la bústia de rebots, que inicia la sessió amb OAuth2"
 
@@ -28449,7 +28475,7 @@ msgstr "El correu de doble opt-in: un botó de confirmació."
 msgid "The editor mode can't be changed after the template is created. To use the other editor, create a new template and copy the content with Import MJML or Export MJML."
 msgstr "El mode de l'editor no es pot canviar després de crear la plantilla. Per fer servir l'altre editor, creeu una plantilla nova i copieu-hi el contingut amb Importar MJML o Exportar MJML."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:639
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:641
 msgid "The email address that will be used as the SMTP user for authentication"
 msgstr "L'adreça de correu que s'utilitzarà com a usuari SMTP per a l'autenticació"
 
@@ -28514,7 +28540,7 @@ msgstr "La carpeta {name} conté més de 10.000 fitxers. Elimineu primer les sev
 msgid "The folder held nothing to delete."
 msgstr "La carpeta no contenia res per eliminar."
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:243
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:270
 msgid "The folder the bounces arrive in. Defaults to INBOX"
 msgstr "La carpeta on arriben els rebots. Per defecte, INBOX"
 
@@ -28526,7 +28552,7 @@ msgstr "La carpeta on arriben els rebots. Per defecte, INBOX"
 msgid "The font is imported once it has a name and a stylesheet."
 msgstr "La font s'importa quan té un nom i un full d'estil."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:889
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:892
 msgid "The From addresses of this provider. The default one is used when a template names none"
 msgstr "Les adreces de remitent d'aquest proveïdor. S'utilitza la predeterminada quan una plantilla no n'indica cap"
 
@@ -28663,7 +28689,7 @@ msgstr "El mapa en directe és a l'ordinador."
 msgid "The log names every member's email and IP address and records refused actions. Grant read to the people who need to answer \"who did this\", not to everyone."
 msgstr "El registre anomena el correu i la IP de cada membre i enregistra les accions rebutjades. Concediu lectura a les persones que han de respondre «qui ha fet això», no a tothom."
 
-#: src/components/settings/integrations/SMTPBouncePanel.tsx:192
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:219
 msgid "The mailbox {brand} reads bounces and spam complaints from. Leave empty to read none"
 msgstr "La bústia de la qual {brand} llegeix els rebots i les queixes de correu brossa. Deixeu-la buida per no llegir-ne cap"
 
@@ -28671,7 +28697,7 @@ msgstr "La bústia de la qual {brand} llegeix els rebots i les queixes de correu
 #~ msgid "The main title for your blog"
 #~ msgstr "El títol principal del vostre blog"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:599
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:601
 msgid "The name {brand} gives when it connects. Defaults to the host above"
 msgstr "El nom que {brand} indica en connectar-se. Per defecte, l'amfitrió de dalt"
 
@@ -28769,7 +28795,7 @@ msgstr "Remitent predeterminat del proveïdor: cal accés a les plantilles per v
 msgid "The receipt of a payment or a subscription."
 msgstr "El rebut d'un pagament o d'una subscripció."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:710
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:712
 msgid "The region of your SparkPost account"
 msgstr "La regió del vostre compte de SparkPost"
 
@@ -28830,7 +28856,7 @@ msgstr "El remitent triat per a aquesta difusió ja no és un dels remitents de 
 msgid "the sender of variant {variant} no longer exists"
 msgstr "el remitent de la variant {variant} ja no existeix"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:749
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:751
 msgid "The sending domain set up in Mailgun"
 msgstr "El domini d'enviament configurat a Mailgun"
 
@@ -29070,7 +29096,7 @@ msgstr "Temes"
 msgid "There is nothing to write: the log is append-only, and the retention setting is owner-only. The switch is granted and locked for the same reason as the other unenforced verbs."
 msgstr "No hi ha res a escriure: el registre és només d'afegit i la retenció és exclusiva dels propietaris. L'interruptor està concedit i bloquejat pel mateix motiu que els altres verbs no aplicats."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:554
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:556
 msgid "These AWS credentials can't list tenants or configuration sets (needs ses:ListTenants). Type the names instead."
 msgstr "Aquestes credencials d'AWS no poden llistar tenants ni conjunts de configuració (cal ses:ListTenants). Escriviu els noms manualment."
 
@@ -29382,7 +29408,7 @@ msgstr "Aquesta imatge no s'ha carregat al vostre navegador. Tot i així, la pod
 msgid "This instance shows the Notifuse identity; your saved brand comes back with a licence."
 msgstr "Aquesta instància mostra la identitat de Notifuse; la vostra marca desada torna amb una llicència."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:837
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:839
 msgid "This integration is not created yet."
 msgstr "Aquesta integració encara no està creada."
 
@@ -29947,7 +29973,7 @@ msgstr "Títol, slug i categoria"
 msgid "Title, slug and category required"
 msgstr "Títol, slug i categoria obligatoris"
 
-#: src/components/settings/integrations/providerDetails.ts:63
+#: src/components/settings/integrations/providerDetails.ts:67
 #: src/components/settings/SMTPBridgeSettings.tsx:48
 msgid "TLS"
 msgstr "TLS"
@@ -30522,7 +30548,7 @@ msgstr "Desactiva-ho per als avisos que tots els membres han de rebre, com ara a
 msgid "Turn off only for a notice everyone must receive (security, legal)."
 msgstr "Desactiveu-ho només per a un avís que tothom ha de rebre (seguretat, avisos legals)."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:524
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:526
 msgid "Turn off SES tenant isolation to use your own tenant, or clear this field."
 msgstr "Desactiveu l'aïllament de tenant SES per utilitzar el vostre propi tenant, o buideu aquest camp."
 
@@ -30954,8 +30980,8 @@ msgstr "Automatització sense títol"
 msgid "Untitled post"
 msgstr "Article sense títol"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:491
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:515
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:493
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:517
 msgid "Up to 64 letters, numbers, hyphens or underscores."
 msgstr "Fins a 64 lletres, xifres, guions o guions baixos."
 
@@ -31252,7 +31278,7 @@ msgstr "Feu servir un nom de domini públic."
 msgid "Use a recovery code instead"
 msgstr "Fes servir un codi de recuperació"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:504
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:506
 msgid "Use a tenant you manage yourself. Requires a configuration set associated with it in AWS."
 msgstr "Utilitzeu un tenant que gestioneu vosaltres mateixos. Requereix un conjunt de configuració associat a AWS."
 
@@ -31357,7 +31383,8 @@ msgstr "Utilitzar aquesta plantilla"
 #~ msgid "Use This Theme"
 #~ msgstr "Utilitzar aquest tema"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:595
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:597
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:244
 #: src/components/settings/SystemSettingsDrawer.tsx:430
 #: src/components/setup/SmtpPanel.tsx:180
 #: src/components/setup/SmtpPanel.tsx:184
@@ -31437,17 +31464,18 @@ msgstr "Usuari creat i sincronitzat des de Supabase"
 msgid "User Metadata Field"
 msgstr "Camp de metadades d'usuari"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:690
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:692
 #: src/components/setup/SmtpPanel.tsx:191
 #: src/components/transactional/ApiCommandDrawer.tsx:146
 msgid "Username"
 msgstr "Nom d'usuari"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:692
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:694
 msgid "Username (optional)"
 msgstr "Nom d'usuari (opcional)"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:614
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:616
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:262
 msgid "Username and password"
 msgstr "Usuari i contrasenya"
 
@@ -31703,7 +31731,7 @@ msgid "Verified the sign-in code of <0>{target}</0>"
 msgstr "Ha verificat el codi d'inici de sessió de <0>{target}</0>"
 
 #: src/components/settings/DomainsSettings.tsx:390
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:544
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:546
 #: src/components/two_factor/TwoFactorChallengeForm.tsx:126
 msgid "Verify"
 msgstr "Verificar"
@@ -32475,11 +32503,11 @@ msgstr "On apareix l'assistent"
 msgid "Where the last tracking consent change came from"
 msgstr "D'on prové l'últim canvi de consentiment de seguiment"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:759
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:761
 msgid "Where your Mailgun account is hosted"
 msgstr "On està allotjat el vostre compte de Mailgun"
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:429
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:431
 msgid "Where your verified identities are"
 msgstr "On són les vostres identitats verificades"
 
@@ -32948,7 +32976,7 @@ msgstr "Anys"
 #: src/components/settings/integrations/EmailProviderCard.tsx:159
 #: src/components/settings/integrations/EmailProviderCard.tsx:175
 #: src/components/settings/integrations/EmailRoles.tsx:34
-#: src/components/settings/integrations/providerDetails.ts:63
+#: src/components/settings/integrations/providerDetails.ts:67
 #: src/components/settings/WebhookDetail.tsx:291
 #: src/components/settings/WebhookDetail.tsx:395
 #: src/components/web_analytics/filters/FilterTable.tsx:322
@@ -33280,7 +33308,7 @@ msgstr "El teu compte té autenticació de doble factor, però has obert aquesta
 msgid "Your administrator requires it, so you can't turn it off."
 msgstr "El teu administrador l'exigeix, així que no la pots desactivar."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:296
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:297
 msgid "Your AWS credentials cannot create SES tenants. Grant ses:CreateTenant and ses:CreateTenantResourceAssociation, then save again."
 msgstr "Les vostres credencials d'AWS no poden crear tenants SES. Concediu ses:CreateTenant i ses:CreateTenantResourceAssociation, i torneu a desar."
 
@@ -33300,7 +33328,7 @@ msgstr "Els vostres canvis encara no s’han desat. Una prova envia la versió d
 msgid "Your changes to this category will be lost."
 msgstr "Es perdran els canvis d’aquesta categoria."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:836
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:838
 msgid "Your changes to this integration will be lost."
 msgstr "Es perdran els teus canvis en aquesta integració."
 
@@ -33380,7 +33408,7 @@ msgstr "La sessió ha caducat. Torneu a iniciar la sessió per crear una clau aq
 msgid "Your site has sent visits before, but nothing since yesterday. Check the tracking script from a computer."
 msgstr "El teu lloc ja ha enviat visites, però res des d'ahir. Comprova l'script de seguiment des d'un ordinador."
 
-#: src/components/settings/integrations/EmailProviderDrawer.tsx:573
+#: src/components/settings/integrations/EmailProviderDrawer.tsx:575
 msgid "Your SMTP server's name"
 msgstr "El nom del vostre servidor SMTP"
 
@@ -33450,4 +33478,3 @@ msgstr "Amplia"
 #: src/components/automations/AutomationFlowEditor.tsx:132
 msgid "Zoom out"
 msgstr "Redueix"
-

@@ -109,6 +109,9 @@ const openEdit = async () => {
   await waitFor(() => expect(document.querySelector('[data-drawer-title]')).not.toBeNull())
 }
 
+// The hint under a stored secret once the mailbox target it was entered for changed.
+const REENTER = 'Enter it again: the mailbox host, port, TLS or account changed.'
+
 // Each test drives the whole drawer, which takes longer than vitest's 5 s default on a busy runner.
 const SLOW = 30_000
 // Antd validates asynchronously: on a busy runner its message can take longer than findBy's 1 s.
@@ -269,14 +272,14 @@ describe('SMTP bounce processing', () => {
       await screen.findByLabelText('Mailbox password')
 
       type('Mailbox username', 'other@acme.com')
-      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      expect(await screen.findByText(REENTER)).toBeInTheDocument()
       expect(screen.getByLabelText('Mailbox password')).toHaveAttribute('placeholder', 'Mailbox password')
       type('Mailbox username', 'bounce@acme.com')
       expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
 
       type('IMAP host', 'imap.elsewhere.com')
       // The field follows the form's watched values, which settle after the change event.
-      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      expect(await screen.findByText(REENTER)).toBeInTheDocument()
       save()
       expect(await screen.findByText('Please enter mailbox password', {}, LATE)).toBeInTheDocument()
       expect(posted('/api/workspaces.updateIntegration')).toHaveLength(0)
@@ -287,6 +290,39 @@ describe('SMTP bounce processing', () => {
       const smtp = posted('/api/workspaces.updateIntegration')[0].provider.smtp
       expect(smtp).toMatchObject({ bounce_mailbox_host: 'imap.elsewhere.com', bounce_mailbox_password: 'imap-pass-2' })
       expect(smtp.encrypted_bounce_mailbox_password).toBeUndefined()
+    },
+    SLOW
+  )
+
+  it(
+    'asks for the password again when the mailbox port or TLS changes',
+    async () => {
+      const onTLS = { ...storedMailbox, bounce_mailbox_port: 993, bounce_mailbox_tls: true }
+      renderPage([smtpIntegration(onTLS, { 'smtp.bounce_mailbox_password': 'pW9x' })])
+      await openEdit()
+      expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
+
+      // TLS off: the stored password would cross the network in clear.
+      fireEvent.click(screen.getByRole('switch', { name: 'IMAP encryption' }))
+      expect(await screen.findByText(REENTER)).toBeInTheDocument()
+      expect(screen.getByLabelText('Mailbox password')).toHaveAttribute('placeholder', 'Mailbox password')
+      fireEvent.click(screen.getByRole('switch', { name: 'IMAP encryption' }))
+      expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
+
+      type('IMAP port', '995')
+      expect(await screen.findByText(REENTER)).toBeInTheDocument()
+      save()
+      expect(await screen.findByText('Please enter mailbox password', {}, LATE)).toBeInTheDocument()
+      expect(posted('/api/workspaces.updateIntegration')).toHaveLength(0)
+
+      type('Mailbox password', 'imap-pass-2')
+      save()
+      await waitFor(() => expect(posted('/api/workspaces.updateIntegration')).toHaveLength(1))
+      expect(posted('/api/workspaces.updateIntegration')[0].provider.smtp).toMatchObject({
+        bounce_mailbox_port: 995,
+        bounce_mailbox_tls: true,
+        bounce_mailbox_password: 'imap-pass-2'
+      })
     },
     SLOW
   )
@@ -309,7 +345,7 @@ describe('SMTP bounce processing', () => {
       expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
 
       type('IMAP client ID', 'client-2')
-      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      expect(await screen.findByText(REENTER)).toBeInTheDocument()
       save()
       expect(await screen.findByText('Please enter IMAP client secret', {}, LATE)).toBeInTheDocument()
       expect(posted('/api/workspaces.updateIntegration')).toHaveLength(0)
@@ -322,7 +358,7 @@ describe('SMTP bounce processing', () => {
     async () => {
       vi.mocked(api.post).mockImplementation((async (path: string) => {
         if (path === '/api/workspaces.updateIntegration') {
-          throw new Error('enter the bounce mailbox password again: the mailbox host or account changed')
+          throw new Error('enter the bounce mailbox password again: the mailbox host, port, TLS or account changed')
         }
         return {}
       }) as typeof api.post)
@@ -331,7 +367,11 @@ describe('SMTP bounce processing', () => {
       await screen.findByLabelText('Mailbox password')
       save()
       expect(
-        await screen.findByText('enter the bounce mailbox password again: the mailbox host or account changed', {}, LATE)
+        await screen.findByText(
+          'enter the bounce mailbox password again: the mailbox host, port, TLS or account changed',
+          {},
+          LATE
+        )
       ).toBeInTheDocument()
     },
     SLOW

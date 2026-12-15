@@ -16,9 +16,11 @@ import { useSecretPlaceholder } from './secrets'
 
 // The secrets of the bounce mailbox are never sent back, not even their ciphertext: antd submits
 // only the fields a Form.Item registers, and none holds one. A secret left blank on an edit keeps
-// the stored one, which the server puts back itself, and only for the mailbox host and account it
-// was entered for (internal/service/bounce_mailbox_secrets.go). When those change, the secret
-// must be entered again: its field turns required here, and the server refuses the save otherwise.
+// the stored one, which the server puts back itself, and only for the mailbox target it was
+// entered for: host, port, TLS and username (internal/service/bounce_mailbox_secrets.go). When
+// one of those changes, the secret must be entered again: its field turns required here, and the
+// server refuses the save otherwise. TLS counts: switched off, the password crosses the network
+// in clear.
 
 export interface SMTPBouncePanelProps {
   /** The integration being edited; none while adding one. */
@@ -40,6 +42,8 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
   // A mailbox is read when it has a host (SMTPSettings.HasBounceMailbox): the rest of its settings
   // are asked for, and sent, only then.
   const host = Form.useWatch(['smtp', 'bounce_mailbox_host'])
+  const port = Form.useWatch(['smtp', 'bounce_mailbox_port'])
+  const tls = Form.useWatch(['smtp', 'bounce_mailbox_tls'])
   const authType = Form.useWatch(['smtp', 'bounce_mailbox_auth_type']) || 'basic'
   const oauth2Provider = Form.useWatch(['smtp', 'bounce_mailbox_oauth2_provider'])
   const username = Form.useWatch(['smtp', 'bounce_mailbox_username'])
@@ -47,10 +51,19 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
   const clientId = Form.useWatch(['smtp', 'bounce_mailbox_oauth2_client_id'])
   const hasMailbox = typeof host === 'string' && host.trim() !== ''
 
-  // The mailbox a stored secret was entered for, as the server compares it: the host and the
-  // username, and for OAuth2 also the provider, tenant and client ID.
+  // The mailbox target a stored secret was entered for, as the server compares it: the host,
+  // port, TLS and username, and for OAuth2 also the provider, tenant and client ID. A port is
+  // compared as the server stores it: 993 when none is given.
   const differs = (value: unknown, storedValue?: string) => (value ?? '') !== (storedValue ?? '')
-  const accountChanged = differs(host, stored?.bounce_mailbox_host) || differs(username, stored?.bounce_mailbox_username)
+  const portOf = (value: unknown) => {
+    const number = Number(value)
+    return Number.isInteger(number) && number > 0 && number <= 65535 ? number : 993
+  }
+  const accountChanged =
+    differs(host, stored?.bounce_mailbox_host) ||
+    portOf(port) !== portOf(stored?.bounce_mailbox_port) ||
+    Boolean(tls) !== Boolean(stored?.bounce_mailbox_tls) ||
+    differs(username, stored?.bounce_mailbox_username)
   const oauth2AppChanged =
     accountChanged ||
     differs(oauth2Provider, stored?.bounce_mailbox_oauth2_provider) ||
@@ -99,7 +112,7 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
             keeps
               ? t`Blank keeps the current one.`
               : editing && options.stored
-                ? t`Enter it again: the mailbox host or account changed.`
+                ? t`Enter it again: the mailbox host, port, TLS or account changed.`
                 : undefined
           }
           messageVariables={{ label: labelInSentence(label, i18n.locale) }}
