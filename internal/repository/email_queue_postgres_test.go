@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"testing"
 	"time"
 
@@ -176,80 +177,228 @@ func TestEmailQueueRepository_Enqueue(t *testing.T) {
 	})
 }
 
-func TestEmailQueueRepository_FetchPending(t *testing.T) {
+// emailQueueRowColumns are the columns scanEmailQueueEntry reads, in order.
+var emailQueueRowColumns = []string{
+	"id", "status", "priority", "source_type", "source_id", "integration_id", "provider_kind",
+	"contact_email", "message_id", "template_id", "payload", "attempts", "max_attempts",
+	"last_error", "next_retry_at", "created_at", "updated_at", "processed_at",
+}
+
+func TestEmailQueueRepository_FetchPendingForIntegration(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("returns pending entries ordered by priority", func(t *testing.T) {
+	t.Run("returns the integration's due entries in query order", func(t *testing.T) {
 		db, mock, cleanup := testutil.SetupMockDB(t)
 		defer cleanup()
 
 		repo := NewEmailQueueRepositoryWithDB(db)
 
 		now := time.Now().UTC()
-		payload := domain.EmailQueuePayload{FromAddress: "sender@example.com"}
-		payloadJSON, _ := json.Marshal(payload)
+		payloadJSON, _ := json.Marshal(domain.EmailQueuePayload{FromAddress: "sender@example.com"})
 
-		rows := sqlmock.NewRows([]string{
-			"id", "status", "priority", "source_type", "source_id", "integration_id", "provider_kind",
-			"contact_email", "message_id", "template_id", "payload", "attempts", "max_attempts",
-			"last_error", "next_retry_at", "created_at", "updated_at", "processed_at",
-		}).AddRow(
+		rows := sqlmock.NewRows(emailQueueRowColumns).AddRow(
 			"entry-1", "pending", 1, "broadcast", "bcast-1", "integ-1", "smtp",
 			"user@example.com", "msg-1", "tpl-1", payloadJSON, 0, 3,
 			nil, nil, now, now, nil,
 		).AddRow(
-			"entry-2", "pending", 5, "automation", "auto-1", "integ-2", "ses",
-			"user2@example.com", "msg-2", "tpl-2", payloadJSON, 0, 3,
-			nil, nil, now, now, nil,
+			"entry-2", "failed", 5, "automation", "auto-1", "integ-1", "smtp",
+			"user2@example.com", "msg-2", "tpl-2", payloadJSON, 1, 3,
+			"timeout", now, now, now, nil,
 		)
 
-		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE`).
-			WithArgs(10).
+		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE id IN`).
+			WithArgs("integ-1", 10).
 			WillReturnRows(rows)
 
-		entries, err := repo.FetchPending(ctx, "workspace-123", 10)
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
 		require.NoError(t, err)
-		assert.Len(t, entries, 2)
+		require.Len(t, entries, 2)
 		assert.Equal(t, "entry-1", entries[0].ID)
-		assert.Equal(t, 1, entries[0].Priority)
+		assert.Equal(t, "entry-2", entries[1].ID)
+		require.NotNil(t, entries[1].LastError)
+		assert.Equal(t, "timeout", *entries[1].LastError)
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("returns empty slice when no pending entries", func(t *testing.T) {
+	t.Run("filters and limits each eligibility branch on the integration, then orders and locks", func(t *testing.T) {
 		db, mock, cleanup := testutil.SetupMockDB(t)
 		defer cleanup()
 
 		repo := NewEmailQueueRepositoryWithDB(db)
 
-		rows := sqlmock.NewRows([]string{
-			"id", "status", "priority", "source_type", "source_id", "integration_id", "provider_kind",
-			"contact_email", "message_id", "template_id", "payload", "attempts", "max_attempts",
-			"last_error", "next_retry_at", "created_at", "updated_at", "processed_at",
-		})
+		// One ORDER BY ... LIMIT per branch is what lets each branch walk its own
+		// index; ORed together the three made PostgreSQL sort the whole backlog. The
+		// outer WHERE repeats the conditions, which PostgreSQL rechecks against a row
+		// another instance changed while the statement ran.
+		mock.ExpectQuery(`(?s)WHERE id IN \(`+
+			`\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id = \$1\) AND \(status = 'pending' AND attempts < max_attempts AND \(next_retry_at IS NULL OR next_retry_at <= NOW\(\)\)\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*UNION ALL\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id = \$1\) AND \(status = 'failed' AND attempts < max_attempts AND next_retry_at <= NOW\(\)\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*UNION ALL\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id = \$1\) AND \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*\)\s*AND \(integration_id = \$1\) AND \(`+
+			`\(status = 'pending' AND attempts < max_attempts AND \(next_retry_at IS NULL OR next_retry_at <= NOW\(\)\)\)`+
+			`\s+OR \(status = 'failed' AND attempts < max_attempts AND next_retry_at <= NOW\(\)\)`+
+			`\s+OR \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)\)`+
+			`\s*ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\s+FOR UPDATE SKIP LOCKED`).
+			WithArgs("integ-1", 120).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns))
 
-		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE`).
-			WithArgs(10).
-			WillReturnRows(rows)
-
-		entries, err := repo.FetchPending(ctx, "workspace-123", 10)
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 120)
 		require.NoError(t, err)
 		assert.Empty(t, entries)
+		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("handles database error", func(t *testing.T) {
+	t.Run("includes entries stuck in processing", func(t *testing.T) {
 		db, mock, cleanup := testutil.SetupMockDB(t)
 		defer cleanup()
 
 		repo := NewEmailQueueRepositoryWithDB(db)
 
-		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE`).
-			WithArgs(10).
+		stuckTime := time.Now().UTC().Add(-3 * time.Minute)
+		payloadJSON, _ := json.Marshal(domain.EmailQueuePayload{FromAddress: "sender@example.com"})
+
+		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE id IN`).
+			WithArgs("integ-1", 10).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns).AddRow(
+				"stuck-entry", "processing", 1, "broadcast", "bcast-1", "integ-1", "smtp",
+				"user@example.com", "msg-1", "tpl-1", payloadJSON, 1, 3,
+				"previous error", nil, stuckTime, stuckTime, nil,
+			))
+
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, domain.EmailQueueStatusProcessing, entries[0].Status)
+	})
+
+	t.Run("wraps a query error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE id IN`).
+			WithArgs("integ-1", 10).
 			WillReturnError(errors.New("database error"))
 
-		entries, err := repo.FetchPending(ctx, "workspace-123", 10)
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
 		assert.Error(t, err)
 		assert.Nil(t, entries)
 		assert.Contains(t, err.Error(), "failed to query pending emails")
+	})
+
+	t.Run("wraps a scan error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		now := time.Now().UTC()
+		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE id IN`).
+			WithArgs("integ-1", 10).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns).AddRow(
+				"entry-1", "pending", 1, "broadcast", "bcast-1", "integ-1", "smtp",
+				"user@example.com", "msg-1", "tpl-1", []byte("not json"), 0, 3,
+				nil, nil, now, now, nil,
+			))
+
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
+		assert.Error(t, err)
+		assert.Nil(t, entries)
+		assert.Contains(t, err.Error(), "failed to unmarshal payload")
+	})
+
+	t.Run("wraps an iteration error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		now := time.Now().UTC()
+		payloadJSON, _ := json.Marshal(domain.EmailQueuePayload{})
+		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE id IN`).
+			WithArgs("integ-1", 10).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns).AddRow(
+				"entry-1", "pending", 1, "broadcast", "bcast-1", "integ-1", "smtp",
+				"user@example.com", "msg-1", "tpl-1", payloadJSON, 0, 3,
+				nil, nil, now, now, nil,
+			).RowError(0, errors.New("connection reset")))
+
+		entries, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
+		assert.Error(t, err)
+		assert.Nil(t, entries)
+		assert.Contains(t, err.Error(), "error iterating rows")
+	})
+}
+
+func TestEmailQueueRepository_FetchPendingOrphans(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("excludes the listed integrations, sent as one array", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		now := time.Now().UTC()
+		payloadJSON, _ := json.Marshal(domain.EmailQueuePayload{})
+
+		// The same branches as a lane's fetch: ORed in one WHERE, a large backlog of a
+		// deleted integration made PostgreSQL sort all of it on every pass.
+		mock.ExpectQuery(`(?s)FROM email_queue\s+WHERE id IN \(`+
+			`\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id <> ALL\(\$1\)\) AND \(status = 'pending' AND attempts < max_attempts AND \(next_retry_at IS NULL OR next_retry_at <= NOW\(\)\)\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*UNION ALL\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id <> ALL\(\$1\)\) AND \(status = 'failed' AND attempts < max_attempts AND next_retry_at <= NOW\(\)\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*UNION ALL\s*\(SELECT id FROM email_queue\s+WHERE \(integration_id <> ALL\(\$1\)\) AND \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)\s+ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\)`+
+			`\s*\)\s*AND \(integration_id <> ALL\(\$1\)\) AND \(`+
+			`\(status = 'pending' AND attempts < max_attempts AND \(next_retry_at IS NULL OR next_retry_at <= NOW\(\)\)\)`+
+			`\s+OR \(status = 'failed' AND attempts < max_attempts AND next_retry_at <= NOW\(\)\)`+
+			`\s+OR \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)\)`+
+			`\s*ORDER BY priority ASC, created_at ASC\s+LIMIT \$2\s+FOR UPDATE SKIP LOCKED`).
+			WithArgs(`{"integ-1","integ-2"}`, 50).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns).AddRow(
+				"orphan-1", "pending", 5, "broadcast", "bcast-1", "deleted-integ", "ses",
+				"user@example.com", "msg-1", "tpl-1", payloadJSON, 0, 3,
+				nil, nil, now, now, nil,
+			))
+
+		entries, err := repo.FetchPendingOrphans(ctx, "workspace-123", []string{"integ-1", "integ-2"}, 50)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "deleted-integ", entries[0].IntegrationID)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("sends no integration as an empty array, not NULL, so every due row matches", func(t *testing.T) {
+		// pq.Array(nil) is NULL, and integration_id <> ALL(NULL) matches nothing:
+		// a workspace whose email integrations were all deleted would keep its
+		// rows forever.
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`WHERE \(integration_id <> ALL\(\$1\)\)`).
+			WithArgs(`{}`, 50).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns))
+
+		_, err := repo.FetchPendingOrphans(ctx, "workspace-123", nil, 50)
+		require.NoError(t, err)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("wraps a query error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`WHERE \(integration_id <> ALL\(\$1\)\)`).
+			WillReturnError(errors.New("database error"))
+
+		entries, err := repo.FetchPendingOrphans(ctx, "workspace-123", []string{"integ-1"}, 50)
+		assert.Error(t, err)
+		assert.Nil(t, entries)
+		assert.Contains(t, err.Error(), "failed to query orphaned emails")
 	})
 }
 
@@ -283,7 +432,7 @@ func TestEmailQueueRepository_MarkAsProcessing(t *testing.T) {
 
 		err := repo.MarkAsProcessing(ctx, "workspace-123", "nonexistent")
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "email not found or already processing")
+		assert.Contains(t, err.Error(), "email not found, already processing, or not due")
 	})
 
 	t.Run("handles database error", func(t *testing.T) {
@@ -382,6 +531,53 @@ func TestEmailQueueRepository_MarkAsFailed(t *testing.T) {
 		err := repo.MarkAsFailed(ctx, "workspace-123", "entry-123", "error", nil)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to mark email as failed")
+	})
+}
+
+func TestEmailQueueRepository_ReleaseThrottled(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("puts a processing row back to pending and gives back its attempt", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(regexp.QuoteMeta(releaseThrottledSQL)).
+			WithArgs("entry-123", "SES error: Throttling: Maximum sending rate exceeded.").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		err := repo.ReleaseThrottled(ctx, "workspace-123", "entry-123", "SES error: Throttling: Maximum sending rate exceeded.")
+		assert.NoError(t, err)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a row no longer processing is left alone without an error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(regexp.QuoteMeta(releaseThrottledSQL)).
+			WithArgs("entry-123", "throttled").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		assert.NoError(t, repo.ReleaseThrottled(ctx, "workspace-123", "entry-123", "throttled"))
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("handles database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(regexp.QuoteMeta(releaseThrottledSQL)).
+			WillReturnError(errors.New("database error"))
+
+		err := repo.ReleaseThrottled(ctx, "workspace-123", "entry-123", "throttled")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to release throttled email")
 	})
 }
 
@@ -588,45 +784,6 @@ func TestEmailQueueRepository_EnqueueTx(t *testing.T) {
 	})
 }
 
-func TestEmailQueueRepository_FetchPending_StuckProcessing(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("includes stuck processing entries older than 2 minutes", func(t *testing.T) {
-		db, mock, cleanup := testutil.SetupMockDB(t)
-		defer cleanup()
-
-		repo := NewEmailQueueRepositoryWithDB(db)
-
-		now := time.Now().UTC()
-		stuckTime := now.Add(-3 * time.Minute) // 3 minutes ago = stuck
-		payload := domain.EmailQueuePayload{FromAddress: "sender@example.com"}
-		payloadJSON, _ := json.Marshal(payload)
-
-		// Return a stuck processing entry
-		rows := sqlmock.NewRows([]string{
-			"id", "status", "priority", "source_type", "source_id", "integration_id", "provider_kind",
-			"contact_email", "message_id", "template_id", "payload", "attempts", "max_attempts",
-			"last_error", "next_retry_at", "created_at", "updated_at", "processed_at",
-		}).AddRow(
-			"stuck-entry", "processing", 1, "broadcast", "bcast-1", "integ-1", "smtp",
-			"user@example.com", "msg-1", "tpl-1", payloadJSON, 1, 3,
-			"previous error", nil, stuckTime, stuckTime, nil,
-		)
-
-		// The query should include the stuck processing condition
-		mock.ExpectQuery(`SELECT .+ FROM email_queue WHERE .+ OR \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)`).
-			WithArgs(10).
-			WillReturnRows(rows)
-
-		entries, err := repo.FetchPending(ctx, "workspace-123", 10)
-		require.NoError(t, err)
-		assert.Len(t, entries, 1)
-		assert.Equal(t, "stuck-entry", entries[0].ID)
-		assert.Equal(t, domain.EmailQueueStatusProcessing, entries[0].Status)
-		assert.NoError(t, mock.ExpectationsWereMet())
-	})
-}
-
 func TestEmailQueueRepository_MarkAsProcessing_StuckRecovery(t *testing.T) {
 	ctx := context.Background()
 
@@ -636,8 +793,12 @@ func TestEmailQueueRepository_MarkAsProcessing_StuckRecovery(t *testing.T) {
 
 		repo := NewEmailQueueRepositoryWithDB(db)
 
-		// The query should include the stuck processing condition in WHERE clause
-		mock.ExpectExec(`UPDATE email_queue SET status = 'processing'.+ WHERE id = \$1 AND \( status IN \('pending', 'failed'\) OR \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\) \)`).
+		// The claim takes a row only while the fetch would return it: due pending or
+		// failed rows, and processing rows stuck for over two minutes.
+		mock.ExpectExec(`UPDATE email_queue SET status = 'processing'.+ WHERE id = \$1 AND \(` +
+			`\(status = 'pending' AND attempts < max_attempts AND \(next_retry_at IS NULL OR next_retry_at <= NOW\(\)\)\)` +
+			` OR \(status = 'failed' AND attempts < max_attempts AND next_retry_at <= NOW\(\)\)` +
+			` OR \(status = 'processing' AND updated_at < NOW\(\) - INTERVAL '2 minutes'\)\)`).
 			WithArgs("stuck-entry").
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
@@ -659,7 +820,7 @@ func TestEmailQueueRepository_MarkAsProcessing_StuckRecovery(t *testing.T) {
 
 		err := repo.MarkAsProcessing(ctx, "workspace-123", "recent-processing-entry")
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "not found or already processing")
+		assert.Contains(t, err.Error(), "not found, already processing, or not due")
 	})
 }
 
@@ -846,5 +1007,323 @@ func TestEmailQueueRepository_DeleteBySourceTx(t *testing.T) {
 		n, err := repo.DeleteBySourceTx(ctx, tx, domain.EmailQueueSourceBroadcast, "broadcast-1")
 		require.NoError(t, err)
 		assert.Equal(t, int64(6), n)
+	})
+}
+
+func TestEmailQueueRepository_DeleteForEmail(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deletes every queued email for the address, whatever its status", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		// Deliberately unfiltered by status, unlike DeleteBySource. A 'processing'
+		// row left behind is reclaimed by the worker's stuck-entry clause after
+		// two minutes and sent to the address we were asked to erase.
+		mock.ExpectExec(`DELETE FROM email_queue\s+WHERE contact_email = \$1`).
+			WithArgs("deleted@example.com").
+			WillReturnResult(sqlmock.NewResult(0, 3))
+
+		n, err := repo.DeleteForEmail(ctx, "workspace-123", "deleted@example.com")
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), n)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("reports zero when the contact had nothing queued", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(`DELETE FROM email_queue`).
+			WithArgs("nobody@example.com").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		n, err := repo.DeleteForEmail(ctx, "workspace-123", "nobody@example.com")
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), n)
+	})
+
+	t.Run("wraps database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(`DELETE FROM email_queue`).
+			WillReturnError(errors.New("db down"))
+
+		_, err := repo.DeleteForEmail(ctx, "workspace-123", "deleted@example.com")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to delete queue entries for contact")
+	})
+}
+
+// TestEmailQueueRepository_GetSourceCounts pins the split that the completion badge
+// rests on. What matters and cannot rot silently is the boundary inside 'failed':
+// a row with attempts left is still coming back on its own, a row without is inert
+// until something revives it deliberately, and only the second kind means a campaign
+// gave up on someone. sqlmock does not execute the SQL, so the arithmetic is proved
+// by the integration test; this pins the shape and the scan order.
+func TestEmailQueueRepository_GetSourceCounts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("splits failed rows on the attempt budget", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`next_retry_at IS NOT NULL.*next_retry_at IS NULL`).
+			WithArgs(domain.EmailQueueSourceBroadcast, "bcast-123").
+			WillReturnRows(sqlmock.NewRows([]string{
+				"pending", "processing", "paused", "failed_retrying", "failed_terminal",
+			}).AddRow(5, 1, 0, 2, 23))
+
+		counts, err := repo.GetSourceCounts(ctx, "workspace-123", domain.EmailQueueSourceBroadcast, "bcast-123")
+		require.NoError(t, err)
+		assert.Equal(t, int64(5), counts.Pending)
+		assert.Equal(t, int64(1), counts.Processing)
+		assert.Equal(t, int64(0), counts.Paused)
+		assert.Equal(t, int64(2), counts.FailedRetrying)
+		assert.Equal(t, int64(23), counts.FailedTerminal)
+		assert.Equal(t, int64(8), counts.InFlight(), "a row still retrying has not been given up on")
+	})
+
+	t.Run("a source with no rows is finished, not unknown", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`FROM email_queue`).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"pending", "processing", "paused", "failed_retrying", "failed_terminal",
+			}).AddRow(0, 0, 0, 0, 0))
+
+		counts, err := repo.GetSourceCounts(ctx, "workspace-123", domain.EmailQueueSourceBroadcast, "bcast-123")
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), counts.InFlight())
+		assert.Equal(t, int64(0), counts.FailedTerminal)
+	})
+
+	t.Run("handles database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`FROM email_queue`).WillReturnError(errors.New("database error"))
+
+		counts, err := repo.GetSourceCounts(ctx, "workspace-123", domain.EmailQueueSourceBroadcast, "bcast-123")
+		assert.Error(t, err)
+		assert.Nil(t, counts)
+	})
+}
+
+func TestEmailQueueRepository_GetSourceCountsTx(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("counts within the caller's transaction", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+
+		mock.ExpectQuery(`next_retry_at IS NOT NULL.*next_retry_at IS NULL`).
+			WithArgs(domain.EmailQueueSourceBroadcast, "bcast-123").
+			WillReturnRows(sqlmock.NewRows([]string{
+				"pending", "processing", "paused", "failed_retrying", "failed_terminal",
+			}).AddRow(5, 1, 4, 2, 23))
+
+		counts, err := repo.GetSourceCountsTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123")
+		require.NoError(t, err)
+		assert.Equal(t, domain.EmailQueueSourceCounts{Pending: 5, Processing: 1, Paused: 4, FailedRetrying: 2, FailedTerminal: 23}, *counts)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("handles database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+
+		mock.ExpectQuery(`FROM email_queue`).WillReturnError(errors.New("database error"))
+
+		counts, err := repo.GetSourceCountsTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123")
+		assert.ErrorContains(t, err, "failed to get source counts")
+		assert.Nil(t, counts)
+	})
+}
+
+// TestEmailQueueRepository_TerminalRowsSurvive covers the rows that used to be deleted
+// the moment their attempts ran out, taking the recipient's only trace with them.
+// Keeping them is what makes a retry possible, but it also arms a trap: pausing a
+// broadcast sweeps 'pending' and 'failed' without looking at attempts, and the pending
+// branch of the worker's fetch had no attempt guard at all. Both were harmless while a
+// terminal row was deleted. Without the guards below, pausing and resuming a broadcast
+// would quietly revive every abandoned recipient, and the count behind
+// "Completed — N failed" would fall to zero on its own.
+func TestEmailQueueRepository_TerminalRowsSurvive(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MarkAsPermanentlyFailed leaves nothing that would fetch it again", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		// next_retry_at must be cleared, or the row keeps a date that reads as due.
+		// processed_at records when it was given up on, which is what the retention
+		// sweep filters on.
+		mock.ExpectExec(`UPDATE email_queue.*next_retry_at = NULL.*processed_at = NOW\(\)`).
+			WithArgs("entry-1", "message rejected with code 452: quota exceeded").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		err := repo.MarkAsPermanentlyFailed(ctx, "workspace-123", "entry-1",
+			"message rejected with code 452: quota exceeded")
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("PauseBySource leaves a terminal row alone", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(`UPDATE email_queue.*NOT .status = 'failed' AND next_retry_at IS NULL.`).
+			WithArgs(domain.EmailQueueSourceBroadcast, "bcast-123").
+			WillReturnResult(sqlmock.NewResult(0, 7))
+
+		paused, err := repo.PauseBySource(ctx, "workspace-123", domain.EmailQueueSourceBroadcast, "bcast-123")
+		require.NoError(t, err)
+		assert.Equal(t, int64(7), paused)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("both fetches guard the pending branch on attempts too", func(t *testing.T) {
+		// The backstop. A terminal row should never reach 'pending', but if anything
+		// ever puts it there — a resume, a hand-written UPDATE — the worker must not
+		// pick it up and send to someone the campaign already reported as failed.
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectQuery(`status = 'pending' AND attempts < max_attempts`).
+			WithArgs("integ-1", 10).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns))
+		mock.ExpectQuery(`status = 'pending' AND attempts < max_attempts`).
+			WithArgs(`{"integ-1"}`, 10).
+			WillReturnRows(sqlmock.NewRows(emailQueueRowColumns))
+
+		_, err := repo.FetchPendingForIntegration(ctx, "workspace-123", "integ-1", 10)
+		require.NoError(t, err)
+		_, err = repo.FetchPendingOrphans(ctx, "workspace-123", []string{"integ-1"}, 10)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ResetTerminallyFailedBySourceTx revives only what was given up on, in the caller's transaction", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+
+		// A row still retrying is on its way back by itself; requeueing it would
+		// reset an attempt counter mid-flight.
+		mock.ExpectExec(`UPDATE email_queue.*attempts = 0.*integration_id = .3.*next_retry_at IS NULL`).
+			WithArgs(domain.EmailQueueSourceBroadcast, "bcast-123", "integration-1").
+			WillReturnResult(sqlmock.NewResult(0, 23))
+		mock.ExpectCommit()
+
+		requeued, err := repo.ResetTerminallyFailedBySourceTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123", "integration-1")
+		require.NoError(t, err)
+		assert.Equal(t, int64(23), requeued)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ResetTerminallyFailedBySourceTx wraps a database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		mock.ExpectExec(`UPDATE email_queue`).WillReturnError(errors.New("database error"))
+
+		_, err = repo.ResetTerminallyFailedBySourceTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123", "integration-1")
+		assert.EqualError(t, err, "failed to requeue terminally failed entries: database error")
+	})
+
+	t.Run("DeleteTerminallyFailedBySourceTx deletes only what was given up on, in the caller's transaction", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+
+		mock.ExpectExec(`DELETE FROM email_queue\s+WHERE source_type = \$1 AND source_id = \$2\s+AND status = 'failed' AND next_retry_at IS NULL\s*$`).
+			WithArgs(domain.EmailQueueSourceBroadcast, "bcast-123").
+			WillReturnResult(sqlmock.NewResult(0, 3))
+		mock.ExpectCommit()
+
+		deleted, err := repo.DeleteTerminallyFailedBySourceTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123")
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), deleted)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("DeleteTerminallyFailedBySourceTx wraps a database error", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectBegin()
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		mock.ExpectExec(`DELETE FROM email_queue`).WillReturnError(errors.New("database error"))
+
+		_, err = repo.DeleteTerminallyFailedBySourceTx(ctx, tx, domain.EmailQueueSourceBroadcast, "bcast-123")
+		assert.EqualError(t, err, "failed to delete terminally failed entries by source: database error")
+	})
+
+	t.Run("DeleteTerminallyFailedOlderThan spares recent and non-terminal rows", func(t *testing.T) {
+		db, mock, cleanup := testutil.SetupMockDB(t)
+		defer cleanup()
+
+		repo := NewEmailQueueRepositoryWithDB(db)
+
+		mock.ExpectExec(`DELETE FROM email_queue.*next_retry_at IS NULL.*processed_at <`).
+			WillReturnResult(sqlmock.NewResult(0, 4))
+
+		deleted, err := repo.DeleteTerminallyFailedOlderThan(ctx, "workspace-123", 7)
+		require.NoError(t, err)
+		assert.Equal(t, int64(4), deleted)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

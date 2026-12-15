@@ -40,6 +40,14 @@ func (h *CustomEventHandler) RegisterRoutes(mux *http.ServeMux) {
 // POST /api/customEvents.upsert - creates or updates a custom event
 // Supports goal tracking (goal_name, goal_type, goal_value) and soft-delete (deleted_at)
 func (h *CustomEventHandler) UpsertCustomEvent(w http.ResponseWriter, r *http.Request) {
+	// POST only, like every other write in this package. Without it this handler decodes
+	// its body whatever the verb, so GET performs the upsert — including the soft-delete
+	// path. Nothing upstream stops that: the mux matches on path alone.
+	if r.Method != http.MethodPost {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	var req domain.UpsertCustomEventRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to decode request")
@@ -50,8 +58,7 @@ func (h *CustomEventHandler) UpsertCustomEvent(w http.ResponseWriter, r *http.Re
 	event, err := h.service.UpsertEvent(r.Context(), &req)
 	if err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to upsert custom event")
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		if _, ok := err.(domain.ValidationError); ok {
@@ -70,6 +77,12 @@ func (h *CustomEventHandler) UpsertCustomEvent(w http.ResponseWriter, r *http.Re
 
 // POST /api/customEvents.import
 func (h *CustomEventHandler) ImportCustomEvents(w http.ResponseWriter, r *http.Request) {
+	// POST only. See UpsertCustomEvent — this one bulk-imports.
+	if r.Method != http.MethodPost {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	var req domain.ImportCustomEventsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to decode request")
@@ -80,8 +93,7 @@ func (h *CustomEventHandler) ImportCustomEvents(w http.ResponseWriter, r *http.R
 	eventIDs, err := h.service.ImportEvents(r.Context(), &req)
 	if err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to import custom events")
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		if _, ok := err.(domain.ValidationError); ok {
@@ -113,8 +125,7 @@ func (h *CustomEventHandler) GetCustomEvent(w http.ResponseWriter, r *http.Reque
 	event, err := h.service.GetEvent(r.Context(), workspaceID, eventName, externalID)
 	if err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to get custom event")
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		WriteJSONError(w, "Custom event not found", http.StatusNotFound)
@@ -172,8 +183,7 @@ func (h *CustomEventHandler) ListCustomEvents(w http.ResponseWriter, r *http.Req
 	events, err := h.service.ListEvents(r.Context(), req)
 	if err != nil {
 		h.logger.WithField("error", err.Error()).Error("Failed to list custom events")
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		if _, ok := err.(domain.ValidationError); ok {

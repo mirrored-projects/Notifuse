@@ -1,3 +1,4 @@
+import type { MessageData } from './messages_history'
 import { api } from './client'
 
 // Entity data types for each entity type
@@ -26,12 +27,17 @@ export interface MessageHistoryEntityData {
   delivered_at?: string
   opened_at?: string
   clicked_at?: string
-  message_data?: Record<string, unknown>
+  /** The stored envelope: the template data under `data`. */
+  message_data?: MessageData
+  /** What sent the message: at most one is set. */
+  broadcast_id?: string | null
+  automation_id?: string | null
+  transactional_notification_id?: string | null
 }
 
 export interface InboundWebhookEventEntityData {
   id: string
-  type: string // delivered, bounce, complaint, opened, clicked, auth_email, before_user_created
+  type: string // delivered, bounce, complaint, unsubscribe, opened, clicked, auth_email, before_user_created
   source: string // ses, postmark, mailgun, sparkpost, mailjet, smtp, supabase
   message_id?: string | null
   timestamp: string
@@ -82,11 +88,24 @@ export type EntityData =
   | CustomEventEntityData
   | AutomationEventEntityData
 
+/** The entity types timeline.list filters on. */
+export type TimelineEntityType =
+  | 'contact'
+  | 'contact_list'
+  | 'contact_segment'
+  | 'message_history'
+  | 'custom_event'
+  | 'inbound_webhook_event'
+  | 'webhook_event'
+  | 'automation'
+  | 'web_session'
+  | 'web_page'
+
 export interface ContactTimelineEntry {
   id: string
   email: string
   operation: 'insert' | 'update' | 'delete'
-  entity_type: 'contact' | 'contact_list' | 'message_history' | 'inbound_webhook_event' | 'contact_segment' | 'custom_event' | 'automation'
+  entity_type: 'contact' | 'contact_list' | 'message_history' | 'inbound_webhook_event' | 'contact_segment' | 'custom_event' | 'automation' | 'web_session' | 'web_page'
   kind: string // Semantic event names (e.g., 'contact.created', 'list.subscribed', 'segment.joined', 'orders/fulfilled')
   changes: Record<string, unknown>
   entity_id?: string // NULL for contact, list_id for contact_list, message_id for message_history and inbound_webhook_event, segment_id for contact_segment, external_id for custom_event
@@ -100,6 +119,8 @@ export interface TimelineListRequest {
   email: string
   limit?: number // Default 50, max 100
   cursor?: string
+  // Only these entity types; the server also drops the ones the member may not read.
+  entity_types?: TimelineEntityType[]
 }
 
 export interface TimelineListResponse {
@@ -124,6 +145,9 @@ export const contactTimelineApi = {
     }
     if (params.cursor) {
       searchParams.append('cursor', params.cursor)
+    }
+    if (params.entity_types && params.entity_types.length > 0) {
+      searchParams.append('entity_types', params.entity_types.join(','))
     }
 
     return api.get<TimelineListResponse>(`/api/timeline.list?${searchParams.toString()}`)

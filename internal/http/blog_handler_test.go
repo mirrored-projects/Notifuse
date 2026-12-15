@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -513,22 +514,33 @@ func TestBlogHandler_HandleListPosts(t *testing.T) {
 		mockService.EXPECT().
 			ListPosts(gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, params *domain.ListBlogPostsRequest) (*domain.BlogPostListResponse, error) {
-				assert.Equal(t, "cat-1", params.CategoryID)
+				assert.Equal(t, "6f1c1d1e-2a3b-4c5d-8e9f-0a1b2c3d4e5f", params.CategoryID, "the UUID in its canonical form")
 				assert.Equal(t, domain.BlogPostStatusPublished, params.Status)
 				assert.Equal(t, 10, params.Limit)
-				assert.Equal(t, 20, params.Offset)
+				assert.Equal(t, 3, params.Page)
 				return &domain.BlogPostListResponse{
 					Posts:      posts,
 					TotalCount: 0,
 				}, nil
 			})
 
-		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id="+workspaceID+"&category_id=cat-1&status=published&limit=10&offset=20", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id="+workspaceID+"&category_id={6F1C1D1E-2A3B-4C5D-8E9F-0A1B2C3D4E5F}&status=published&limit=10&page=3", nil)
 		w := httptest.NewRecorder()
 
 		handler.HandleListPosts(w, req)
 
 		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("a category_id that is not a UUID answers 400", func(t *testing.T) {
+		// No ListPosts call: the strict mock refuses it.
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id=ws-123&category_id=news", nil)
+		w := httptest.NewRecorder()
+
+		handler.HandleListPosts(w, req)
+
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "category_id must be a UUID")
 	})
 
 	t.Run("Missing workspace_id", func(t *testing.T) {
@@ -549,13 +561,58 @@ func TestBlogHandler_HandleListPosts(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 	})
 
-	t.Run("Invalid offset parameter", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id=ws-123&offset=invalid", nil)
+	t.Run("Invalid page parameter", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id=ws-123&page=invalid", nil)
 		w := httptest.NewRecorder()
 
 		handler.HandleListPosts(w, req)
 
 		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "page must be a valid integer")
+	})
+
+	// The service runs ListBlogPostsRequest.Validate, which derives Offset from Page. The
+	// handler used to read `offset` into a field Validate then overwrote, so every offset
+	// returned the first page while a handler-level assertion on params.Offset kept passing.
+	// Running Validate here pins what the repository actually receives.
+	t.Run("Page reaches the repository as an offset", func(t *testing.T) {
+		handler, mockService, _, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+
+		mockService.EXPECT().
+			ListPosts(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, params *domain.ListBlogPostsRequest) (*domain.BlogPostListResponse, error) {
+				require.NoError(t, params.Validate())
+				assert.Equal(t, 20, params.Offset)
+				return &domain.BlogPostListResponse{Posts: []*domain.BlogPost{}}, nil
+			})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id=ws-123&limit=10&page=3", nil)
+		w := httptest.NewRecorder()
+
+		handler.HandleListPosts(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("Offset parameter is not read", func(t *testing.T) {
+		handler, mockService, _, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+
+		mockService.EXPECT().
+			ListPosts(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, params *domain.ListBlogPostsRequest) (*domain.BlogPostListResponse, error) {
+				assert.Equal(t, 0, params.Page)
+				assert.Equal(t, 0, params.Offset)
+				return &domain.BlogPostListResponse{Posts: []*domain.BlogPost{}}, nil
+			})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.list?workspace_id=ws-123&offset=20", nil)
+		w := httptest.NewRecorder()
+
+		handler.HandleListPosts(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
 	})
 
 	t.Run("Service error", func(t *testing.T) {
@@ -1167,6 +1224,136 @@ func TestBlogHandler_HandleUnpublishPost(t *testing.T) {
 	})
 }
 
+// A permission denial must reach the client as a 403 naming the resource, on reads and
+// writes alike. The blog handlers used to answer it with their generic failure — a 500
+// "Failed to list posts" on reads, which hid the cause from an API key missing blog:read.
+func TestBlogHandler_PermissionErrors(t *testing.T) {
+	readErr := domain.NewPermissionError(domain.PermissionResourceBlog, domain.PermissionTypeRead,
+		"Insufficient permissions: read access to blog required")
+	writeErr := domain.NewPermissionError(domain.PermissionResourceBlog, domain.PermissionTypeWrite,
+		"Insufficient permissions: write access to blog required")
+
+	testCases := []struct {
+		name    string
+		method  string
+		target  string
+		body    string
+		expect  func(m *mocks.MockBlogService)
+		handler func(h *http_handler.BlogHandler) http.HandlerFunc
+		wantErr *domain.PermissionError
+	}{
+		{
+			name: "blogCategories.list", method: http.MethodGet, target: "/api/blogCategories.list?workspace_id=ws-123",
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().ListCategories(gomock.Any()).Return(nil, readErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleListCategories },
+			wantErr: readErr,
+		},
+		{
+			name: "blogCategories.get", method: http.MethodGet, target: "/api/blogCategories.get?workspace_id=ws-123&id=cat-1",
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().GetCategory(gomock.Any(), "cat-1").Return(nil, readErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleGetCategory },
+			wantErr: readErr,
+		},
+		{
+			name: "blogCategories.create", method: http.MethodPost, target: "/api/blogCategories.create?workspace_id=ws-123", body: `{"name":"News","slug":"news"}`,
+			expect: func(m *mocks.MockBlogService) {
+				m.EXPECT().CreateCategory(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+			},
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleCreateCategory },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogCategories.update", method: http.MethodPost, target: "/api/blogCategories.update?workspace_id=ws-123", body: `{"id":"cat-1","name":"News","slug":"news"}`,
+			expect: func(m *mocks.MockBlogService) {
+				m.EXPECT().UpdateCategory(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+			},
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleUpdateCategory },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogCategories.delete", method: http.MethodPost, target: "/api/blogCategories.delete?workspace_id=ws-123", body: `{"id":"cat-1"}`,
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().DeleteCategory(gomock.Any(), gomock.Any()).Return(writeErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleDeleteCategory },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogPosts.list", method: http.MethodGet, target: "/api/blogPosts.list?workspace_id=ws-123",
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().ListPosts(gomock.Any(), gomock.Any()).Return(nil, readErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleListPosts },
+			wantErr: readErr,
+		},
+		{
+			name: "blogPosts.counts", method: http.MethodGet, target: "/api/blogPosts.counts?workspace_id=ws-123",
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().CountPosts(gomock.Any(), "", "").Return(nil, readErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleCountPosts },
+			wantErr: readErr,
+		},
+		{
+			name: "blogPosts.get", method: http.MethodGet, target: "/api/blogPosts.get?workspace_id=ws-123&id=post-1",
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().GetPost(gomock.Any(), "post-1").Return(nil, readErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleGetPost },
+			wantErr: readErr,
+		},
+		{
+			name: "blogPosts.create", method: http.MethodPost, target: "/api/blogPosts.create?workspace_id=ws-123", body: `{"category_id":"cat-1","slug":"hello","title":"Hello","template_id":"tpl-1"}`,
+			expect: func(m *mocks.MockBlogService) {
+				m.EXPECT().CreatePost(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+			},
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleCreatePost },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogPosts.update", method: http.MethodPost, target: "/api/blogPosts.update?workspace_id=ws-123", body: `{"id":"post-1","category_id":"cat-1","slug":"hello","title":"Hello","template_id":"tpl-1"}`,
+			expect: func(m *mocks.MockBlogService) {
+				m.EXPECT().UpdatePost(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+			},
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleUpdatePost },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogPosts.delete", method: http.MethodPost, target: "/api/blogPosts.delete?workspace_id=ws-123", body: `{"id":"post-1"}`,
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().DeletePost(gomock.Any(), gomock.Any()).Return(writeErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleDeletePost },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogPosts.publish", method: http.MethodPost, target: "/api/blogPosts.publish?workspace_id=ws-123", body: `{"id":"post-1"}`,
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().PublishPost(gomock.Any(), gomock.Any()).Return(writeErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandlePublishPost },
+			wantErr: writeErr,
+		},
+		{
+			name: "blogPosts.unpublish", method: http.MethodPost, target: "/api/blogPosts.unpublish?workspace_id=ws-123", body: `{"id":"post-1"}`,
+			expect:  func(m *mocks.MockBlogService) { m.EXPECT().UnpublishPost(gomock.Any(), gomock.Any()).Return(writeErr) },
+			handler: func(h *http_handler.BlogHandler) http.HandlerFunc { return h.HandleUnpublishPost },
+			wantErr: writeErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, mockService, mockLogger, ctrl := setupBlogHandler(t)
+			defer ctrl.Finish()
+
+			mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+			mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+			tc.expect(mockService)
+
+			req := httptest.NewRequest(tc.method, tc.target, bytes.NewBufferString(tc.body))
+			w := httptest.NewRecorder()
+
+			tc.handler(handler)(w, req)
+
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			var body map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, tc.wantErr.Message, body["error"])
+			assert.Equal(t, string(domain.PermissionResourceBlog), body["resource"])
+			assert.Equal(t, string(tc.wantErr.Permission), body["permission"])
+		})
+	}
+}
+
 func TestBlogHandler_RegisterRoutes(t *testing.T) {
 	// Test BlogHandler.RegisterRoutes - this was at 0% coverage
 	handler, _, _, ctrl := setupBlogHandler(t)
@@ -1180,4 +1367,99 @@ func TestBlogHandler_RegisterRoutes(t *testing.T) {
 	// However, since routes require auth, we'll just verify RegisterRoutes doesn't panic
 	// and that the mux is not nil after registration
 	assert.NotNil(t, mux, "mux should not be nil after RegisterRoutes")
+}
+
+// Posts answer by type: a post that is not there 404, a publish or an unpublish its state
+// refuses 409 with the state, a slug already taken 409. They answered 400 with the error's
+// text, and a get of an unknown post 500.
+func TestBlogHandler_TypedPostErrors(t *testing.T) {
+	post := func(handler *http_handler.BlogHandler, serve func(*http_handler.BlogHandler, http.ResponseWriter, *http.Request), path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path+"?workspace_id=ws-123", bytes.NewReader([]byte(body)))
+		w := httptest.NewRecorder()
+		serve(handler, w, req)
+		return w
+	}
+	quietLogger := func(logger *pkgmocks.MockLogger) {
+		logger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(logger).AnyTimes()
+		logger.EXPECT().Error(gomock.Any()).AnyTimes()
+	}
+
+	t.Run("publish of a published post answers 409", func(t *testing.T) {
+		handler, service, logger, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		quietLogger(logger)
+		service.EXPECT().PublishPost(gomock.Any(), gomock.Any()).
+			Return(fmt.Errorf("failed to publish post: %w", domain.NewInvalidStateError("blog_post", "post-1", "publish", "published")))
+
+		w := post(handler, (*http_handler.BlogHandler).HandlePublishPost, "/api/blogPosts.publish", `{"id":"post-1"}`)
+
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.JSONEq(t, `{
+			"error": "cannot publish blog_post post-1: its status is published",
+			"invalid_state": {"entity": "blog_post", "id": "post-1", "action": "publish", "status": "published"}
+		}`, w.Body.String())
+	})
+
+	t.Run("unpublish of a draft answers 409", func(t *testing.T) {
+		handler, service, logger, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		quietLogger(logger)
+		service.EXPECT().UnpublishPost(gomock.Any(), gomock.Any()).
+			Return(domain.NewInvalidStateError("blog_post", "post-1", "unpublish", "draft"))
+
+		w := post(handler, (*http_handler.BlogHandler).HandleUnpublishPost, "/api/blogPosts.unpublish", `{"id":"post-1"}`)
+
+		assert.Equal(t, http.StatusConflict, w.Code)
+	})
+
+	t.Run("delete of an unknown post answers 404", func(t *testing.T) {
+		handler, service, logger, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		quietLogger(logger)
+		service.EXPECT().DeletePost(gomock.Any(), gomock.Any()).
+			Return(fmt.Errorf("post not found: %w", &domain.ErrNotFound{Entity: "blog_post", ID: "post-1"}))
+
+		w := post(handler, (*http_handler.BlogHandler).HandleDeletePost, "/api/blogPosts.delete", `{"id":"post-1"}`)
+
+		assert.Equal(t, http.StatusNotFound, w.Code)
+	})
+
+	t.Run("create with a taken slug answers 409", func(t *testing.T) {
+		handler, service, logger, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		quietLogger(logger)
+		service.EXPECT().CreatePost(gomock.Any(), gomock.Any()).
+			Return(nil, fmt.Errorf("failed to create post: %w", domain.NewAlreadyExistsError("blog_post", "hello", true)))
+
+		w := post(handler, (*http_handler.BlogHandler).HandleCreatePost, "/api/blogPosts.create", `{"category_id":"cat-1","slug":"hello","title":"Hello"}`)
+
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.JSONEq(t, `{
+			"error": "blog_post hello already exists and was deleted: its identifier cannot be reused",
+			"already_exists": {"entity": "blog_post", "id": "hello", "deleted": true}
+		}`, w.Body.String())
+	})
+
+	t.Run("get of an unknown post answers 404", func(t *testing.T) {
+		handler, service, _, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		service.EXPECT().GetPost(gomock.Any(), "post-1").Return(nil, &domain.ErrNotFound{Entity: "blog_post", ID: "post-1"})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/blogPosts.get?workspace_id=ws-123&id=post-1", nil)
+		w := httptest.NewRecorder()
+		handler.HandleGetPost(w, req)
+
+		assert.Equal(t, http.StatusNotFound, w.Code)
+	})
+
+	t.Run("any other failure keeps its 400", func(t *testing.T) {
+		handler, service, logger, ctrl := setupBlogHandler(t)
+		defer ctrl.Finish()
+		quietLogger(logger)
+		service.EXPECT().PublishPost(gomock.Any(), gomock.Any()).Return(errors.New("cannot publish post"))
+
+		w := post(handler, (*http_handler.BlogHandler).HandlePublishPost, "/api/blogPosts.publish", `{"id":"post-1"}`)
+
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
 }

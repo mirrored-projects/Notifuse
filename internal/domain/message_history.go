@@ -6,11 +6,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
-
-	"github.com/asaskevich/govalidator"
 )
 
 //go:generate mockgen -destination mocks/mock_message_history_service.go -package mocks github.com/Notifuse/notifuse/internal/domain MessageHistoryService
@@ -74,6 +74,10 @@ func (co *ChannelOptions) Scan(value interface{}) error {
 	return json.Unmarshal(cloned, co)
 }
 
+// MessageMetadataRenderedLanguage is the MessageData.Metadata key holding the template
+// translation a broadcast or automation email was rendered in, "" for the base content.
+const MessageMetadataRenderedLanguage = "rendered_language"
+
 // MessageData represents the JSON data used to compile a template
 type MessageData struct {
 	// Custom fields used in template compilation
@@ -101,6 +105,21 @@ func (d *MessageData) Scan(value interface{}) error {
 	cloned := bytes.Clone(b)
 	return json.Unmarshal(cloned, &d)
 }
+
+// ErrExternalIDTaken is what MessageHistoryRepository.Create returns when another message
+// already holds the external_id of the one it was given: the unique index on external_id
+// refused the row. The message it names was not written.
+type ErrExternalIDTaken struct {
+	ExternalID string
+}
+
+func (e *ErrExternalIDTaken) Error() string {
+	return fmt.Sprintf("external_id %q is already held by another message", e.ExternalID)
+}
+
+// ErrMessageHistoryNotFound is what MessageHistoryRepository.GetByExternalID wraps when no
+// message holds the external_id it was given.
+var ErrMessageHistoryNotFound = errors.New("message history not found")
 
 // MessageHistory represents a record of a message sent to a contact
 type MessageHistory struct {
@@ -130,6 +149,12 @@ type MessageHistory struct {
 	ComplainedAt   *time.Time `json:"complained_at,omitempty"`
 	UnsubscribedAt *time.Time `json:"unsubscribed_at,omitempty"`
 
+	// OpensTracked and ClicksTracked say whether the email carried the open
+	// pixel and the click redirect. nil on a message sent before they existed,
+	// which counts as tracked.
+	OpensTracked  *bool `json:"opens_tracked,omitempty"`
+	ClicksTracked *bool `json:"clicks_tracked,omitempty"`
+
 	// System timestamps
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -144,6 +169,11 @@ type MessageHistoryStatusSum struct {
 	TotalOpened       int `json:"total_opened"`
 	TotalClicked      int `json:"total_clicked"`
 	TotalUnsubscribed int `json:"total_unsubscribed"`
+
+	// Sends (not failed) whose email was tracked for opens or clicks: the
+	// denominators of the open and click rates.
+	TotalOpensTracked  int `json:"total_opens_tracked"`
+	TotalClicksTracked int `json:"total_clicks_tracked"`
 }
 
 // LinkClickStats aggregates clicks for a single destination URL within a broadcast
@@ -155,20 +185,16 @@ type LinkClickStats struct {
 
 // MessageHistoryRepository defines methods for message history persistence
 type MessageHistoryRepository interface {
-	// Create adds a new message history record
+	// Create adds a new message history record. When another message already holds its
+	// external_id it writes nothing and returns *ErrExternalIDTaken.
 	Create(ctx context.Context, workspaceID string, secretKey string, message *MessageHistory) error
 
 	// Upsert creates or updates a message history record (for retry handling)
 	// On conflict, updates failed_at, status_info, and updated_at fields
 	Upsert(ctx context.Context, workspaceID string, secretKey string, message *MessageHistory) error
 
-	// Update updates an existing message history record
-	Update(ctx context.Context, workspaceID string, message *MessageHistory) error
-
-	// Get retrieves a message history by ID
-	Get(ctx context.Context, workspaceID string, secretKey string, id string) (*MessageHistory, error)
-
-	// GetByExternalID retrieves a message history by external ID for idempotency checks
+	// GetByExternalID retrieves a message history by external ID for idempotency checks. When
+	// no message holds externalID it returns an error wrapping ErrMessageHistoryNotFound.
 	GetByExternalID(ctx context.Context, workspaceID string, secretKey string, externalID string) (*MessageHistory, error)
 
 	// GetBySMTPMessageID looks up a send by its recipient-visible RFC Message-ID
@@ -176,26 +202,25 @@ type MessageHistoryRepository interface {
 	// is no match. Only id, contact_email and automation_id are populated.
 	GetBySMTPMessageID(ctx context.Context, workspaceID string, smtpMessageID string) (*MessageHistory, error)
 
-	// GetByContact retrieves message history for a specific contact
-	GetByContact(ctx context.Context, workspaceID string, secretKey string, contactEmail string, limit, offset int) ([]*MessageHistory, int, error)
-
-	// GetByBroadcast retrieves message history for a specific broadcast
-	GetByBroadcast(ctx context.Context, workspaceID string, secretKey string, broadcastID string, limit, offset int) ([]*MessageHistory, int, error)
-
 	// ListMessages retrieves message history with cursor-based pagination and filtering
 	ListMessages(ctx context.Context, workspaceID string, secretKey string, params MessageListParams) ([]*MessageHistory, string, error)
 
-	// SetStatusesIfNotSet updates multiple message statuses in a batch if they haven't been set before
+	// CountMessages counts the messages matching the filter, in total and by status
+	CountMessages(ctx context.Context, workspaceID string, filter MessageFilter) (*MessageCounts, error)
+
+	// SetStatusesIfNotSet updates multiple message statuses in a batch if they haven't been set before.
+	// An unsubscribe is not recorded on a message whose address an erasure redacted.
 	SetStatusesIfNotSet(ctx context.Context, workspaceID string, updates []MessageEventUpdate) error
 
 	// SetClicked sets the clicked_at timestamp and ensures opened_at is also set.
 	// When clickedURL is non-empty, the per-URL click counters in clicked_links are updated too.
-	SetClicked(ctx context.Context, workspaceID, id string, timestamp time.Time, clickedURL string) error
+	SetClicked(ctx context.Context, workspaceID, id string, timestamp time.Time, clickedURL string, verified bool) error
 
 	// SetOpened sets the opened_at timestamp if not already set
 	SetOpened(ctx context.Context, workspaceID, id string, timestamp time.Time) error
 
 	// GetBroadcastStats retrieves statistics for a broadcast
+	// (message history only; the queue is not this repository's concern)
 	GetBroadcastStats(ctx context.Context, workspaceID, broadcastID string) (*MessageHistoryStatusSum, error)
 
 	// GetBroadcastVariationStats retrieves statistics for a specific variation of a broadcast
@@ -206,8 +231,49 @@ type MessageHistoryRepository interface {
 	// (i.e. that A/B variation) are counted; empty templateID covers the whole broadcast.
 	GetBroadcastLinkStats(ctx context.Context, workspaceID, broadcastID, templateID string) ([]LinkClickStats, error)
 
+	// WasSentForList reports whether message messageID was sent to email for listID: by
+	// the list stored on the message, or, for an older automation message stored without
+	// one, by the automation's current list
+	WasSentForList(ctx context.Context, workspaceID, messageID, email, listID string) (bool, error)
+
+	// HasRecentForTemplate reports whether an email built from templateID was sent to email
+	// at or after since, counting only sends that did not fail: a failed send must not hold
+	// back the next attempt. The double opt-in confirmation reads it to space its resends.
+	HasRecentForTemplate(ctx context.Context, workspaceID, email, templateID string, since time.Time) (bool, error)
+
+	// GetRecipientAndList returns who message id was sent to and the list it was sent for,
+	// read as WasSentForList reads it, so the automation's current list for an older
+	// automation message stored without one (nil for a transactional email). Only id,
+	// contact_email and list_id are populated. Returns (nil, nil) when there is no such
+	// message.
+	GetRecipientAndList(ctx context.Context, workspaceID, id string) (*MessageHistory, error)
+
+	// GetForWebVersion returns what the web version of message id is rendered from: id,
+	// broadcast_id, automation_id, template_id, template_version and message_data,
+	// decrypted with secretKey. An erased message comes back with empty data. Returns
+	// (nil, nil) when there is no such message.
+	GetForWebVersion(ctx context.Context, workspaceID, secretKey, id string) (*MessageHistory, error)
+
+	// GetRecipients returns, for each of ids that names a message, the address it was sent
+	// to. Ids that name no message are absent from the map, as are the messages whose
+	// address an erasure redacted: they name no one.
+	GetRecipients(ctx context.Context, workspaceID string, ids []string) (map[string]string, error)
+
 	// DeleteForEmail deletes all message history records for a specific email
 	DeleteForEmail(ctx context.Context, workspaceID, email string) error
+}
+
+// BroadcastDeliveryStats pairs what message history knows about a broadcast with
+// what its queue is still holding. The two answer different questions and only
+// together say whether a campaign is finished: history records the outcome of each
+// attempt, while the queue is the only thing that knows whether anything is still
+// on its way out, or has been given up on.
+type BroadcastDeliveryStats struct {
+	Stats *MessageHistoryStatusSum `json:"stats"`
+	// Queue is nil when the counts could not be read. The stats still stand on
+	// their own, so a queue that cannot be reached degrades the page rather than
+	// emptying it.
+	Queue *EmailQueueSourceCounts `json:"queue,omitempty"`
 }
 
 // MessageHistoryService defines methods for interacting with message history
@@ -215,8 +281,11 @@ type MessageHistoryService interface {
 	// ListMessages retrieves messages for a workspace with cursor-based pagination and filters
 	ListMessages(ctx context.Context, workspaceID string, params MessageListParams) (*MessageListResult, error)
 
-	// GetBroadcastStats retrieves statistics for a broadcast
-	GetBroadcastStats(ctx context.Context, workspaceID, broadcastID string) (*MessageHistoryStatusSum, error)
+	// CountMessages counts a workspace's messages matching the filter, in total and by status
+	CountMessages(ctx context.Context, workspaceID string, filter MessageFilter) (*MessageCounts, error)
+
+	// GetBroadcastStats retrieves statistics for a broadcast, together with what its queue is still holding
+	GetBroadcastStats(ctx context.Context, workspaceID, broadcastID string) (*BroadcastDeliveryStats, error)
 
 	// GetBroadcastVariationStats retrieves statistics for a specific variation of a broadcast
 	GetBroadcastVariationStats(ctx context.Context, workspaceID, broadcastID, templateID string) (*MessageHistoryStatusSum, error)
@@ -233,6 +302,12 @@ type MessageListParams struct {
 	Cursor string `json:"cursor,omitempty"`
 	Limit  int    `json:"limit,omitempty"`
 
+	// The order of the pages: OrderBy is one of MessageOrderColumns (created_at when
+	// empty), Order is desc (the default) or asc. Validate leaves both as given;
+	// EffectiveOrder resolves them.
+	OrderBy string `json:"order_by,omitempty"`
+	Order   string `json:"order,omitempty"`
+
 	// Filters
 	ID             string `json:"id,omitempty"`              // filter by message ID
 	ExternalID     string `json:"external_id,omitempty"`     // filter by external ID
@@ -240,7 +315,9 @@ type MessageListParams struct {
 	Channel        string `json:"channel,omitempty"`         // email, sms, push, etc.
 	ContactEmail   string `json:"contact_email,omitempty"`   // filter by contact
 	BroadcastID    string `json:"broadcast_id,omitempty"`    // filter by broadcast
+	AutomationID   string `json:"automation_id,omitempty"`   // filter by automation
 	TemplateID     string `json:"template_id,omitempty"`     // filter by template
+	ClickedURL     string `json:"clicked_url,omitempty"`     // filter by a link clicked, exact URL as clicked_links holds it (requires broadcast_id)
 	IsSent         *bool  `json:"is_sent,omitempty"`         // filter messages that are sent
 	IsDelivered    *bool  `json:"is_delivered,omitempty"`    // filter messages that are delivered
 	IsFailed       *bool  `json:"is_failed,omitempty"`       // filter messages that are failed
@@ -249,26 +326,25 @@ type MessageListParams struct {
 	IsBounced      *bool  `json:"is_bounced,omitempty"`      // filter messages that are bounced
 	IsComplained   *bool  `json:"is_complained,omitempty"`   // filter messages that are complained
 	IsUnsubscribed *bool  `json:"is_unsubscribed,omitempty"` // filter messages that are unsubscribed
+
+	TransactionalNotificationID string `json:"transactional_notification_id,omitempty"` // filter by transactional notification
+	Origin                      string `json:"origin,omitempty"`                        // broadcast, automation, transactional or other (MessageOrigins)
+
 	// Time range filters
 	SentAfter     *time.Time `json:"sent_after,omitempty"`
 	SentBefore    *time.Time `json:"sent_before,omitempty"`
 	UpdatedAfter  *time.Time `json:"updated_after,omitempty"`
 	UpdatedBefore *time.Time `json:"updated_before,omitempty"`
+	CreatedAfter  *time.Time `json:"created_after,omitempty"`
+	CreatedBefore *time.Time `json:"created_before,omitempty"`
 }
 
 // FromQuery creates MessageListParams from HTTP query parameters
 func (p *MessageListParams) FromQuery(query url.Values) error {
-	// Parse cursor and basic string filters
 	p.Cursor = query.Get("cursor")
-	p.ID = query.Get("id")
-	p.ExternalID = query.Get("external_id")
-	p.ListID = query.Get("list_id")
-	p.Channel = query.Get("channel")
-	p.ContactEmail = query.Get("contact_email")
-	p.BroadcastID = query.Get("broadcast_id")
-	p.TemplateID = query.Get("template_id")
+	p.OrderBy = query.Get("order_by")
+	p.Order = query.Get("order")
 
-	// Parse limit
 	if limitStr := query.Get("limit"); limitStr != "" {
 		var limit int
 		if err := json.Unmarshal([]byte(limitStr), &limit); err != nil {
@@ -277,86 +353,11 @@ func (p *MessageListParams) FromQuery(query url.Values) error {
 		p.Limit = limit
 	}
 
-	// Parse isSent if provided
-	if isSentStr := query.Get("is_sent"); isSentStr != "" {
-		var isSent bool
-		if err := json.Unmarshal([]byte(isSentStr), &isSent); err != nil {
-			return fmt.Errorf("invalid is_sent value: %s", isSentStr)
-		}
-		p.IsSent = &isSent
-	}
-
-	// Parse isDelivered if provided
-	if isDeliveredStr := query.Get("is_delivered"); isDeliveredStr != "" {
-		var isDelivered bool
-		if err := json.Unmarshal([]byte(isDeliveredStr), &isDelivered); err != nil {
-			return fmt.Errorf("invalid is_delivered value: %s", isDeliveredStr)
-		}
-		p.IsDelivered = &isDelivered
-	}
-	// Parse isFailed if provided
-	if isFailedStr := query.Get("is_failed"); isFailedStr != "" {
-		var isFailed bool
-		if err := json.Unmarshal([]byte(isFailedStr), &isFailed); err != nil {
-			return fmt.Errorf("invalid is_failed value: %s", isFailedStr)
-		}
-		p.IsFailed = &isFailed
-	}
-	// Parse isOpened if provided
-	if isOpenedStr := query.Get("is_opened"); isOpenedStr != "" {
-		var isOpened bool
-		if err := json.Unmarshal([]byte(isOpenedStr), &isOpened); err != nil {
-			return fmt.Errorf("invalid is_opened value: %s", isOpenedStr)
-		}
-		p.IsOpened = &isOpened
-	}
-
-	// Parse isClicked if provided
-	if isClickedStr := query.Get("is_clicked"); isClickedStr != "" {
-		var isClicked bool
-		if err := json.Unmarshal([]byte(isClickedStr), &isClicked); err != nil {
-			return fmt.Errorf("invalid is_clicked value: %s", isClickedStr)
-		}
-		p.IsClicked = &isClicked
-	}
-
-	// Parse isBounced if provided
-	if isBouncedStr := query.Get("is_bounced"); isBouncedStr != "" {
-		var isBounced bool
-		if err := json.Unmarshal([]byte(isBouncedStr), &isBounced); err != nil {
-			return fmt.Errorf("invalid is_bounced value: %s", isBouncedStr)
-		}
-		p.IsBounced = &isBounced
-	}
-	// Parse isComplained if provided
-	if isComplainedStr := query.Get("is_complained"); isComplainedStr != "" {
-		var isComplained bool
-		if err := json.Unmarshal([]byte(isComplainedStr), &isComplained); err != nil {
-			return fmt.Errorf("invalid is_complained value: %s", isComplainedStr)
-		}
-		p.IsComplained = &isComplained
-	}
-	// Parse isUnsubscribed if provided
-	if isUnsubscribedStr := query.Get("is_unsubscribed"); isUnsubscribedStr != "" {
-		var isUnsubscribed bool
-		if err := json.Unmarshal([]byte(isUnsubscribedStr), &isUnsubscribed); err != nil {
-			return fmt.Errorf("invalid is_unsubscribed value: %s", isUnsubscribedStr)
-		}
-		p.IsUnsubscribed = &isUnsubscribed
-	}
-	// Parse time filters if provided
-	if err := parseTimeParam(query, "sent_after", &p.SentAfter); err != nil {
+	var f MessageFilter
+	if err := f.FromQuery(query); err != nil {
 		return err
 	}
-	if err := parseTimeParam(query, "sent_before", &p.SentBefore); err != nil {
-		return err
-	}
-	if err := parseTimeParam(query, "updated_after", &p.UpdatedAfter); err != nil {
-		return err
-	}
-	if err := parseTimeParam(query, "updated_before", &p.UpdatedBefore); err != nil {
-		return err
-	}
+	p.setFilter(f)
 
 	// Validate all parameters
 	return p.Validate()
@@ -386,36 +387,59 @@ func (p *MessageListParams) Validate() error {
 		p.Limit = 20 // Default limit
 	}
 
-	// Validate channel
-	if p.Channel != "" {
-		// Use govalidator to check if channel is valid
-		if !govalidator.IsIn(p.Channel, "email", "sms", "push") {
-			return fmt.Errorf("invalid channel type: %s", p.Channel)
+	if _, _, err := p.EffectiveOrder(); err != nil {
+		return err
+	}
+	// Sorted by a message date other than created_at descending, a page is a sort of
+	// every matching row: no index serves these orders, so an indexed filter must narrow
+	// the rows first.
+	if !p.DefaultOrder() && p.Filter().RequireBound() != nil {
+		return fmt.Errorf("order_by and order need created_after or an indexed filter: id, contact_email, broadcast_id, automation_id, transactional_notification_id or template_id")
+	}
+
+	return p.Filter().Validate()
+}
+
+// ErrInvalidCursor wraps the error of a messages.list cursor the list cannot read, or one
+// written for another order: a mistake of the caller, answered with a 400.
+var ErrInvalidCursor = errors.New("invalid cursor")
+
+// MessageOrderColumns are the values of order_by: the dates of a message.
+var MessageOrderColumns = []string{
+	"created_at", "sent_at", "delivered_at", "opened_at", "clicked_at",
+	"bounced_at", "complained_at", "unsubscribed_at", "failed_at",
+}
+
+// EffectiveOrder resolves OrderBy and Order: the column to sort on, taken from
+// MessageOrderColumns and never from the caller's text, and whether the sort is
+// descending.
+func (p MessageListParams) EffectiveOrder() (column string, desc bool, err error) {
+	name := p.OrderBy
+	if name == "" {
+		name = "created_at"
+	}
+	for _, candidate := range MessageOrderColumns {
+		if candidate == name {
+			column = candidate
 		}
 	}
-
-	// Validate contact email if provided
-	if p.ContactEmail != "" && !govalidator.IsEmail(p.ContactEmail) {
-		return fmt.Errorf("invalid contact email format")
+	if column == "" {
+		return "", false, fmt.Errorf("invalid order_by: must be one of %s", strings.Join(MessageOrderColumns, ", "))
 	}
-
-	// Note: BroadcastID and TemplateID are not validated as UUIDs
-	// They can be any non-empty string format
-
-	// Validate time ranges
-	if p.SentAfter != nil && p.SentBefore != nil {
-		if p.SentAfter.After(*p.SentBefore) {
-			return fmt.Errorf("sent_after must be before sent_before")
-		}
+	switch p.Order {
+	case "", "desc":
+		return column, true, nil
+	case "asc":
+		return column, false, nil
 	}
+	return "", false, fmt.Errorf("invalid order: must be asc or desc")
+}
 
-	if p.UpdatedAfter != nil && p.UpdatedBefore != nil {
-		if p.UpdatedAfter.After(*p.UpdatedBefore) {
-			return fmt.Errorf("updated_after must be before updated_before")
-		}
-	}
-
-	return nil
+// DefaultOrder tells whether the pages come newest first by created_at, the order whose
+// cursor is <created_at>~<id>.
+func (p MessageListParams) DefaultOrder() bool {
+	column, desc, err := p.EffectiveOrder()
+	return err == nil && column == "created_at" && desc
 }
 
 // MessageListResult contains the result of a ListMessages operation

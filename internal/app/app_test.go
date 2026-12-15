@@ -14,14 +14,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Notifuse/notifuse/config"
+	"github.com/Notifuse/notifuse/internal/domain"
+	"github.com/Notifuse/notifuse/internal/http/middleware"
+	"github.com/Notifuse/notifuse/internal/service"
+	"github.com/Notifuse/notifuse/internal/service/queue"
+	pkgCrypto "github.com/Notifuse/notifuse/pkg/crypto"
 	pkgDatabase "github.com/Notifuse/notifuse/pkg/database"
 	"github.com/Notifuse/notifuse/pkg/mailer"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks"
+	"github.com/Notifuse/notifuse/pkg/ratelimiter"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,12 +66,25 @@ func createTestConfig() *config.Config {
 	}
 }
 
+// expectNoInstanceBranding answers the startup read of the stored instance brand with no row,
+// which is a fresh instance. InitServices makes that read, and a database error there stops the
+// start, so every test that runs InitServices against a mock database expects it, before any
+// other expectation since sqlmock matches in order.
+func expectNoInstanceBranding(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT key, value, created_at, updated_at FROM settings WHERE key = $1")).
+		WithArgs(service.InstanceBrandingSettingKey).
+		WillReturnRows(sqlmock.NewRows([]string{"key", "value", "created_at", "updated_at"}))
+}
+
 // setupTestDBMock creates a mock DB for testing
 func setupTestDBMock() (*sql.DB, sqlmock.Sqlmock, error) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// InitServices reads the stored instance brand first; none is stored.
+	expectNoInstanceBranding(mock)
 
 	// Setup necessary mock expectations for common queries
 	mock.ExpectBegin()
@@ -73,6 +94,19 @@ func setupTestDBMock() (*sql.DB, sqlmock.Sqlmock, error) {
 	mock.ExpectClose()
 
 	return db, mock, nil
+}
+
+// The two settings reach the worker, and every other setting keeps the worker's default.
+func TestNewEmailQueueWorkerConfig(t *testing.T) {
+	cfg := createTestConfig()
+	cfg.EmailQueue = config.EmailQueueConfig{Concurrency: 25, SMTPConcurrency: 4}
+
+	got := newEmailQueueWorkerConfig(cfg)
+
+	want := queue.DefaultWorkerConfig()
+	want.SendConcurrency = 25
+	want.SMTPSendConcurrency = 4
+	assert.Equal(t, want, got)
 }
 
 func TestNewApp(t *testing.T) {
@@ -225,6 +259,74 @@ func TestAppShutdown(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestAppShutdown_RunsOnceAndClosesShutdownDoneWhenItEnds(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockDB, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	mock.ExpectClose()
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+	// Run once, however many calls
+	mockLogger.EXPECT().Info("Starting graceful shutdown...").Times(1)
+	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+
+	app := NewApp(&config.Config{}, WithLogger(mockLogger), WithMockDB(mockDB)).(*App)
+	select {
+	case <-app.ShutdownDone():
+		t.Fatal("ShutdownDone closed before any shutdown")
+	default:
+	}
+
+	require.NoError(t, app.Shutdown(context.Background()))
+	select {
+	case <-app.ShutdownDone():
+	default:
+		t.Fatal("ShutdownDone still open once Shutdown returned")
+	}
+
+	// A second call (a signal after a reload) returns the same result without running it again
+	assert.NoError(t, app.Shutdown(context.Background()))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAppShutdown_ALaterCallWaitsForTheShutdownInProgress(t *testing.T) {
+	app := &App{}
+	// The first shutdown is in progress: its Once is taken, its channel still open
+	started := make(chan struct{})
+	release := make(chan struct{})
+	go app.shutdownOnce.Do(func() {
+		close(started)
+		<-release
+		close(app.shutdownDoneChan())
+	})
+	<-started
+
+	second := make(chan error, 1)
+	go func() { second <- app.Shutdown(context.Background()) }()
+	select {
+	case <-second:
+		t.Fatal("a second Shutdown returned while the first was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-second:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second Shutdown kept waiting once the first had ended")
+	}
+}
+
+func TestAppShutdownDone_ExistsOnAnAppLiteral(t *testing.T) {
+	app := &App{}
+	require.NotNil(t, app.ShutdownDone())
+	assert.Equal(t, app.ShutdownDone(), app.ShutdownDone())
+}
+
 // TestAppInitRepositories tests the InitRepositories method
 func TestAppInitRepositories(t *testing.T) {
 	// Create mock DB
@@ -269,6 +371,7 @@ func TestAppInitRepositories(t *testing.T) {
 	assert.NotNil(t, appImpl.taskRepo)
 	assert.NotNil(t, appImpl.transactionalNotificationRepo)
 	assert.NotNil(t, appImpl.messageHistoryRepo)
+	assert.NotNil(t, appImpl.annotationRepo)
 }
 
 // TestAppStart tests the Start method
@@ -531,7 +634,486 @@ func TestAppInitServices(t *testing.T) {
 	assert.NotNil(t, appImpl.taskService, "Task service should be initialized")
 	assert.NotNil(t, appImpl.transactionalNotificationService, "TransactionalNotification service should be initialized")
 	assert.NotNil(t, appImpl.eventBus, "Event bus should be initialized")
+	assert.NotNil(t, appImpl.annotationService, "Annotation service should be initialized")
 	assert.NotNil(t, appImpl.supabaseService, "Supabase service should be initialized")
+	assert.NotNil(t, appImpl.oauthRepo, "OAuth repository should be initialized")
+	assert.NotNil(t, appImpl.oauthService, "OAuth service should be initialized")
+	require.NotNil(t, appImpl.oauthWorker, "OAuth worker should be initialized")
+	// It reads API_ENDPOINT from the config at each call.
+	assert.Equal(t, "API_ENDPOINT is not an http(s) URL", appImpl.oauthService.Unavailable())
+	cfg.APIEndpoint = "http://notifuse.example.com"
+	assert.Equal(t, "API_ENDPOINT is not https", appImpl.oauthService.Unavailable())
+	cfg.APIEndpoint = "https://notifuse.example.com"
+	assert.Equal(t, "", appImpl.oauthService.Unavailable())
+}
+
+// TestAppInitServicesSubscribesAnnotationServiceToEventBus pins the annotation
+// service's event-bus subscription. Nothing else in the system notices its
+// absence: the broadcast orchestrator would keep publishing sending-started into
+// a bus with no handler and no broadcast would ever be annotated.
+//
+// The probe publishes an incomplete payload on purpose — the handler logs and
+// returns before touching any repository, so the log line is the observable proof
+// that a handler ran at all.
+func TestAppInitServicesSubscribesAnnotationServiceToEventBus(t *testing.T) {
+	mockDB, _, err := setupTestDBMock()
+	require.NoError(t, err)
+	defer func() { _ = mockDB.Close() }()
+
+	cfg := createTestConfig()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	handled := make(chan struct{})
+
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+	// Declared before the catch-all below: gomock matches expectations in
+	// declaration order, so a leading Error(gomock.Any()).AnyTimes() would absorb
+	// this one and the test would never see the handler run.
+	mockLogger.EXPECT().
+		Error("Cannot annotate broadcast send: incomplete event payload").
+		Do(func(string) { close(handled) }).
+		Times(1)
+	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Fatal(gomock.Any()).AnyTimes()
+
+	app := NewApp(cfg, WithLogger(mockLogger), WithMockDB(mockDB))
+
+	err = pkgDatabase.InitializeConnectionManager(cfg, mockDB)
+	require.NoError(t, err)
+	defer pkgDatabase.ResetConnectionManager()
+
+	require.NoError(t, app.InitRepositories())
+	require.NoError(t, app.InitServices())
+
+	appImpl, ok := app.(*App)
+	require.True(t, ok, "app should be *App")
+
+	appImpl.eventBus.Publish(context.Background(), domain.EventPayload{
+		Type: domain.EventBroadcastSendingStarted,
+	})
+
+	// A plain Publish dispatches handlers into detached goroutines, so wait rather
+	// than read straight after.
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("annotation service is not subscribed to broadcast.sending_started")
+	}
+}
+
+// TestAppInitSecretKey covers the startup pass over the stored data: only a SECRET_KEY
+// that lists keys triggers it, and a value none of them opens stops the start.
+func TestAppInitSecretKey(t *testing.T) {
+	const current = "current-key-giving-32-bytes-of-material"
+	const previous = "previous-key-giving-32-bytes-of-material"
+
+	newApp := func(t *testing.T, security config.SecurityConfig) (*App, sqlmock.Sqlmock) {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		ctrl := gomock.NewController(t)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+
+		cfg := createTestConfig()
+		cfg.Security = security
+		appImpl, ok := NewApp(cfg, WithLogger(mockLogger), WithMockDB(db)).(*App)
+		require.True(t, ok)
+		return appImpl, mock
+	}
+
+	const workspaceKeys = `SELECT id, settings->>'encrypted_secret_key' FROM workspaces`
+	workspaceKey := func(t *testing.T, key string) *sqlmock.Rows {
+		t.Helper()
+		value, err := pkgCrypto.EncryptString("workspace-key", key)
+		require.NoError(t, err)
+		return sqlmock.NewRows([]string{"id", "key"}).AddRow("ws-1", value)
+	}
+
+	t.Run("a single key starts when it opens a stored workspace key", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, current))
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	const encryptedSettings = `SELECT key, value FROM settings WHERE key LIKE 'encrypted`
+	setting := func(t *testing.T, name, key string) *sqlmock.Rows {
+		t.Helper()
+		value, err := pkgCrypto.EncryptString("setting-value", key)
+		require.NoError(t, err)
+		return sqlmock.NewRows([]string{"key", "value"}).AddRow(name, value)
+	}
+
+	const userTOTPs = `SELECT user_id, secret_encrypted FROM user_totp`
+	userTOTP := func(t *testing.T, key string) *sqlmock.Rows {
+		t.Helper()
+		const userID = "6f1c2a7e-0b5d-4c1e-9a3f-2d8e7b6c5a41"
+		aad, err := domain.TOTPAAD(userID)
+		require.NoError(t, err)
+		value, err := pkgCrypto.EncryptStringAAD("JBSWY3DPEHPK3PXP", key, aad)
+		require.NoError(t, err)
+		return sqlmock.NewRows([]string{"user_id", "secret_encrypted"}).AddRow(userID, value)
+	}
+
+	t.Run("a single key starts when nothing is stored", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+		mock.ExpectQuery(encryptedSettings).WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+		mock.ExpectQuery(userTOTPs).WillReturnRows(sqlmock.NewRows([]string{"user_id", "secret_encrypted"}))
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// With no workspace and no encrypted setting, the authenticator secrets are the data
+	// under the key: a key that opens none of them would lock every enrolled person out.
+	t.Run("with nothing else stored, a single key that opens no authenticator secret stops the start", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+		mock.ExpectQuery(encryptedSettings).WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+		mock.ExpectQuery(userTOTPs).WillReturnRows(userTOTP(t, previous))
+		// The other forms of the key are tried too.
+		for range 2 {
+			mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+			mock.ExpectQuery(encryptedSettings).WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+			mock.ExpectQuery(userTOTPs).WillReturnRows(userTOTP(t, previous))
+		}
+
+		err := app.InitSecretKey()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_KEY does not open the authenticator secret stored in the database")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("with nothing else stored, a single key that opens an authenticator secret starts", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+		mock.ExpectQuery(encryptedSettings).WillReturnRows(sqlmock.NewRows([]string{"key", "value"}))
+		mock.ExpectQuery(userTOTPs).WillReturnRows(userTOTP(t, current))
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("with no workspace, a single key starts when it opens an encrypted setting", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+		mock.ExpectQuery(encryptedSettings).WillReturnRows(setting(t, "encrypted_smtp_password", current))
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// The settings are then the only data under the key: the wizard's SMTP credentials
+	// would be dropped and system emails fail.
+	t.Run("with no workspace, a single key that opens no encrypted setting stops the start, naming them", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+		mock.ExpectQuery(encryptedSettings).WillReturnRows(setting(t, "encrypted_smtp_password", previous))
+		// The same key in quotes is tried too.
+		for range 2 {
+			mock.ExpectQuery(workspaceKeys).WillReturnRows(sqlmock.NewRows([]string{"id", "key"}))
+			mock.ExpectQuery(encryptedSettings).WillReturnRows(setting(t, "encrypted_smtp_password", previous))
+		}
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_KEY opens none of the system settings stored in the database (encrypted_smtp_password)")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// Every workspace load would fail: a new key set alone, or the last step of a
+	// replacement written in another form than the first key of the list.
+	t.Run("a single key that opens no workspace key stops the start", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current, KeyVariable: "PASETO_PRIVATE_KEY"})
+		for range 3 { // the key, then in double and single quotes
+			mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, previous))
+		}
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "PASETO_PRIVATE_KEY does not open the workspace stored in the database")
+		assert.NotContains(t, err.Error(), "former compose.yaml default",
+			"the former compose.yaml set SECRET_KEY, never PASETO_PRIVATE_KEY")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a single key that opens none of several workspace keys names how many", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		twoKeys := func() *sqlmock.Rows {
+			first, err := pkgCrypto.EncryptString("workspace-key", previous)
+			require.NoError(t, err)
+			return sqlmock.NewRows([]string{"id", "key"}).AddRow("ws-1", first).AddRow("ws-2", first)
+		}
+		for range 3 { // the key, then in double and single quotes
+			mock.ExpectQuery(workspaceKeys).WillReturnRows(twoKeys())
+		}
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "SECRET_KEY opens none of the 2 workspaces stored in the database")
+		assert.Contains(t, err.Error(), "An installation that never set SECRET_KEY ran on the former compose.yaml default")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// The workspaces open, but settings saved under another key are skipped when the
+	// settings load: the operator learns which, as with a list.
+	t.Run("a single key names the system settings no key opened when the configuration loaded", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		ctrl := gomock.NewController(t)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().WithField("settings", []string{"encrypted_smtp_password"}).Return(mockLogger)
+		mockLogger.EXPECT().Warn(gomock.Any()).Do(func(message string) {
+			assert.Contains(t, message, "no key in SECRET_KEY opens them")
+		})
+		cfg := createTestConfig()
+		cfg.Security = config.SecurityConfig{SecretKey: current}
+		cfg.UnopenedSettings = []string{"encrypted_smtp_password"}
+		app, ok := NewApp(cfg, WithLogger(mockLogger), WithMockDB(db)).(*App)
+		require.True(t, ok)
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, current))
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a single key in quotes that opens nothing says to remove them when that helps", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: `"` + current + "\"\n"})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, current))
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, current))
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remove them")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// docker --env-file kept the quotes of SECRET_KEY="..." before 42.0, so the data is
+	// under the quoted key; compose or -e now pass it without them.
+	t.Run("a single key that opens nothing says so when the data is under it in quotes", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, `'`+current+`'`))
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, `'`+current+`'`))
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, `'`+current+`'`))
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "in quotes")
+		assert.Contains(t, err.Error(), "SECRET_KEY=<key>,<key>")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// A failed probe is not a key that does not open: the start stops on the failure
+	// rather than on a remedy that may be the wrong one.
+	t.Run("a failure while trying the key in quotes stops the start as one", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, previous))
+		mock.ExpectQuery(workspaceKeys).WillReturnError(assert.AnError)
+
+		err := app.InitSecretKey()
+
+		require.ErrorIs(t, err, assert.AnError)
+		assert.NotContains(t, err.Error(), "former compose.yaml default")
+		assert.NoError(t, mock.ExpectationsWereMet(), "no form is tried after a failure")
+	})
+
+	t.Run("a failure to read the workspace keys stops the start", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current})
+		mock.ExpectQuery(workspaceKeys).WillReturnError(assert.AnError)
+
+		require.ErrorIs(t, app.InitSecretKey(), assert.AnError)
+	})
+
+	t.Run("a list re-encrypts the stored data under its first key", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{
+			SecretKey:          current,
+			PreviousSecretKeys: []string{previous},
+			SecretKeyIsList:    true,
+		})
+		old, err := pkgCrypto.EncryptString("smtp-pass", previous)
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM workspaces`).WillReturnRows(sqlmock.NewRows([]string{"id", "settings", "integrations"}))
+		mock.ExpectQuery(`FROM settings`).WillReturnRows(
+			sqlmock.NewRows([]string{"key", "value"}).AddRow("encrypted_smtp_password", old))
+		mock.ExpectExec(`UPDATE settings`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`FROM user_totp`).WillReturnRows(sqlmock.NewRows([]string{"user_id", "secret_encrypted", "pending_secret_encrypted"}))
+		mock.ExpectCommit()
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// Loading the settings skips them, so the start goes on, but the operator learns
+	// which ones no listed key opens.
+	t.Run("a list names the settings no listed key opens", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		ctrl := gomock.NewController(t)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+		mockLogger.EXPECT().WithField("settings", []string{"encrypted_smtp_password"}).Return(mockLogger)
+		mockLogger.EXPECT().Warn(gomock.Any()).Do(func(message string) {
+			assert.Contains(t, message, "no key in SECRET_KEY opens them")
+		})
+		cfg := createTestConfig()
+		cfg.Security = config.SecurityConfig{SecretKey: current, SecretKeyIsList: true}
+		app, ok := NewApp(cfg, WithLogger(mockLogger), WithMockDB(db)).(*App)
+		require.True(t, ok)
+		lost, err := pkgCrypto.EncryptString("smtp-pass", "a-key-nobody-listed-giving-32-bytes")
+		require.NoError(t, err)
+		kept, err := pkgCrypto.EncryptString("oidc-secret", current)
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM workspaces`).WillReturnRows(sqlmock.NewRows([]string{"id", "settings", "integrations"}))
+		mock.ExpectQuery(`FROM settings`).WillReturnRows(
+			sqlmock.NewRows([]string{"key", "value"}).
+				AddRow("encrypted_oidc_client_secret", kept).
+				AddRow("encrypted_smtp_password", lost))
+		mock.ExpectQuery(`FROM user_totp`).WillReturnRows(sqlmock.NewRows([]string{"user_id", "secret_encrypted", "pending_secret_encrypted"}))
+		mock.ExpectCommit()
+
+		require.NoError(t, app.InitSecretKey())
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// A second start with the list, or an instance that waited for the one that
+	// re-encrypted: nothing is left to re-encrypt, and the log does not claim otherwise.
+	t.Run("a list under which everything already opens with the first key says so", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		ctrl := gomock.NewController(t)
+		mockLogger := pkgmocks.NewMockLogger(ctrl)
+		mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+		var messages []string
+		mockLogger.EXPECT().Info(gomock.Any()).Do(func(message string) { messages = append(messages, message) }).AnyTimes()
+		cfg := createTestConfig()
+		cfg.Security = config.SecurityConfig{SecretKey: current, PreviousSecretKeys: []string{previous}, SecretKeyIsList: true}
+		app, ok := NewApp(cfg, WithLogger(mockLogger), WithMockDB(db)).(*App)
+		require.True(t, ok)
+		stored, err := pkgCrypto.EncryptString("smtp-pass", current)
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM workspaces`).WillReturnRows(sqlmock.NewRows([]string{"id", "settings", "integrations"}))
+		mock.ExpectQuery(`FROM settings`).WillReturnRows(
+			sqlmock.NewRows([]string{"key", "value"}).AddRow("encrypted_smtp_password", stored))
+		mock.ExpectQuery(`FROM user_totp`).WillReturnRows(sqlmock.NewRows([]string{"user_id", "secret_encrypted", "pending_secret_encrypted"}))
+		mock.ExpectCommit()
+
+		require.NoError(t, app.InitSecretKey())
+		require.NotEmpty(t, messages)
+		assert.Contains(t, messages[0], "Bringing the stored data under the first key of SECRET_KEY",
+			"a start that waits on another instance shows what for")
+		last := messages[len(messages)-1]
+		assert.Contains(t, last, "already opens with the first key of SECRET_KEY")
+		assert.NotContains(t, last, "re-encrypted")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a database failure stops the start as one", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: current, SecretKeyIsList: true})
+
+		mock.ExpectBegin().WillReturnError(assert.AnError)
+
+		err := app.InitSecretKey()
+		require.ErrorIs(t, err, assert.AnError)
+		assert.NotContains(t, err.Error(), "no key listed")
+	})
+
+	t.Run("a value no listed key opens stops the start and says why", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{
+			SecretKey:          current,
+			PreviousSecretKeys: []string{previous},
+			SecretKeyIsList:    true,
+			KeyVariable:        "PASETO_PRIVATE_KEY",
+		})
+		lost, err := pkgCrypto.EncryptString("workspace-key", "a-key-nobody-listed-giving-32-bytes")
+		require.NoError(t, err)
+
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM workspaces`).WillReturnRows(sqlmock.NewRows([]string{"id", "settings", "integrations"}).
+			AddRow("ws-lost", []byte(`{"encrypted_secret_key": "`+lost+`"}`), nil))
+		mock.ExpectRollback()
+
+		err = app.InitSecretKey()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "workspace ws-lost")
+		assert.Contains(t, err.Error(), "PASETO_PRIVATE_KEY", "names the variable the keys came from")
+		assert.NotContains(t, err.Error(), "SECRET_KEY")
+		assert.Contains(t, err.Error(), "twice")
+		assert.NoError(t, mock.ExpectationsWereMet(), "a list with previous keys tries no other form")
+	})
+
+	// A key containing a comma, kept in quotes by docker --env-file before 42.0, then
+	// written with its commas doubled: a list of one, whose data is under it in quotes.
+	const withComma = "listed-key-with,a-comma-and-32-bytes-of-material"
+	listOfOneUnderQuotes := func(t *testing.T, mock sqlmock.Sqlmock) {
+		t.Helper()
+		quoted, err := pkgCrypto.EncryptString("workspace-key", `"`+withComma+`"`)
+		require.NoError(t, err)
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`FROM workspaces`).WillReturnRows(sqlmock.NewRows([]string{"id", "settings", "integrations"}).
+			AddRow("ws-1", []byte(`{"encrypted_secret_key": "`+quoted+`"}`), nil))
+		mock.ExpectRollback()
+	}
+
+	t.Run("a list of one key whose data is under it in quotes says to list it twice", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: withComma, SecretKeyIsList: true})
+		listOfOneUnderQuotes(t, mock)
+		mock.ExpectQuery(workspaceKeys).WillReturnRows(workspaceKey(t, `"`+withComma+`"`))
+
+		err := app.InitSecretKey()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "in quotes")
+		assert.Contains(t, err.Error(), "SECRET_KEY=<key>,<key>")
+		assert.Contains(t, err.Error(), "each comma inside it written twice")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a failure while trying a list of one key in quotes stops the start as one", func(t *testing.T) {
+		app, mock := newApp(t, config.SecurityConfig{SecretKey: withComma, SecretKeyIsList: true})
+		listOfOneUnderQuotes(t, mock)
+		mock.ExpectQuery(workspaceKeys).WillReturnError(assert.AnError)
+
+		err := app.InitSecretKey()
+
+		require.ErrorIs(t, err, assert.AnError)
+		assert.NotContains(t, err.Error(), "no key listed")
+		assert.NoError(t, mock.ExpectationsWereMet(), "no form is tried after a failure")
+	})
 }
 
 // TestAppInitSupabaseService tests that the Supabase service is properly initialized and linked
@@ -651,6 +1233,113 @@ func TestAppInitHandlers(t *testing.T) {
 		assert.NotNil(t, handler, "Handler should be registered for route: %s", route)
 		// Pattern should match the route (or be empty for exact match)
 		assert.True(t, pattern == route || pattern == "", "Pattern should match route %s, got %s", route, pattern)
+	}
+
+	// The annotation routes are checked against the resolved pattern instead. An
+	// unregistered path also yields a non-nil handler (the NotFound one) and an
+	// empty pattern, so the loop above cannot tell a missing route from a present
+	// one; only an exact pattern match can.
+	annotationRoutes := []string{
+		"/api/annotations.list",
+		"/api/annotations.get",
+		"/api/annotations.create",
+		"/api/annotations.update",
+		"/api/annotations.delete",
+		// Registered only once the contact visits service is wired (WithContactVisits).
+		"/api/webAnalytics.contactVisits",
+		"/api/webAnalytics.contactSessionPages",
+		// The workspace's file storage, served by the backend.
+		"/api/files.list",
+		"/api/files.presignUpload",
+		"/api/files.createFolder",
+		"/api/files.delete",
+		"/api/files.deleteFolder",
+		"/api/workspaces.testFileManager",
+	}
+
+	for _, route := range annotationRoutes {
+		req := httptest.NewRequest("GET", route, nil)
+		_, pattern := mux.Handler(req)
+		assert.Equal(t, route, pattern, "Route should be registered: %s", route)
+	}
+
+	// /mcp is mounted inside the mux, and with MCP_ENABLED off it answers a JSON
+	// 404 rather than the console redirect the root handler gives unknown paths.
+	for route, wantPattern := range map[string]string{"/mcp": "/mcp", "/mcp/": "/mcp/", "/mcp/x": "/mcp/"} {
+		_, pattern := mux.Handler(httptest.NewRequest(http.MethodPost, route, nil))
+		assert.Equal(t, wantPattern, pattern, "Route should be registered: %s", route)
+	}
+	rec := httptest.NewRecorder()
+	app.GetHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+
+	// The OAuth authorization server and its discovery documents are mounted
+	// too, and answer a JSON 404 while MCP_ENABLED is off.
+	for route, wantPattern := range map[string]string{
+		"/oauth/authorize":                          "/oauth/authorize",
+		"/oauth/token":                              "/oauth/token",
+		"/oauth/revoke":                             "/oauth/revoke",
+		"/oauth/register":                           "/oauth/",
+		"/.well-known/oauth-protected-resource":     "/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp": "/.well-known/oauth-protected-resource/",
+		"/.well-known/oauth-authorization-server":   "/.well-known/oauth-authorization-server",
+		"/.well-known/openid-configuration":         "/.well-known/openid-configuration",
+		"/api/oauth.getAuthorizationRequest":        "/api/oauth.getAuthorizationRequest",
+		"/api/oauth.approveWithKey":                 "/api/oauth.approveWithKey",
+		"/api/oauth.createKeyAndApprove":            "/api/oauth.createKeyAndApprove",
+		"/api/oauth.deny":                           "/api/oauth.deny",
+		"/api/oauth.listWorkspaceGrants":            "/api/oauth.listWorkspaceGrants",
+		"/api/oauth.revokeGrant":                    "/api/oauth.revokeGrant",
+	} {
+		_, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, route, nil))
+		assert.Equal(t, wantPattern, pattern, "Route should be registered: %s", route)
+	}
+	for _, route := range []string{"/oauth/token", "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+		rec := httptest.NewRecorder()
+		app.GetHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, route)
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"), route)
+	}
+}
+
+// The MCP and OAuth limits are enforced, not only named: a missing policy would
+// refuse every request of its namespace, since the rate limiter fails closed.
+func TestAppInitServices_SetsTheMCPRateLimits(t *testing.T) {
+	mockDB, _, err := setupTestDBMock()
+	require.NoError(t, err)
+	defer func() { _ = mockDB.Close() }()
+
+	cfg := createTestConfig()
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockLogger := pkgmocks.NewMockLogger(ctrl)
+	mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().WithFields(gomock.Any()).Return(mockLogger).AnyTimes()
+	mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Debug(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Warn(gomock.Any()).AnyTimes()
+	mockLogger.EXPECT().Error(gomock.Any()).AnyTimes()
+
+	app := NewApp(cfg, WithLogger(mockLogger), WithMockDB(mockDB))
+	require.NoError(t, pkgDatabase.InitializeConnectionManager(cfg, mockDB))
+	defer pkgDatabase.ResetConnectionManager()
+	require.NoError(t, app.InitRepositories())
+	require.NoError(t, app.InitServices())
+
+	limiter := app.(*App).rateLimiter
+	for namespace, want := range map[string]ratelimiter.RatePolicy{
+		"mcp":                    {MaxAttempts: 120, Window: time.Minute},
+		"mcp_send":               {MaxAttempts: 30, Window: time.Minute},
+		"mcp_auth_fail":          {MaxAttempts: 60, Window: time.Minute},
+		"oauth_authorize":        {MaxAttempts: 30, Window: time.Minute},
+		"oauth_approve":          {MaxAttempts: 20, Window: time.Minute},
+		"oauth_token_ip":         {MaxAttempts: 600, Window: time.Minute},
+		"oauth_token_credential": {MaxAttempts: 10, Window: time.Minute},
+	} {
+		got, ok := limiter.Policy(namespace)
+		require.True(t, ok, "%s has no policy", namespace)
+		assert.Equal(t, want, got, namespace)
 	}
 }
 
@@ -1083,8 +1772,9 @@ func TestApp_ServiceGetters(t *testing.T) {
 	cfg := createTestConfig()
 
 	// Create mock DB
-	mockDB, _, err := sqlmock.New()
+	mockDB, mock, err := sqlmock.New()
 	require.NoError(t, err)
+	expectNoInstanceBranding(mock)
 	defer func() { _ = mockDB.Close() }()
 
 	ctrl := gomock.NewController(t)
@@ -1263,6 +1953,7 @@ func TestTaskSchedulerDelayedStart(t *testing.T) {
 		// Set up mock DB with minimal expectations
 		mockDB, mock, err := sqlmock.New()
 		require.NoError(t, err)
+		expectNoInstanceBranding(mock)
 		defer func() { _ = mockDB.Close() }()
 
 		// Create app with test config and mocks
@@ -1271,6 +1962,10 @@ func TestTaskSchedulerDelayedStart(t *testing.T) {
 		cfg.TaskScheduler.Interval = 60 * time.Second // Long interval so it doesn't run during test
 		cfg.TaskScheduler.MaxTasks = 10
 		cfg.Server.Port = 19000 + (time.Now().Nanosecond() % 1000)
+		// The automation scheduler starts at once in the test config and queries the database in
+		// the background; overlapping a startup read, it made the pool open a second connection,
+		// and sqlmock counts one Close per connection against the single ExpectClose below.
+		cfg.AutomationScheduler.Delay = time.Hour
 
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
@@ -1350,10 +2045,12 @@ func TestTaskSchedulerDelayedStart(t *testing.T) {
 		// Set up mock DB with minimal expectations
 		mockDB, mock, err := sqlmock.New()
 		require.NoError(t, err)
+		expectNoInstanceBranding(mock)
 		defer func() { _ = mockDB.Close() }()
 
 		// Create app with test config and mocks
 		cfg := createTestConfig()
+		cfg.AutomationScheduler.Delay = time.Hour // keep its background queries out of the mock (see above)
 		cfg.TaskScheduler.Enabled = true
 		cfg.TaskScheduler.Interval = 60 * time.Second
 		cfg.TaskScheduler.MaxTasks = 10
@@ -1422,7 +2119,8 @@ func TestTaskSchedulerDelayedStart(t *testing.T) {
 		// Test that when task scheduler is disabled, it doesn't start at all
 
 		cfg := createTestConfig()
-		cfg.TaskScheduler.Enabled = false // Disabled
+		cfg.AutomationScheduler.Delay = time.Hour // keep its background queries out of the mock (see above)
+		cfg.TaskScheduler.Enabled = false         // Disabled
 		cfg.Server.Port = 19800 + (time.Now().Nanosecond() % 1000)
 
 		ctrl := gomock.NewController(t)
@@ -1475,4 +2173,55 @@ func TestTaskSchedulerDelayedStart(t *testing.T) {
 			t.Fatal("Timed out waiting for server to stop")
 		}
 	})
+}
+
+func TestNewHTTPServer_LimitsHeaderReadingAndIdleConnections(t *testing.T) {
+	handler := http.NewServeMux()
+
+	srv := newHTTPServer("127.0.0.1:8080", handler)
+
+	assert.Equal(t, "127.0.0.1:8080", srv.Addr)
+	assert.Equal(t, http.Handler(handler), srv.Handler)
+	assert.Equal(t, 20*time.Second, srv.ReadHeaderTimeout)
+	assert.Equal(t, 70*time.Minute, srv.IdleTimeout)
+	// Not limited server-wide: streamed responses and large API bodies on slow
+	// links must not be cut. Public webhooks bound their own bodies.
+	assert.Zero(t, srv.ReadTimeout)
+	assert.Zero(t, srv.WriteTimeout)
+}
+
+// The webhook handlers bound how long their body may take through
+// http.ResponseController; the middleware every request goes through must keep
+// that reachable.
+func TestServerHandler_LetsWebhookHandlersSetAReadDeadline(t *testing.T) {
+	for _, tracing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tracing %v", tracing), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockLogger := pkgmocks.NewMockLogger(ctrl)
+			mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+			mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+			mockDB, _, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = mockDB.Close() }()
+
+			cfg := createTestConfig()
+			cfg.Tracing.Enabled = tracing
+			app := NewApp(cfg, WithLogger(mockLogger), WithMockDB(mockDB)).(*App)
+
+			deadlineErr := errors.New("probe not reached")
+			probe := http.NewServeMux()
+			probe.HandleFunc("/webhooks/email", func(w http.ResponseWriter, r *http.Request) {
+				deadlineErr = middleware.SetReadDeadline(w, r, time.Now().Add(time.Second))
+			})
+			app.handler = middleware.NewAuditMiddleware(nil)(probe)
+
+			srv := httptest.NewServer(app.serverHandler())
+			defer srv.Close()
+			resp, err := srv.Client().Post(srv.URL+"/webhooks/email", "application/json", strings.NewReader("{}"))
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+
+			assert.NoError(t, deadlineErr)
+		})
+	}
 }

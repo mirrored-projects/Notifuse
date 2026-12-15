@@ -85,7 +85,9 @@ func (h *ContactTimelineHandler) handleList(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Authenticate user for the workspace
+	// Authenticate user for the workspace, so a caller who is not a member gets a
+	// 401 rather than the service's generic failure. The service authenticates
+	// again and owns the permission check; this call seeds the context it reuses.
 	var err error
 	ctx, _, _, err = h.authService.AuthenticateUserForWorkspace(ctx, req.WorkspaceID)
 	if err != nil {
@@ -95,12 +97,17 @@ func (h *ContactTimelineHandler) handleList(w http.ResponseWriter, r *http.Reque
 			h.tracer.MarkSpanError(ctx, err)
 		}
 		// codecov:ignore:end
-		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
+		// A dead session answers 401, a refusal 403 (two_factor_required included), and
+		// anything else, such as a database that did not answer, 500: a 401 would sign
+		// the console out.
+		if !writeServiceError(w, err, "Access denied") {
+			WriteJSONError(w, "Failed to authenticate", http.StatusInternalServerError)
+		}
 		return
 	}
 
 	// Call service to get the timeline entries
-	entries, nextCursor, err := h.service.List(ctx, req.WorkspaceID, req.Email, req.Limit, req.Cursor)
+	entries, nextCursor, err := h.service.List(ctx, req.WorkspaceID, req.Email, req.Limit, req.Cursor, req.EntityTypes)
 	if err != nil {
 		// codecov:ignore:start
 		h.logger.Error(err.Error())
@@ -108,6 +115,9 @@ func (h *ContactTimelineHandler) handleList(w http.ResponseWriter, r *http.Reque
 			h.tracer.MarkSpanError(ctx, err)
 		}
 		// codecov:ignore:end
+		if writePermissionError(w, err) {
+			return
+		}
 		WriteJSONError(w, "Failed to list timeline entries", http.StatusInternalServerError)
 		return
 	}

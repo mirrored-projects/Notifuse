@@ -17,14 +17,14 @@ import (
 
 // mockIMAPClient implements IMAPClient for testing
 type mockIMAPClient struct {
-	connectErr  error
-	fetchErr    error
-	markErr     error
-	messages    []IMAPMessage
-	seenUIDs    []imap.UID
-	connected   bool
-	closed      bool
-	lastConfig  IMAPAuthConfig
+	connectErr error
+	fetchErr   error
+	markErr    error
+	messages   []IMAPMessage
+	seenUIDs   []imap.UID
+	connected  bool
+	closed     bool
+	lastConfig IMAPAuthConfig
 }
 
 func (m *mockIMAPClient) Connect(config IMAPAuthConfig) error {
@@ -58,10 +58,10 @@ func (m *mockIMAPClient) Close() error {
 
 // mockWebhookService implements InboundWebhookEventServiceInterface for testing
 type mockWebhookService struct {
-	mu       sync.Mutex
-	calls    []webhookCall
-	err      error
-	listErr  error
+	mu      sync.Mutex
+	calls   []webhookCall
+	err     error
+	listErr error
 }
 
 type webhookCall struct {
@@ -99,6 +99,9 @@ func (m *mockWebhookService) getCalls() []webhookCall {
 
 // mockBounceWorkspaceRepo implements domain.WorkspaceRepository for testing
 type mockBounceWorkspaceRepo struct {
+	// Embedded so the mock keeps compiling when upstream adds repository
+	// methods the poller never calls; calling one of those panics (nil).
+	domain.WorkspaceRepository
 	workspaces []*domain.Workspace
 	listErr    error
 }
@@ -157,7 +160,7 @@ func (m *mockBounceWorkspaceRepo) DeleteInvitation(ctx context.Context, id strin
 func (m *mockBounceWorkspaceRepo) IsUserWorkspaceMember(ctx context.Context, userID, workspaceID string) (bool, error) {
 	return false, nil
 }
-func (m *mockBounceWorkspaceRepo) CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID string) (int, error) {
+func (m *mockBounceWorkspaceRepo) CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID, excludeEmail string) (int, error) {
 	return 0, nil
 }
 func (m *mockBounceWorkspaceRepo) CountWorkspaces(ctx context.Context) (int, error) {
@@ -216,14 +219,14 @@ func createTestWorkspaceWithBounceMailbox() *domain.Workspace {
 				EmailProvider: domain.EmailProvider{
 					Kind: domain.EmailProviderKindSMTP,
 					SMTP: &domain.SMTPSettings{
-						Host:                      "smtp.example.com",
-						Port:                      587,
-						BounceMailboxHost:         "imap.example.com",
-						BounceMailboxPort:         993,
-						BounceMailboxTLS:          true,
-						BounceMailboxUsername:      "bounce@example.com",
-						BounceMailboxPassword:     "secret",
-						BounceMailboxFolder:       "INBOX",
+						Host:                          "smtp.example.com",
+						Port:                          587,
+						BounceMailboxHost:             "imap.example.com",
+						BounceMailboxPort:             993,
+						BounceMailboxTLS:              true,
+						BounceMailboxUsername:         "bounce@example.com",
+						BounceMailboxPassword:         "secret",
+						BounceMailboxFolder:           "INBOX",
 						BounceMailboxPollIntervalMins: 5,
 					},
 				},

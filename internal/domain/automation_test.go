@@ -2,6 +2,8 @@ package domain
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1417,6 +1419,126 @@ func TestHasEmailNodes(t *testing.T) {
 	}
 }
 
+// RequiredListIDs decides which list references hold a list while the automation is live, and
+// which lists must exist for it to go live. Each reference is in or out for what the step does
+// at run time once its list is deleted.
+func TestAutomation_RequiredListIDs(t *testing.T) {
+	listID := func(id string) *string { return &id }
+	node := func(nodeType NodeType, config map[string]interface{}) *AutomationNode {
+		return &AutomationNode{Type: nodeType, Config: config}
+	}
+	customTrigger := &TimelineTriggerConfig{EventKind: "custom_event", Frequency: TriggerFrequencyEveryTime}
+	inList := &TreeNode{Kind: "leaf", Leaf: &TreeNodeLeaf{
+		Source:      "contact_lists",
+		ContactList: &ContactListCondition{Operator: "in", ListID: "conditions"},
+	}}
+
+	tests := []struct {
+		name       string
+		automation Automation
+		want       []string
+	}{
+		{
+			name: "its own list, when it sends email",
+			automation: Automation{ListID: "own", Trigger: customTrigger, Nodes: []*AutomationNode{
+				node(NodeTypeTrigger, map[string]interface{}{}),
+				node(NodeTypeEmail, map[string]interface{}{"template_id": "tpl"}),
+			}},
+			want: []string{"own"},
+		},
+		{
+			name: "not its own list when it sends no email, since nothing reads it",
+			automation: Automation{ListID: "own", Trigger: customTrigger, Nodes: []*AutomationNode{
+				node(NodeTypeTrigger, map[string]interface{}{}),
+				node(NodeTypeDelay, map[string]interface{}{"duration": 1, "unit": "days"}),
+			}},
+		},
+		{
+			name: "the list a list event triggers on",
+			automation: Automation{Trigger: &TimelineTriggerConfig{
+				EventKind: "list.removed", ListID: listID("watched"), Frequency: TriggerFrequencyEveryTime,
+			}},
+			want: []string{"watched"},
+		},
+		{
+			name: "not a list id on a trigger that is not a list event, which the trigger ignores",
+			automation: Automation{Trigger: &TimelineTriggerConfig{
+				EventKind: "custom_event", ListID: listID("ignored"), Frequency: TriggerFrequencyEveryTime,
+			}},
+		},
+		{
+			name: "the list an add-to-list step writes to",
+			automation: Automation{Trigger: customTrigger, Nodes: []*AutomationNode{
+				node(NodeTypeAddToList, map[string]interface{}{"list_id": "target", "status": "active"}),
+			}},
+			want: []string{"target"},
+		},
+		{
+			name: "not the lists that are only read or removed from",
+			automation: Automation{Trigger: &TimelineTriggerConfig{
+				EventKind: "custom_event", Frequency: TriggerFrequencyEveryTime, Conditions: inList,
+			}, Nodes: []*AutomationNode{
+				node(NodeTypeRemoveFromList, map[string]interface{}{"list_id": "removed-from"}),
+				node(NodeTypeListStatusBranch, map[string]interface{}{"list_id": "branched-on", "active_node_id": "next"}),
+				node(NodeTypeFilter, map[string]interface{}{"conditions": inList}),
+				node(NodeTypeBranch, map[string]interface{}{"paths": []interface{}{map[string]interface{}{"conditions": inList}}}),
+			}},
+		},
+		{
+			name: "each list once, in the order the automation first names it",
+			automation: Automation{
+				ListID: "own",
+				Trigger: &TimelineTriggerConfig{
+					EventKind: "list.subscribed", ListID: listID("watched"), Frequency: TriggerFrequencyEveryTime,
+				},
+				Nodes: []*AutomationNode{
+					node(NodeTypeAddToList, map[string]interface{}{"list_id": "target", "status": "active"}),
+					node(NodeTypeEmail, map[string]interface{}{"template_id": "tpl"}),
+					node(NodeTypeAddToList, map[string]interface{}{"list_id": "own", "status": "active"}),
+					node(NodeTypeAddToList, map[string]interface{}{"list_id": "watched", "status": "pending"}),
+				},
+			},
+			want: []string{"own", "watched", "target"},
+		},
+		{
+			name: "nothing for an add-to-list step with no list picked, or a malformed one",
+			automation: Automation{Trigger: customTrigger, Nodes: []*AutomationNode{
+				node(NodeTypeAddToList, map[string]interface{}{"list_id": "", "status": "active"}),
+				node(NodeTypeAddToList, map[string]interface{}{"status": "active"}),
+				node(NodeTypeAddToList, map[string]interface{}{"list_id": 42, "status": "active"}),
+			}},
+		},
+		{
+			name: "nothing, without a panic, for a stored row with no trigger, a null node or no config",
+			automation: Automation{ListID: "own", Nodes: []*AutomationNode{
+				nil,
+				{Type: NodeTypeAddToList},
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.automation.RequiredListIDs())
+		})
+	}
+
+	// The list deletion decodes the stored row the way the repository does, where a node's
+	// config comes back as a generic map.
+	t.Run("read from a stored row", func(t *testing.T) {
+		var nodes []*AutomationNode
+		require.NoError(t, json.Unmarshal([]byte(`[
+			{"id": "a", "type": "add_to_list", "config": {"list_id": "target", "status": "active"}},
+			{"id": "e", "type": "email", "config": {"template_id": "tpl"}}
+		]`), &nodes))
+		var trigger *TimelineTriggerConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"event_kind": "list.confirmed", "list_id": "watched", "frequency": "once"}`), &trigger))
+
+		stored := Automation{ListID: "own", Trigger: trigger, Nodes: nodes}
+		assert.Equal(t, []string{"own", "watched", "target"}, stored.RequiredListIDs())
+	})
+}
+
 func validABTestVariant() ABTestVariant {
 	return ABTestVariant{
 		ID:         "A",
@@ -1732,4 +1854,509 @@ func TestABTestNodeConfig_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTimelineTriggerConfig_Validate_Conditions drives the condition tree from raw JSON
+// rather than struct literals: the console sends JSON, and a struct literal cannot express
+// an absent field (a missing "kind", an empty "leaves" array) the way a client can.
+func TestTimelineTriggerConfig_Validate_Conditions(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+		errMsg  string
+	}{
+		{
+			name:    "conditions omitted entirely",
+			body:    `{"event_kind":"contact.created","frequency":"once"}`,
+			wantErr: false,
+		},
+		{
+			name:    "conditions explicitly null",
+			body:    `{"event_kind":"contact.created","frequency":"once","conditions":null}`,
+			wantErr: false,
+		},
+		{
+			name: "valid contacts leaf",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"leaf",
+				"leaf":{"source":"contacts","contact":{"filters":[
+					{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+				]}}
+			}}`,
+			wantErr: false,
+		},
+		{
+			name: "valid branch of two leaves",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"branch",
+				"branch":{"operator":"and","leaves":[
+					{"kind":"leaf","leaf":{"source":"contacts","contact":{"filters":[
+						{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+					]}}},
+					{"kind":"leaf","leaf":{"source":"contact_lists","contact_list":{"operator":"in","list_id":"list123"}}}
+				]}
+			}}`,
+			wantErr: false,
+		},
+		{
+			name: "branch with zero leaves",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"branch",
+				"branch":{"operator":"and","leaves":[]}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: branch must have at least one leaf",
+		},
+		{
+			name: "branch with leaves key omitted",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"branch",
+				"branch":{"operator":"and"}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: branch must have at least one leaf",
+		},
+		{
+			name: "leaf with unsupported source",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"leaf",
+				"leaf":{"source":"orders"}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: invalid source: orders",
+		},
+		{
+			name: "leaf with source omitted",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"leaf",
+				"leaf":{}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: leaf must have 'source' field",
+		},
+		{
+			name: "tree node with empty kind",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"",
+				"leaf":{"source":"contacts","contact":{"filters":[
+					{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+				]}}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: tree node must have 'kind' field",
+		},
+		{
+			name: "tree node with kind omitted",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"leaf":{"source":"contacts","contact":{"filters":[
+					{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+				]}}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: tree node must have 'kind' field",
+		},
+		{
+			name: "nested branch leaf is validated too",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"branch",
+				"branch":{"operator":"or","leaves":[
+					{"kind":"leaf","leaf":{"source":"contacts","contact":{"filters":[
+						{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+					]}}},
+					{"kind":"leaf","leaf":{"source":"contacts","contact":{"filters":[
+						{"field_type":"string","operator":"equals","string_values":["US"]}
+					]}}}
+				]}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: branch leaf 1: filter 0: filter must have 'field_name'",
+		},
+		{
+			name: "leaf declaring a source without its payload",
+			body: `{"event_kind":"contact.created","frequency":"once","conditions":{
+				"kind":"leaf",
+				"leaf":{"source":"contacts"}
+			}}`,
+			wantErr: true,
+			errMsg:  "invalid trigger conditions: leaf with source 'contacts' must have 'contact' field",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg TimelineTriggerConfig
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &cfg))
+
+			err := cfg.Validate()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.errMsg)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestAutomation_Validate_TriggerConditions checks that a malformed condition tree fails the
+// whole automation: Automation.Validate is what the service calls before flipping to live.
+func TestAutomation_Validate_TriggerConditions(t *testing.T) {
+	const automationTemplate = `{
+		"id":"auto123",
+		"workspace_id":"ws123",
+		"name":"Welcome Series",
+		"status":"draft",
+		"list_id":"list123",
+		"root_node_id":"node123",
+		"trigger":{"event_kind":"contact.created","frequency":"once","conditions":%s}
+	}`
+
+	t.Run("valid conditions pass", func(t *testing.T) {
+		body := fmt.Sprintf(automationTemplate, `{
+			"kind":"leaf",
+			"leaf":{"source":"contacts","contact":{"filters":[
+				{"field_name":"country","field_type":"string","operator":"equals","string_values":["US"]}
+			]}}
+		}`)
+
+		var automation Automation
+		require.NoError(t, json.Unmarshal([]byte(body), &automation))
+		assert.NoError(t, automation.Validate())
+	})
+
+	t.Run("invalid conditions surface through Automation.Validate", func(t *testing.T) {
+		body := fmt.Sprintf(automationTemplate, `{"kind":"branch","branch":{"operator":"and","leaves":[]}}`)
+
+		var automation Automation
+		require.NoError(t, json.Unmarshal([]byte(body), &automation))
+
+		err := automation.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid trigger conditions")
+		assert.Contains(t, err.Error(), "branch must have at least one leaf")
+	})
+
+	t.Run("null conditions pass", func(t *testing.T) {
+		body := fmt.Sprintf(automationTemplate, `null`)
+
+		var automation Automation
+		require.NoError(t, json.Unmarshal([]byte(body), &automation))
+		assert.NoError(t, automation.Validate())
+	})
+}
+
+// Every node config type carries the optional canvas description through an embedded struct rather
+// than a repeated field. Embedding only does the right thing because encoding/json flattens an
+// anonymous field: were it nested under "NodeConfigDescription", the key the console actually writes
+// would be dropped silently, on every node type at once.
+func TestNodeConfigDescription_JSONRoundTrip(t *testing.T) {
+	const description = "Welcome - day 1"
+
+	delay := &DelayNodeConfig{}
+	email := &EmailNodeConfig{}
+	branch := &BranchNodeConfig{}
+	filter := &FilterNodeConfig{}
+	addToList := &AddToListNodeConfig{}
+	removeFromList := &RemoveFromListNodeConfig{}
+	listStatus := &ListStatusBranchNodeConfig{}
+	abTest := &ABTestNodeConfig{}
+	webhook := &WebhookNodeConfig{}
+
+	tests := []struct {
+		name string
+		into interface{}
+		body string
+		got  func() string
+		zero interface{}
+	}{
+		{"delay", delay, `{"description":%q,"duration":2,"unit":"days"}`, func() string { return delay.Description }, DelayNodeConfig{}},
+		{"email", email, `{"description":%q,"template_id":"tmpl123"}`, func() string { return email.Description }, EmailNodeConfig{}},
+		{"branch", branch, `{"description":%q,"paths":[],"default_path_id":"a"}`, func() string { return branch.Description }, BranchNodeConfig{}},
+		{"filter", filter, `{"description":%q,"conditions":null,"continue_node_id":"a","exit_node_id":"b"}`, func() string { return filter.Description }, FilterNodeConfig{}},
+		{"add_to_list", addToList, `{"description":%q,"list_id":"list123","status":"active"}`, func() string { return addToList.Description }, AddToListNodeConfig{}},
+		{"remove_from_list", removeFromList, `{"description":%q,"list_id":"list123"}`, func() string { return removeFromList.Description }, RemoveFromListNodeConfig{}},
+		{"list_status_branch", listStatus, `{"description":%q,"list_id":"list123"}`, func() string { return listStatus.Description }, ListStatusBranchNodeConfig{}},
+		{"ab_test", abTest, `{"description":%q,"variants":[]}`, func() string { return abTest.Description }, ABTestNodeConfig{}},
+		{"webhook", webhook, `{"description":%q,"url":"https://example.com"}`, func() string { return webhook.Description }, WebhookNodeConfig{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(tt.body, description)
+			require.NoError(t, json.Unmarshal([]byte(body), tt.into))
+			assert.Equal(t, description, tt.got())
+
+			// A node the author never described must not gain an empty key: the console omits it
+			// rather than sending "", and a stored config should round-trip unchanged.
+			encoded, err := json.Marshal(tt.zero)
+			require.NoError(t, err)
+			assert.NotContains(t, string(encoded), `"description"`)
+		})
+	}
+}
+
+// The filter node shipped with this key before every other node type had it, so its stored shape has
+// to keep decoding exactly as before - description alongside a real condition tree.
+func TestFilterNodeConfig_DescriptionWithConditions(t *testing.T) {
+	body := `{
+		"description": "Active users only",
+		"conditions": {"kind": "branch", "branch": {"operator": "and", "leaves": [
+			{"kind": "leaf", "leaf": {"table": "contacts", "filters": [
+				{"field_name": "email", "field_type": "string", "operator": "is_set"}
+			]}}
+		]}},
+		"continue_node_id": "node-yes",
+		"exit_node_id": "node-no"
+	}`
+
+	var config FilterNodeConfig
+	require.NoError(t, json.Unmarshal([]byte(body), &config))
+
+	assert.Equal(t, "Active users only", config.Description)
+	require.NotNil(t, config.Conditions)
+	assert.Equal(t, "branch", config.Conditions.Kind)
+	assert.Equal(t, "node-yes", config.ContinueNodeID)
+	assert.Equal(t, "node-no", config.ExitNodeID)
+}
+
+// The wire contract behind a live automation losing its reply detection: exit_on_reply has
+// two meaningful values and an update replaces the whole row, so the decode is the last
+// place that can tell an absent key from a deliberate "off".
+func TestAutomation_ExitOnReplySpecified(t *testing.T) {
+	decode := func(t *testing.T, body string) *Automation {
+		t.Helper()
+		var automation Automation
+		require.NoError(t, json.Unmarshal([]byte(body), &automation))
+		return &automation
+	}
+
+	t.Run("key absent", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","name":"Welcome"}`)
+		assert.False(t, automation.ExitOnReplySpecified())
+		assert.False(t, automation.ExitOnReply, "an absent key still decodes to the zero value; what changes is that it is now known to be one")
+	})
+
+	t.Run("key null - read as absent", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","exit_on_reply":null}`)
+		assert.False(t, automation.ExitOnReplySpecified(), "there is no bool a null could have meant")
+	})
+
+	t.Run("explicit false", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","exit_on_reply":false}`)
+		assert.True(t, automation.ExitOnReplySpecified(), "switching reply detection off must stay expressible")
+		assert.False(t, automation.ExitOnReply)
+	})
+
+	t.Run("explicit true", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","exit_on_reply":true}`)
+		assert.True(t, automation.ExitOnReplySpecified())
+		assert.True(t, automation.ExitOnReply)
+	})
+
+	t.Run("built in Go - counts as specified", func(t *testing.T) {
+		automation := &Automation{ID: "auto-1"}
+		assert.True(t, automation.ExitOnReplySpecified(), "an automation with no body to have left a key out of means what its fields say")
+	})
+
+	// The rest of the automation has to survive the decode the record is taken from — the
+	// nested types keep their own unmarshalers, and nothing is dropped on the way through.
+	t.Run("the rest of the automation still decodes", func(t *testing.T) {
+		automation := decode(t, `{
+			"id": "auto-1",
+			"workspace_id": "ws-1",
+			"name": "Welcome",
+			"status": "live",
+			"list_id": "list-1",
+			"root_node_id": "node-1",
+			"exit_on_reply": true,
+			"trigger": {"event_kind": "email.opened", "frequency": "once"},
+			"nodes": [{"id": "node-1", "automation_id": "auto-1", "type": "email"}]
+		}`)
+
+		assert.Equal(t, "auto-1", automation.ID)
+		assert.Equal(t, "ws-1", automation.WorkspaceID)
+		assert.Equal(t, "Welcome", automation.Name)
+		assert.Equal(t, AutomationStatusLive, automation.Status)
+		assert.Equal(t, "list-1", automation.ListID)
+		assert.Equal(t, "node-1", automation.RootNodeID)
+		require.NotNil(t, automation.Trigger)
+		assert.Equal(t, "email.opened", automation.Trigger.EventKind)
+		require.Len(t, automation.Nodes, 1)
+		assert.Equal(t, "node-1", automation.Nodes[0].ID)
+	})
+}
+
+// list_id sits beside exit_on_reply on the same wholesale-replace update and has the same
+// meaningful zero: an empty one means "no list", which decides who the automation enrols
+// and whether email nodes are allowed at all. So the decode has to tell an absent key from
+// a deliberate removal here too.
+func TestAutomation_ListIDSpecified(t *testing.T) {
+	decode := func(t *testing.T, body string) *Automation {
+		t.Helper()
+		var automation Automation
+		require.NoError(t, json.Unmarshal([]byte(body), &automation))
+		return &automation
+	}
+
+	t.Run("key absent", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","name":"Welcome"}`)
+		assert.False(t, automation.ListIDSpecified())
+		assert.Empty(t, automation.ListID, "an absent key still decodes to the zero value; what changes is that it is now known to be one")
+	})
+
+	t.Run("key null - read as absent", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","list_id":null}`)
+		assert.False(t, automation.ListIDSpecified(), "a null is a serializer writing out an absent optional, not a list being removed")
+	})
+
+	t.Run("explicit empty string", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","list_id":""}`)
+		assert.True(t, automation.ListIDSpecified(), "removing the list must stay expressible")
+		assert.Empty(t, automation.ListID)
+	})
+
+	t.Run("explicit list", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","list_id":"list-1"}`)
+		assert.True(t, automation.ListIDSpecified())
+		assert.Equal(t, "list-1", automation.ListID)
+	})
+
+	t.Run("built in Go - counts as specified", func(t *testing.T) {
+		automation := &Automation{ID: "auto-1"}
+		assert.True(t, automation.ListIDSpecified(), "an automation with no body to have left a key out of means what its fields say")
+	})
+
+	// The two records are independent: naming one key must not make the other look named.
+	t.Run("each key is recorded on its own", func(t *testing.T) {
+		automation := decode(t, `{"id":"auto-1","exit_on_reply":true}`)
+		assert.True(t, automation.ExitOnReplySpecified())
+		assert.False(t, automation.ListIDSpecified())
+
+		automation = decode(t, `{"id":"auto-1","list_id":"list-1"}`)
+		assert.True(t, automation.ListIDSpecified())
+		assert.False(t, automation.ExitOnReplySpecified())
+	})
+}
+
+func TestTimelineTriggerConfig_Validate_LinkClicked(t *testing.T) {
+	str := func(s string) *string { return &s }
+	base := func() *TimelineTriggerConfig {
+		return &TimelineTriggerConfig{EventKind: "email.link_clicked", Frequency: TriggerFrequencyEveryTime}
+	}
+
+	t.Run("the kind is valid on its own", func(t *testing.T) {
+		assert.True(t, IsValidEventKind("email.link_clicked"))
+		assert.NoError(t, base().Validate())
+	})
+
+	t.Run("each filter is accepted, alone and together", func(t *testing.T) {
+		for name, set := range map[string]func(c *TimelineTriggerConfig){
+			"link_url":     func(c *TimelineTriggerConfig) { c.LinkURL = str("example.com/pricing") },
+			"broadcast_id": func(c *TimelineTriggerConfig) { c.BroadcastID = str("bc-1") },
+			"template_id":  func(c *TimelineTriggerConfig) { c.TemplateID = str("tpl-1") },
+			"all": func(c *TimelineTriggerConfig) {
+				c.LinkURL, c.BroadcastID, c.TemplateID = str("pricing"), str("bc-1"), str("tpl-1")
+			},
+		} {
+			c := base()
+			set(c)
+			assert.NoError(t, c.Validate(), name)
+		}
+	})
+
+	t.Run("an empty filter is no filter", func(t *testing.T) {
+		c := base()
+		c.LinkURL, c.BroadcastID, c.TemplateID = str(""), str(""), str("")
+		assert.NoError(t, c.Validate())
+	})
+
+	t.Run("the filters belong to email.link_clicked only", func(t *testing.T) {
+		for _, kind := range []string{"email.clicked", "contact.updated", "list.subscribed"} {
+			for field, set := range map[string]func(c *TimelineTriggerConfig){
+				"link_url":     func(c *TimelineTriggerConfig) { c.LinkURL = str("pricing") },
+				"broadcast_id": func(c *TimelineTriggerConfig) { c.BroadcastID = str("bc-1") },
+				"template_id":  func(c *TimelineTriggerConfig) { c.TemplateID = str("tpl-1") },
+			} {
+				c := &TimelineTriggerConfig{EventKind: kind, Frequency: TriggerFrequencyOnce, ListID: str("list-1")}
+				set(c)
+				err := c.Validate()
+				require.Error(t, err, "%s with %s", field, kind)
+				assert.Contains(t, err.Error(), field)
+				assert.Contains(t, err.Error(), "email.link_clicked")
+			}
+		}
+	})
+
+	t.Run("link_url is bounded like the URLs clicks record", func(t *testing.T) {
+		c := base()
+		c.LinkURL = str(strings.Repeat("a", MaxClickedURLLength))
+		assert.NoError(t, c.Validate())
+		c.LinkURL = str(strings.Repeat("a", MaxClickedURLLength+1))
+		assert.Error(t, c.Validate())
+	})
+
+	t.Run("broadcast_id and template_id are bounded", func(t *testing.T) {
+		for _, field := range []string{"broadcast_id", "template_id"} {
+			set := func(c *TimelineTriggerConfig, v string) {
+				if field == "broadcast_id" {
+					c.BroadcastID = &v
+				} else {
+					c.TemplateID = &v
+				}
+			}
+			c := base()
+			set(c, strings.Repeat("a", MaxTriggerIDFilterLength))
+			assert.NoError(t, c.Validate(), field)
+			c = base()
+			set(c, strings.Repeat("a", MaxTriggerIDFilterLength+1))
+			err := c.Validate()
+			require.Error(t, err, field)
+			assert.Contains(t, err.Error(), field)
+		}
+	})
+
+	t.Run("link_url refuses a NUL byte and surrounding whitespace", func(t *testing.T) {
+		for _, bad := range []string{"pri\x00cing", " pricing", "pricing\n", "\tpricing"} {
+			c := base()
+			c.LinkURL = str(bad)
+			assert.Error(t, c.Validate(), "%q", bad)
+		}
+	})
+}
+
+func TestAutomation_WithoutWebhookSecrets(t *testing.T) {
+	secretNode := func() *AutomationNode {
+		return &AutomationNode{ID: "hook", Type: NodeTypeWebhook, Config: map[string]interface{}{
+			"url": "https://hooks.example.com/in", "secret": "s3cret", "description": "CRM",
+		}}
+	}
+	emailNode := &AutomationNode{ID: "mail", Type: NodeTypeEmail, Config: map[string]interface{}{"template_id": "tpl"}}
+	noSecretHook := &AutomationNode{ID: "open-hook", Type: NodeTypeWebhook, Config: map[string]interface{}{"url": "https://hooks.example.com/open"}}
+
+	stored := &Automation{ID: "auto-1", Name: "Onboarding", Nodes: []*AutomationNode{secretNode(), emailNode, noSecretHook}}
+	redacted := stored.WithoutWebhookSecrets()
+
+	t.Run("the webhook node loses its secret and keeps the rest", func(t *testing.T) {
+		assert.Equal(t, map[string]interface{}{"url": "https://hooks.example.com/in", "description": "CRM"}, redacted.Nodes[0].Config)
+		assert.Equal(t, "Onboarding", redacted.Name)
+	})
+
+	t.Run("the stored automation is unchanged", func(t *testing.T) {
+		assert.Equal(t, secretNode(), stored.Nodes[0])
+		assert.NotSame(t, stored, redacted)
+		assert.NotSame(t, stored.Nodes[0], redacted.Nodes[0])
+		assert.Len(t, stored.Nodes, len(redacted.Nodes))
+	})
+
+	t.Run("nodes without a secret are shared, not copied", func(t *testing.T) {
+		assert.Same(t, emailNode, redacted.Nodes[1])
+		assert.Same(t, noSecretHook, redacted.Nodes[2])
+	})
+
+	t.Run("a nil automation and one without nodes", func(t *testing.T) {
+		var none *Automation
+		assert.Nil(t, none.WithoutWebhookSecrets())
+		assert.Nil(t, (&Automation{ID: "empty"}).WithoutWebhookSecrets().Nodes)
+	})
 }

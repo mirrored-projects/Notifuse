@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -14,6 +13,7 @@ import (
 	"github.com/Notifuse/notifuse/config"
 	"github.com/Notifuse/notifuse/internal/database"
 	"github.com/Notifuse/notifuse/internal/domain"
+	"github.com/Notifuse/notifuse/pkg/crypto"
 	pkgDatabase "github.com/Notifuse/notifuse/pkg/database"
 )
 
@@ -33,12 +33,20 @@ const (
 	// exists only to stop a wedged server from pinning a connection forever.
 	dropDatabaseTimeout = 5 * time.Minute
 
-	// deleteWorkspaceTimeout bounds a whole workspace deletion. Deletion is detached
-	// from the caller, and no statement_timeout is configured server-side, so without
-	// this a system-database row delete blocked on a lock would hold a connection from
-	// the small system pool indefinitely. It sits above dropDatabaseTimeout so that a
-	// slow drop still fails on its own, more specific deadline.
+	// deleteWorkspaceTimeout bounds the wait for a workspace deletion's name lock, and
+	// then the deletion under it, each. Deletion is detached from the caller, and no
+	// statement_timeout is configured server-side, so without this a system-database row
+	// delete blocked on a lock would hold a connection from the small system pool
+	// indefinitely. The lock's own bound counts from its grant, so the work under it
+	// ends 30 seconds before that whatever the wait was, and the drop keeps its own,
+	// more specific deadline.
 	deleteWorkspaceTimeout = 10 * time.Minute
+
+	// createWorkspaceTimeout bounds a workspace creation, which is detached from the
+	// caller: a client disconnecting mid-way must not leave a database without its row.
+	// Retrying an insert that failed, then cleaning up, run on bounds of their own in
+	// database.CreateWorkspaceDatabase, and may take that much more, within the lock's.
+	createWorkspaceTimeout = 5 * time.Minute
 )
 
 type workspaceRepository struct {
@@ -46,6 +54,27 @@ type workspaceRepository struct {
 	dbConfig          *config.DatabaseConfig
 	secretKey         string
 	connectionManager pkgDatabase.ConnectionManager
+
+	// createWorkspaceDatabase creates the database and registers the workspace under
+	// the name lock; nil means database.CreateWorkspaceDatabase. A seam for tests.
+	createWorkspaceDatabase func(ctx context.Context, cfg *config.DatabaseConfig, workspaceID string, row func(ctx context.Context) (database.WorkspaceRow, error), insert database.WorkspaceInsert) error
+	// workspaceDatabaseLock takes a workspace database's name lock; nil means
+	// database.WithWorkspaceDatabaseLock. A seam for tests.
+	workspaceDatabaseLock func(ctx context.Context, cfg *config.DatabaseConfig, dbName string, fn func(ctx context.Context, admin *sql.DB) error) error
+}
+
+func (r *workspaceRepository) createDatabase() func(ctx context.Context, cfg *config.DatabaseConfig, workspaceID string, row func(ctx context.Context) (database.WorkspaceRow, error), insert database.WorkspaceInsert) error {
+	if r.createWorkspaceDatabase != nil {
+		return r.createWorkspaceDatabase
+	}
+	return database.CreateWorkspaceDatabase
+}
+
+func (r *workspaceRepository) nameLock() func(ctx context.Context, cfg *config.DatabaseConfig, dbName string, fn func(ctx context.Context, admin *sql.DB) error) error {
+	if r.workspaceDatabaseLock != nil {
+		return r.workspaceDatabaseLock
+	}
+	return database.WithWorkspaceDatabaseLock
 }
 
 // NewWorkspaceRepository creates a new PostgreSQL workspace repository
@@ -74,19 +103,28 @@ func (r *workspaceRepository) checkWorkspaceIDExists(ctx context.Context, id str
 	return exists, nil
 }
 
-// Create creates a new workspace
+// Create creates a new workspace: its database, then its row, under the workspace's
+// name lock (see database.CreateWorkspaceDatabase). It returns
+// domain.ErrWorkspaceAlreadyExists for an ID a workspace has, and
+// *domain.ErrWorkspaceDatabaseNotEmpty for an ID whose leftover database holds tables.
 func (r *workspaceRepository) Create(ctx context.Context, workspace *domain.Workspace) error {
+	// Detached from the caller: a disconnecting client must not cut the creation off
+	// between the database and the row.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createWorkspaceTimeout)
+	defer cancel()
 
-	// Check if workspace ID already exists
+	// Fast path; the check that decides runs again inside the name lock.
 	exists, err := r.checkWorkspaceIDExists(ctx, workspace.ID)
 	if err != nil {
 		return err
 	}
 	if exists {
-		return fmt.Errorf("workspace with ID %s already exists", workspace.ID)
+		return domain.ErrWorkspaceAlreadyExists
 	}
 
-	now := time.Now().UTC()
+	// To the microsecond, as PostgreSQL stores it, so the stored row can be told for
+	// this creation's own.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	workspace.CreatedAt = now
 	workspace.UpdatedAt = now
 
@@ -94,52 +132,74 @@ func (r *workspaceRepository) Create(ctx context.Context, workspace *domain.Work
 		return err
 	}
 
-	// STEP 1: Create the workspace database FIRST
-	// If this fails (e.g., due to permissions), no system record is created
-	if err := r.CreateDatabase(ctx, workspace.ID); err != nil {
-		return fmt.Errorf("failed to create workspace database: %w", err)
-	}
-
-	// STEP 2: Now insert the workspace record into system database
-	// Marshal settings to JSON
-	settings, err := json.Marshal(workspace.Settings)
+	settings, integrations, err := r.workspaceDocuments(workspace)
 	if err != nil {
-		// Clean up: delete the database we just created
-		_ = r.DeleteDatabase(ctx, workspace.ID)
 		return err
 	}
 
-	// Marshal integrations to JSON
-	integrations, err := json.Marshal(workspace.Integrations)
-	if err != nil {
-		// Clean up: delete the database we just created
-		_ = r.DeleteDatabase(ctx, workspace.ID)
+	row := func(ctx context.Context) (database.WorkspaceRow, error) {
+		return r.workspaceRow(ctx, workspace)
+	}
+	insert := database.WorkspaceInsert{
+		DB:      r.systemDB,
+		Columns: []string{"name", "settings", "integrations", "created_at", "updated_at"},
+		Values:  []any{workspace.Name, settings, integrations, workspace.CreatedAt, workspace.UpdatedAt},
+	}
+
+	if err := r.createDatabase()(ctx, r.dbConfig, workspace.ID, row, insert); err != nil {
 		return err
 	}
 
-	query := `
-		INSERT INTO workspaces (id, name, settings, integrations, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`
-	_, err = r.systemDB.ExecContext(ctx, query,
-		workspace.ID,
-		workspace.Name,
-		settings,
-		integrations,
-		workspace.CreatedAt,
-		workspace.UpdatedAt,
-	)
-	if err != nil {
-		// Clean up: delete the database we just created
-		_ = r.DeleteDatabase(ctx, workspace.ID)
-		return err
-	}
+	// A request may have named this ID just before it existed: drop the cached
+	// "no such workspace" answer so the workspace is usable at once on this instance.
+	r.connectionManager.ForgetUnknownWorkspace(workspace.ID)
 
 	if err := workspace.AfterLoad(r.secretKey); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// workspaceRow reports the row registered under workspace's ID: none, the one this
+// creation inserted (told by its creation time, stamped to the microsecond the
+// TIMESTAMP column keeps), or another's. A creation asks it under the name lock before
+// its insert, where any row refuses the ID, and when its insert finds a row, where its
+// own (an earlier attempt that committed) is a success.
+func (r *workspaceRepository) workspaceRow(ctx context.Context, workspace *domain.Workspace) (database.WorkspaceRow, error) {
+	var createdAt time.Time
+	err := r.systemDB.QueryRowContext(ctx, `SELECT created_at FROM workspaces WHERE id = $1`, workspace.ID).Scan(&createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return database.WorkspaceRowAbsent, nil
+	}
+	if err != nil {
+		return database.WorkspaceRowAbsent, err
+	}
+	if createdAt.Equal(workspace.CreatedAt) {
+		return database.WorkspaceRowOurs, nil
+	}
+	return database.WorkspaceRowOther, nil
+}
+
+// workspaceDocuments marshals the settings and integrations of a workspace that went
+// through BeforeSave, refusing a credential the workspace uses that the secret key does
+// not open: once written, every load of the workspace would fail on it.
+func (r *workspaceRepository) workspaceDocuments(workspace *domain.Workspace) ([]byte, []byte, error) {
+	settings, err := json.Marshal(workspace.Settings)
+	if err != nil {
+		return nil, nil, err
+	}
+	integrations, err := json.Marshal(workspace.Integrations)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := domain.CheckStoredWorkspace(settings, integrations, r.secretKey); err != nil {
+		if errors.Is(err, crypto.ErrUndecryptable) {
+			return nil, nil, fmt.Errorf("%w: %v", domain.ErrStaleCredential, err)
+		}
+		return nil, nil, err
+	}
+	return settings, integrations, nil
 }
 
 func (r *workspaceRepository) GetByID(ctx context.Context, id string) (*domain.Workspace, error) {
@@ -199,6 +259,31 @@ func (r *workspaceRepository) GetWorkspaceByCustomDomain(ctx context.Context, ho
 	return workspace, nil
 }
 
+// ListCustomEndpoints returns the custom endpoint URL of every workspace that has one,
+// keyed by workspace ID, as stored: callers compare hosts, which the URL alone does not
+// normalise.
+func (r *workspaceRepository) ListCustomEndpoints(ctx context.Context) (map[string]string, error) {
+	rows, err := r.systemDB.QueryContext(ctx,
+		`SELECT id, settings->>'custom_endpoint_url' FROM workspaces WHERE COALESCE(settings->>'custom_endpoint_url', '') != ''`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list custom endpoints: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	endpoints := make(map[string]string)
+	for rows.Next() {
+		var id, endpoint string
+		if err := rows.Scan(&id, &endpoint); err != nil {
+			return nil, fmt.Errorf("failed to scan custom endpoint: %w", err)
+		}
+		endpoints[id] = endpoint
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list custom endpoints: %w", err)
+	}
+	return endpoints, nil
+}
+
 func (r *workspaceRepository) List(ctx context.Context) ([]*domain.Workspace, error) {
 	query := `
 		SELECT id, name, settings, integrations, created_at, updated_at
@@ -229,6 +314,167 @@ func (r *workspaceRepository) List(ctx context.Context) ([]*domain.Workspace, er
 	return workspaces, rows.Err()
 }
 
+// PatchIntegrationSESSettings merges patch into the SES settings of one integration.
+//
+// This exists because Update() marshals and writes the entire integrations array: two
+// concurrent writers (a console edit and a background write of provisioned state, say) each
+// read, modify and write the whole thing, so the last one wins and the other's change vanishes.
+// Merging server-owned fields in a single statement removes that race for them, and skips the
+// encryption round-trip Update() performs on every stored secret.
+func (r *workspaceRepository) PatchIntegrationSESSettings(ctx context.Context, workspaceID string, integrationID string, patch map[string]interface{}) error {
+	if len(patch) == 0 {
+		return nil
+	}
+
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		return fmt.Errorf("failed to encode SES settings patch: %w", err)
+	}
+
+	// The index of the integration is resolved in the same statement, so no read happens in Go.
+	const query = `
+		UPDATE workspaces AS w
+		SET integrations = jsonb_set(
+				w.integrations,
+				ARRAY[(target.idx - 1)::text, 'email_provider', 'ses'],
+				COALESCE(w.integrations -> (target.idx - 1)::int -> 'email_provider' -> 'ses', '{}'::jsonb) || $3::jsonb,
+				true
+			),
+			updated_at = $4
+		FROM (
+			SELECT e.ordinality AS idx
+			FROM workspaces inner_w,
+				 jsonb_array_elements(inner_w.integrations) WITH ORDINALITY AS e(elem, ordinality)
+			WHERE inner_w.id = $1 AND e.elem ->> 'id' = $2
+			LIMIT 1
+		) AS target
+		WHERE w.id = $1
+	`
+
+	result, err := r.systemDB.ExecContext(ctx, query, workspaceID, integrationID, encoded, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("failed to patch SES settings: %w", err)
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to read patch result: %w", err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("integration %s not found in workspace %s", integrationID, workspaceID)
+	}
+
+	return nil
+}
+
+// SetMCPSettings writes the workspace's MCP switch alone, with one statement, so it
+// neither reads nor rewrites any other setting.
+func (r *workspaceRepository) SetMCPSettings(ctx context.Context, workspaceID string, settings *domain.MCPSettings) error {
+	doc, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	result, err := r.systemDB.ExecContext(ctx, `
+		UPDATE workspaces
+		SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{mcp}', $2::jsonb), updated_at = $3
+		WHERE id = $1
+	`, workspaceID, doc, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return &domain.ErrWorkspaceNotFound{WorkspaceID: workspaceID}
+	}
+	return nil
+}
+
+// settingsKeepingDataRetention is the settings document Update writes, with the stored
+// data_retention kept (or kept absent).
+const settingsKeepingDataRetention = `(CASE WHEN workspaces.settings ? 'data_retention' THEN jsonb_set($2::jsonb, '{data_retention}', workspaces.settings->'data_retention') ELSE $2::jsonb - 'data_retention' END)`
+
+// settingsKeepingSingleWriterKeys is settingsKeepingDataRetention with the stored
+// bot_protection_integration_id kept (or kept absent) too.
+const settingsKeepingSingleWriterKeys = `(CASE WHEN workspaces.settings ? 'bot_protection_integration_id' THEN jsonb_set(` + settingsKeepingDataRetention + `, '{bot_protection_integration_id}', workspaces.settings->'bot_protection_integration_id') ELSE ` + settingsKeepingDataRetention + ` - 'bot_protection_integration_id' END)`
+
+// SetBotProtection writes the Turnstile integration that public sign-ups must pass, alone and
+// in one statement, if integrationID is still a Turnstile integration of the workspace; an
+// empty integrationID switches the protection off. It reports false when the integration is
+// gone, so the caller does not select an integration that no longer exists.
+func (r *workspaceRepository) SetBotProtection(ctx context.Context, workspaceID, integrationID string) (bool, error) {
+	result, err := r.systemDB.ExecContext(ctx, `
+		UPDATE workspaces
+		SET settings = CASE WHEN $2::text = '' THEN COALESCE(settings, '{}'::jsonb) - 'bot_protection_integration_id'
+			ELSE jsonb_set(COALESCE(settings, '{}'::jsonb), '{bot_protection_integration_id}', to_jsonb($2::text)) END,
+			updated_at = $3
+		WHERE id = $1
+		  AND ($2::text = '' OR EXISTS (
+			SELECT 1 FROM jsonb_array_elements(
+				CASE WHEN jsonb_typeof(integrations) = 'array' THEN integrations ELSE '[]'::jsonb END
+			) AS integration
+			WHERE integration->>'id' = $2::text AND integration->>'type' = 'turnstile'
+		  ))
+	`, workspaceID, integrationID, time.Now().UTC())
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rows > 0 {
+		return true, nil
+	}
+	var exists bool
+	if err := r.systemDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = $1)`, workspaceID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, &domain.ErrWorkspaceNotFound{WorkspaceID: workspaceID}
+	}
+	return false, nil
+}
+
+// SetDataRetentionSettings writes the workspace's data retention settings alone, if the
+// stored ones are still at expectedRevision, and stamps the next revision. It reports false
+// when another write came first: the caller reads again. Two saves, or a save and the
+// worker applying a due change, cannot silently overwrite each other.
+func (r *workspaceRepository) SetDataRetentionSettings(ctx context.Context, workspaceID string, expectedRevision int, settings *domain.DataRetentionSettings) (bool, error) {
+	next := *settings
+	next.Revision = expectedRevision + 1
+	doc, err := json.Marshal(&next)
+	if err != nil {
+		return false, err
+	}
+	result, err := r.systemDB.ExecContext(ctx, `
+		UPDATE workspaces
+		SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{data_retention}', $2::jsonb), updated_at = $3
+		WHERE id = $1 AND COALESCE((settings->'data_retention'->>'revision')::int, 0) = $4
+	`, workspaceID, doc, time.Now().UTC(), expectedRevision)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rows == 0 {
+		var exists bool
+		if err := r.systemDB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = $1)`, workspaceID).Scan(&exists); err != nil {
+			return false, err
+		}
+		if !exists {
+			return false, &domain.ErrWorkspaceNotFound{WorkspaceID: workspaceID}
+		}
+		return false, nil
+	}
+	settings.Revision = next.Revision
+	return true, nil
+}
+
 func (r *workspaceRepository) Update(ctx context.Context, workspace *domain.Workspace) error {
 	workspace.UpdatedAt = time.Now().UTC()
 
@@ -236,21 +482,30 @@ func (r *workspaceRepository) Update(ctx context.Context, workspace *domain.Work
 		return err
 	}
 
-	// Marshal settings to JSON
-	settings, err := json.Marshal(workspace.Settings)
+	settings, integrations, err := r.workspaceDocuments(workspace)
 	if err != nil {
 		return err
 	}
 
-	// Marshal integrations to JSON
-	integrations, err := json.Marshal(workspace.Integrations)
-	if err != nil {
-		return err
-	}
-
+	// Four settings have a single writer each, so a save made from a copy read earlier
+	// keeps their stored values: dkim_keys (UpdateDKIMKeys), so that a settings save
+	// cannot undo a key created, verified or downgraded meanwhile; mcp (SetMCPSettings),
+	// so that it cannot switch MCP back on; data_retention (SetDataRetentionSettings), so
+	// that it cannot undo a retention change or bring back a cancelled one;
+	// bot_protection_integration_id (SetBotProtection), so that it cannot switch sign-up
+	// protection back off or on. The row is re-read under its lock, so the values kept are
+	// the last committed ones.
 	query := `
 		UPDATE workspaces
-		SET name = $1, settings = $2, integrations = $3, updated_at = $4
+		SET name = $1,
+			settings = CASE
+				WHEN workspaces.settings ? 'dkim_keys'
+					THEN jsonb_set(
+						CASE WHEN workspaces.settings ? 'mcp' THEN jsonb_set(` + settingsKeepingSingleWriterKeys + `, '{mcp}', workspaces.settings->'mcp') ELSE ` + settingsKeepingSingleWriterKeys + ` - 'mcp' END,
+						'{dkim_keys}', workspaces.settings->'dkim_keys', true)
+				ELSE (CASE WHEN workspaces.settings ? 'mcp' THEN jsonb_set(` + settingsKeepingSingleWriterKeys + `, '{mcp}', workspaces.settings->'mcp') ELSE ` + settingsKeepingSingleWriterKeys + ` - 'mcp' END) - 'dkim_keys'
+			END,
+			integrations = $3, updated_at = $4
 		WHERE id = $5
 	`
 	result, err := r.systemDB.ExecContext(ctx, query,
@@ -287,12 +542,33 @@ func (r *workspaceRepository) Delete(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteWorkspaceTimeout)
 	defer cancel()
 
+	dbName, err := database.WorkspaceDatabaseName(r.dbConfig.Prefix, id)
+	if err != nil {
+		return err
+	}
+
+	// Under the workspace's name lock: a request arriving meanwhile waits, then finds
+	// the workspace gone and creates nothing, so the database cannot come back between
+	// the drop and the row deletion.
+	return r.nameLock()(ctx, r.dbConfig, dbName, func(lockCtx context.Context, _ *sql.DB) error {
+		// The bound above covers the wait for the lock; the work under it is bounded by
+		// the lock only, so the row deletion that must follow a drop is not cut short by
+		// a long wait.
+		workCtx, cancel := database.DetachedUnderLock(lockCtx, deleteWorkspaceTimeout)
+		defer cancel()
+		return r.deleteUnderLock(workCtx, id)
+	})
+}
+
+// deleteUnderLock drops a workspace's database, then deletes its rows. The caller holds
+// the workspace's name lock.
+func (r *workspaceRepository) deleteUnderLock(ctx context.Context, id string) error {
 	// Delete the workspace database first. Dropping is much likelier to fail than the
 	// row cleanup below — it needs an exclusive lock and is refused while a prepared
 	// transaction, an active replication slot or a backend it cannot terminate is
 	// attached — so it goes first, where a failure aborts the whole operation without
 	// having changed anything and the caller can simply retry.
-	if err := r.DeleteDatabase(ctx, id); err != nil {
+	if err := r.dropWorkspaceDatabase(ctx, id); err != nil {
 		return err
 	}
 
@@ -329,6 +605,14 @@ func (r *workspaceRepository) Delete(ctx context.Context, id string) error {
 	}
 	if rows == 0 {
 		return &domain.ErrWorkspaceNotFound{WorkspaceID: id}
+	}
+
+	// And its tasks, after the row. WorkspaceService.DeleteWorkspace deleted them before the
+	// database was dropped, but a restore of the permanent tasks (TaskRepository.
+	// RestorePermanentTasks) running since then can have created them again; a later one waits
+	// for the row lock taken above and then no longer sees the workspace.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE workspace_id = $1`, id); err != nil {
+		return fmt.Errorf("failed to delete tasks of workspace %s: %w", id, err)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -378,22 +662,14 @@ func (r *workspaceRepository) WithWorkspaceTransaction(ctx context.Context, work
 	return nil
 }
 
-func (r *workspaceRepository) CreateDatabase(ctx context.Context, workspaceID string) error {
-	// Use the utility function to ensure the database exists and initialize it
-	if err := database.EnsureWorkspaceDatabaseExists(r.dbConfig, workspaceID); err != nil {
+// dropWorkspaceDatabase drops a workspace's database, on the system database's
+// connection. The caller holds the workspace's name lock.
+func (r *workspaceRepository) dropWorkspaceDatabase(ctx context.Context, workspaceID string) error {
+	// The name the database was created under, as written: it is created quoted.
+	dbName, err := database.WorkspaceDatabaseName(r.dbConfig.Prefix, workspaceID)
+	if err != nil {
 		return err
 	}
-	return nil
-}
-
-func (r *workspaceRepository) DeleteDatabase(ctx context.Context, workspaceID string) error {
-	// Replace hyphens with underscores for PostgreSQL compatibility
-	safeID := strings.ReplaceAll(workspaceID, "-", "_")
-	// The database was created through an unquoted CREATE DATABASE, so PostgreSQL
-	// folded its name to lower case. Fold here too: a quoted mixed-case name would
-	// not match the database that actually exists, and IF EXISTS would turn that
-	// miss into a silent success, orphaning the database.
-	dbName := strings.ToLower(fmt.Sprintf("%s_ws_%s", r.dbConfig.Prefix, safeID))
 	quotedDBName := pq.QuoteIdentifier(dbName)
 
 	// Close the workspace connection pool
@@ -406,14 +682,15 @@ func (r *workspaceRepository) DeleteDatabase(ctx context.Context, workspaceID st
 	// then rejects every connection and is not recreated automatically, so only a
 	// manual drop recovers it. Detach from the caller's context so a disconnecting
 	// client cannot cancel the drop midway.
-	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropDatabaseTimeout)
+	// The drop also ends before the name lock the caller holds.
+	dropCtx, cancel := database.DetachedUnderLock(ctx, dropDatabaseTimeout)
 	defer cancel()
 
 	// WITH (FORCE) terminates the remaining backends and drops the database as one
 	// operation, which closes the race where a connection is re-established between
 	// terminating backends and dropping.
 	dropQuery := fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE)", quotedDBName)
-	_, err := r.systemDB.ExecContext(dropCtx, dropQuery)
+	_, err = r.systemDB.ExecContext(dropCtx, dropQuery)
 	if err == nil {
 		return nil
 	}
@@ -454,13 +731,20 @@ func (r *workspaceRepository) dropDatabaseWithoutForce(ctx context.Context, dbNa
 }
 
 func (r *workspaceRepository) AddUserToWorkspace(ctx context.Context, userWorkspace *domain.UserWorkspace) error {
+	return upsertUserWorkspaceRow(ctx, r.systemDB, userWorkspace)
+}
+
+// upsertUserWorkspaceRow writes a membership. Shared by AddUserToWorkspace and
+// by the OAuth repository, which creates an API key in the transaction of its
+// grant.
+func upsertUserWorkspaceRow(ctx context.Context, exec sqlExecer, userWorkspace *domain.UserWorkspace) error {
 	query := `
 		INSERT INTO user_workspaces (user_id, workspace_id, role, permissions, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (user_id, workspace_id) DO UPDATE
 		SET role = $3, permissions = $4, updated_at = $6
 	`
-	_, err := r.systemDB.ExecContext(ctx, query,
+	_, err := exec.ExecContext(ctx, query,
 		userWorkspace.UserID,
 		userWorkspace.WorkspaceID,
 		userWorkspace.Role,
@@ -553,7 +837,12 @@ func (r *workspaceRepository) UpdateUserWorkspacePermissions(ctx context.Context
 	return nil
 }
 
-// CreateInvitation creates a new workspace invitation or updates an existing one
+// CreateInvitation creates a new workspace invitation or updates an existing one.
+//
+// An existing row for the address, pending or expired, keeps its id and created_at, and
+// both are written back onto invitation: the caller signs the invitation link with
+// invitation.ID, so keeping the freshly generated id would mail a link to a row that
+// does not exist.
 func (r *workspaceRepository) CreateInvitation(ctx context.Context, invitation *domain.WorkspaceInvitation) error {
 	query := `
 		INSERT INTO workspace_invitations (id, workspace_id, inviter_id, email, permissions, expires_at, created_at, updated_at)
@@ -563,8 +852,9 @@ func (r *workspaceRepository) CreateInvitation(ctx context.Context, invitation *
 			permissions = EXCLUDED.permissions,
 			expires_at = EXCLUDED.expires_at,
 			updated_at = EXCLUDED.updated_at
+		RETURNING id, created_at
 	`
-	_, err := r.systemDB.ExecContext(
+	err := r.systemDB.QueryRowContext(
 		ctx,
 		query,
 		invitation.ID,
@@ -575,7 +865,7 @@ func (r *workspaceRepository) CreateInvitation(ctx context.Context, invitation *
 		invitation.ExpiresAt,
 		invitation.CreatedAt,
 		invitation.UpdatedAt,
-	)
+	).Scan(&invitation.ID, &invitation.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("failed to create or update invitation: %w", err)
 	}
@@ -602,20 +892,22 @@ func (r *workspaceRepository) GetInvitationByID(ctx context.Context, id string) 
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("invitation not found")
+			return nil, domain.ErrInvitationNotFound
 		}
 		return nil, err
 	}
 	return &invitation, nil
 }
 
-// GetInvitationByEmail retrieves a workspace invitation by workspace ID and email
+// GetInvitationByEmail retrieves the workspace's invitation for email, expired or not,
+// matched case-insensitively — invitations keep the address as the owner typed it. When case
+// variants coexist it returns the most recently sent. No invitation is ErrInvitationNotFound.
 func (r *workspaceRepository) GetInvitationByEmail(ctx context.Context, workspaceID, email string) (*domain.WorkspaceInvitation, error) {
 	query := `
 		SELECT id, workspace_id, inviter_id, email, permissions, expires_at, created_at, updated_at
 		FROM workspace_invitations
-		WHERE workspace_id = $1 AND email = $2
-		ORDER BY created_at DESC
+		WHERE workspace_id = $1 AND LOWER(email) = LOWER($2)
+		ORDER BY updated_at DESC
 		LIMIT 1
 	`
 	var invitation domain.WorkspaceInvitation
@@ -631,7 +923,7 @@ func (r *workspaceRepository) GetInvitationByEmail(ctx context.Context, workspac
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("invitation not found")
+			return nil, domain.ErrInvitationNotFound
 		}
 		return nil, err
 	}
@@ -698,6 +990,62 @@ func (r *workspaceRepository) DeleteInvitation(ctx context.Context, id string) e
 	return nil
 }
 
+// DeleteInvitationByEmail deletes the workspace's invitations for email, matched
+// case-insensitively. Deleting nothing is not an error: callers clear the invitations of an
+// address they have just seated, and most such addresses never had one.
+func (r *workspaceRepository) DeleteInvitationByEmail(ctx context.Context, workspaceID, email string) error {
+	query := `DELETE FROM workspace_invitations WHERE workspace_id = $1 AND LOWER(email) = LOWER($2)`
+	if _, err := r.systemDB.ExecContext(ctx, query, workspaceID, email); err != nil {
+		return fmt.Errorf("failed to delete invitation by email: %w", err)
+	}
+	return nil
+}
+
+// ListPendingInvitationsForEmail returns the live invitations addressed to email, matched
+// case-insensitively because invitations keep the address as the owner typed it. One per
+// workspace — the most recently sent — with the workspace's name and the inviter's name
+// (their email when they set none), ordered by workspace name.
+func (r *workspaceRepository) ListPendingInvitationsForEmail(ctx context.Context, email string) ([]*domain.PendingInvitation, error) {
+	query := `
+		SELECT id, workspace_id, workspace_name, inviter_name, expires_at FROM (
+			SELECT DISTINCT ON (i.workspace_id)
+				i.id, i.workspace_id, w.name AS workspace_name,
+				COALESCE(NULLIF(u.name, ''), u.email, '') AS inviter_name,
+				i.expires_at
+			FROM workspace_invitations i
+			JOIN workspaces w ON w.id = i.workspace_id
+			LEFT JOIN users u ON u.id = i.inviter_id
+			WHERE LOWER(i.email) = LOWER($1) AND i.expires_at > NOW() AT TIME ZONE 'UTC'
+			ORDER BY i.workspace_id, i.updated_at DESC
+		) pending
+		ORDER BY workspace_name, workspace_id
+	`
+	rows, err := r.systemDB.QueryContext(ctx, query, email)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list pending invitations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	invitations := []*domain.PendingInvitation{}
+	for rows.Next() {
+		var invitation domain.PendingInvitation
+		if err := rows.Scan(
+			&invitation.ID,
+			&invitation.WorkspaceID,
+			&invitation.WorkspaceName,
+			&invitation.InviterName,
+			&invitation.ExpiresAt,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan pending invitation: %w", err)
+		}
+		invitations = append(invitations, &invitation)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating pending invitations: %w", err)
+	}
+	return invitations, nil
+}
+
 // IsUserWorkspaceMember checks if a user is a member of a workspace
 func (r *workspaceRepository) IsUserWorkspaceMember(ctx context.Context, userID, workspaceID string) (bool, error) {
 	query := `
@@ -715,14 +1063,21 @@ func (r *workspaceRepository) IsUserWorkspaceMember(ctx context.Context, userID,
 
 // CountWorkspaceMembersAndInvitations returns the count of current human members
 // plus non-expired pending invitations. API key users are excluded from the count.
-func (r *workspaceRepository) CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID string) (int, error) {
+//
+// The invitations addressed to excludeEmail are left out: they are the seat a resend
+// refreshes or an acceptance converts, so callers compare the result with MAX_USERS
+// directly. The address is matched case-insensitively — invitations keep it as the owner
+// typed it — and "" leaves out none. expires_at holds UTC wall-clock time in a column
+// without a time zone, so it is compared with NOW() at UTC — a bare NOW() would be read in
+// the session's TimeZone and shift every expiry by its offset.
+func (r *workspaceRepository) CountWorkspaceMembersAndInvitations(ctx context.Context, workspaceID, excludeEmail string) (int, error) {
 	query := `
 		SELECT
 			(SELECT COUNT(*) FROM user_workspaces uw JOIN users u ON uw.user_id = u.id WHERE uw.workspace_id = $1 AND u.type != 'api_key') +
-			(SELECT COUNT(*) FROM workspace_invitations WHERE workspace_id = $1 AND expires_at > NOW())
+			(SELECT COUNT(*) FROM workspace_invitations WHERE workspace_id = $1 AND LOWER(email) <> LOWER($2) AND expires_at > NOW() AT TIME ZONE 'UTC')
 	`
 	var count int
-	err := r.systemDB.QueryRowContext(ctx, query, workspaceID).Scan(&count)
+	err := r.systemDB.QueryRowContext(ctx, query, workspaceID, excludeEmail).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count workspace members and invitations: %w", err)
 	}
@@ -742,7 +1097,7 @@ func (r *workspaceRepository) CountWorkspaces(ctx context.Context) (int, error) 
 // GetWorkspaceUsersWithEmail returns all users for a workspace including email information
 func (r *workspaceRepository) GetWorkspaceUsersWithEmail(ctx context.Context, workspaceID string) ([]*domain.UserWorkspaceWithEmail, error) {
 	query := `
-		SELECT uw.user_id, uw.workspace_id, uw.role, uw.permissions, uw.created_at, uw.updated_at, u.email, u.type, u.language
+		SELECT uw.user_id, uw.workspace_id, uw.role, uw.permissions, uw.created_at, uw.updated_at, u.email, u.type, u.language, COALESCE(u.name, '')
 		FROM user_workspaces uw
 		JOIN users u ON uw.user_id = u.id
 		WHERE uw.workspace_id = $1
@@ -766,6 +1121,7 @@ func (r *workspaceRepository) GetWorkspaceUsersWithEmail(ctx context.Context, wo
 			&uw.Email,
 			&uw.Type,
 			&uw.Language,
+			&uw.Name,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan user workspace with email: %w", err)

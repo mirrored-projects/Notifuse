@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"time"
@@ -45,6 +46,25 @@ type Segment struct {
 	DBCreatedAt    time.Time  `json:"db_created_at"`
 	DBUpdatedAt    time.Time  `json:"db_updated_at"`
 	UsersCount     int        `json:"users_count"` // joined server-side
+	// LastError is the last failure of the segment's computation (a build or the contact queue),
+	// until a computation clears it. Membership may be incomplete while it is set.
+	LastError   *SegmentLastError `json:"last_error,omitempty"`
+	LastErrorAt *time.Time        `json:"last_error_at,omitempty"`
+}
+
+// RedactForContactsAccess removes from the segment's last error what only a reader of contacts
+// may see: the contact's email, the value it holds, and the database's message, which quotes the
+// value. The column, the path, the type and the kind stay. The error is copied, so a segment
+// sharing it is not changed.
+func (s *Segment) RedactForContactsAccess() {
+	if s.LastError == nil {
+		return
+	}
+	redacted := *s.LastError
+	redacted.Email = ""
+	redacted.Value = ""
+	redacted.Cause = ""
+	s.LastError = &redacted
 }
 
 // ContactSegment represents the relationship between a contact and a segment
@@ -54,6 +74,18 @@ type ContactSegment struct {
 	Version    int64     `json:"version"`
 	MatchedAt  time.Time `json:"matched_at"`
 	ComputedAt time.Time `json:"computed_at"`
+}
+
+// SegmentContactDetail is one segment membership expanded with the contact record
+// behind it, carrying the moment the contact entered the segment.
+//
+// It exists for callers that need the *most recent* joiners as whole contacts —
+// a polling integration building sample records, for instance. The email-only
+// listing forces such a caller into one contact lookup per address, and the emails
+// alone carry no join time to sort on.
+type SegmentContactDetail struct {
+	Contact   *Contact  `json:"contact"`
+	MatchedAt time.Time `json:"matched_at"`
 }
 
 // Validate performs validation on the segment fields
@@ -128,12 +160,15 @@ type dbSegment struct {
 	DBUpdatedAt    time.Time
 }
 
-// ScanSegment scans a segment from the database
+// ScanSegment scans a segment from the database. The columns are those of dbSegment, then
+// users_count, last_error and last_error_at.
 func ScanSegment(scanner interface {
 	Scan(dest ...interface{}) error
 }) (*Segment, error) {
 	var dbs dbSegment
 	var usersCount int
+	var lastError []byte
+	var lastErrorAt *time.Time
 	if err := scanner.Scan(
 		&dbs.ID,
 		&dbs.Name,
@@ -148,6 +183,8 @@ func ScanSegment(scanner interface {
 		&dbs.DBCreatedAt,
 		&dbs.DBUpdatedAt,
 		&usersCount,
+		&lastError,
+		&lastErrorAt,
 	); err != nil {
 		return nil, err
 	}
@@ -172,6 +209,15 @@ func ScanSegment(scanner interface {
 		DBCreatedAt:    dbs.DBCreatedAt,
 		DBUpdatedAt:    dbs.DBUpdatedAt,
 		UsersCount:     usersCount,
+	}
+
+	if lastError != nil {
+		var recorded SegmentLastError
+		if err := json.Unmarshal(lastError, &recorded); err != nil {
+			return nil, fmt.Errorf("failed to parse segment last error: %w", err)
+		}
+		s.LastError = &recorded
+		s.LastErrorAt = lastErrorAt
 	}
 
 	return s, nil
@@ -410,6 +456,11 @@ type SegmentService interface {
 
 	// GetSegmentContacts retrieves the contacts belonging to a segment
 	GetSegmentContacts(ctx context.Context, workspaceID, segmentID string, limit, offset int) ([]string, error)
+
+	// GetSegmentContactDetails retrieves the contacts belonging to a segment as
+	// whole records, most recently joined first. Gated exactly like
+	// GetSegmentContacts: it answers the same question with more of the contact.
+	GetSegmentContactDetails(ctx context.Context, workspaceID, segmentID string, limit, offset int) ([]*SegmentContactDetail, error)
 }
 
 type SegmentRepository interface {
@@ -434,14 +485,26 @@ type SegmentRepository interface {
 	// RemoveContactFromSegment removes a contact from a segment
 	RemoveContactFromSegment(ctx context.Context, workspaceID string, email string, segmentID string) error
 
+	// DeleteForEmail removes every segment membership a contact has.
+	//
+	// Separate from RemoveContactFromSegment because erasure does not know which
+	// segments the contact was in, and enumerating them first would race with the
+	// queue processor.
+	DeleteForEmail(ctx context.Context, workspaceID string, email string) error
+
 	// RemoveOldMemberships removes contact_segment records with old versions
 	RemoveOldMemberships(ctx context.Context, workspaceID string, segmentID string, currentVersion int64) error
 
-	// GetContactSegments retrieves all segments a contact belongs to
+	// GetContactSegments retrieves all segments a contact belongs to, without their last error:
+	// a contact's own page has no use for another contact's value.
 	GetContactSegments(ctx context.Context, workspaceID string, email string) ([]*Segment, error)
 
 	// GetSegmentContactCount gets the count of contacts in a segment
 	GetSegmentContactCount(ctx context.Context, workspaceID string, segmentID string) (int, error)
+
+	// GetSegmentContactDetails retrieves segment members joined to their contact
+	// records, ordered by join time descending.
+	GetSegmentContactDetails(ctx context.Context, workspaceID string, segmentID string, limit, offset int) ([]*SegmentContactDetail, error)
 
 	// PreviewSegment executes a segment query and returns the count of matching contacts
 	PreviewSegment(ctx context.Context, workspaceID string, sqlQuery string, args []interface{}, limit int) (int, error)
@@ -451,6 +514,31 @@ type SegmentRepository interface {
 
 	// UpdateRecomputeAfter updates only the recompute_after field for a segment
 	UpdateRecomputeAfter(ctx context.Context, workspaceID string, segmentID string, recomputeAfter *time.Time) error
+
+	// StartRecompute moves an active segment at fromVersion to the next version and marks it
+	// building, so the rebuild that follows writes its memberships at a generation of its own and
+	// RemoveOldMemberships can drop every row that rebuild did not rewrite. It returns false when
+	// the segment is no longer active at fromVersion (edited, deleted or already rebuilding).
+	StartRecompute(ctx context.Context, workspaceID string, segmentID string, fromVersion int64) (bool, error)
+
+	// UpdateSegmentStatus sets the status of a segment that is still at version and not deleted,
+	// leaving every other column alone. It returns false when the segment moved to another version
+	// or was deleted.
+	UpdateSegmentStatus(ctx context.Context, workspaceID string, segmentID string, version int64, status string) (bool, error)
+
+	// ReleaseSegmentWithError sets a segment still at version and not deleted back to active and
+	// records lastError on it, in one write; a nil lastError clears the recorded one. It returns
+	// false when the segment moved to another version or was deleted.
+	ReleaseSegmentWithError(ctx context.Context, workspaceID string, segmentID string, version int64, lastError *SegmentLastError) (bool, error)
+
+	// SetSegmentLastError records lastError on a segment still at version, not deleted, and
+	// holding no error yet: the first error recorded stays until it is cleared. It returns false
+	// when nothing was written.
+	SetSegmentLastError(ctx context.Context, workspaceID string, segmentID string, version int64, lastError *SegmentLastError) (bool, error)
+
+	// ClearSegmentLastErrorForEmail clears the error of a segment still at version when the
+	// contact queue recorded it for email. It returns false when nothing was cleared.
+	ClearSegmentLastErrorForEmail(ctx context.Context, workspaceID string, segmentID string, version int64, email string) (bool, error)
 }
 
 // ErrSegmentNotFound is returned when a segment is not found

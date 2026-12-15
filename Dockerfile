@@ -16,8 +16,10 @@ RUN npm config set fetch-retries 5 && \
 # Copy frontend source code
 COPY console/ ./
 
-# Extract and compile i18n translations, then build frontend
-RUN npx lingui extract --clean && npm run build
+# Extract i18n catalogs (picks up the fork's own strings), then build the frontend in
+# production mode. Node's default heap is about 2 GB on a host with less than 16 GB of
+# memory, which the console's type check and bundle outgrow: give it 4 GB.
+RUN npx lingui extract --clean && NODE_OPTIONS=--max-old-space-size=4096 npm run build
 
 # Stage 2: Build the notification center frontend
 FROM node:22-alpine AS notification-center-builder
@@ -40,8 +42,28 @@ COPY notification_center/ ./
 # Build notification center in production mode
 RUN npm run build
 
+# Stage 2b: Build the web analytics browser SDK (embedded into the Go binary)
+FROM node:22-alpine AS web-analytics-sdk-builder
+
+WORKDIR /build/web_analytics_sdk
+
+COPY web_analytics_sdk/package*.json ./
+
+RUN npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000 && \
+    npm ci
+
+COPY web_analytics_sdk/ ./
+
+# The SDK version is read from the Go config at build time (single source of
+# truth for the release), so that file must be present in this stage too.
+COPY config/config.go /build/config/config.go
+
+RUN npm run build
+
 # Stage 3: Build the Go binary (pure Go, no CGO needed)
-FROM golang:1.25-alpine AS backend-builder
+FROM golang:1.26-alpine AS backend-builder
 
 # Set working directory
 WORKDIR /build
@@ -60,26 +82,49 @@ COPY cmd/ cmd/
 COPY config/ config/
 COPY internal/ internal/
 COPY pkg/ pkg/
+# The root package embeds the bundled OpenAPI document served at /api/openapi.json.
+COPY openapi.go openapi.json ./
 
-# Build the application with CGO disabled (pure Go)
+# Build the application with CGO disabled (pure Go). GIT_COMMIT, passed by the Docker workflows, goes into
+# the binary so the startup log names the commit (config.GitCommit); empty when the argument is not given.
+ARG GIT_COMMIT=""
 ENV CGO_ENABLED=0
 ENV GOOS=linux
-RUN go build -ldflags="-s -w" -o /tmp/server ./cmd/api
+RUN go build -ldflags="-s -w -X github.com/Notifuse/notifuse/config.GitCommit=${GIT_COMMIT}" -o /tmp/server ./cmd/api
 
 # Stage 4: Create the runtime container (Alpine for smaller image)
-FROM alpine:3.19
+FROM alpine:3.24
 
-# Add necessary runtime packages
-RUN apk add --no-cache \
+# Labels belong on the image that ships, not on a builder stage: a registry scanner reads
+# the final manifest. BUSL-1.1 is the SPDX identifier for the Licensed Work; the AGPL half
+# travels as its own file below, because /licenses is the directory a scanner opens.
+LABEL org.opencontainers.image.title="Notifuse" \
+      org.opencontainers.image.source="https://github.com/Notifuse/notifuse" \
+      org.opencontainers.image.licenses="BUSL-1.1"
+
+# Add necessary runtime packages.
+#
+# The upgrade is not decoration. The published alpine tag is rebuilt on its own schedule
+# and routinely trails its own repository by a patch or two, so a registry scanner reads
+# CVEs off the base image that the branch has already fixed and blocks the pull over a
+# package the mirror would hand us patched. Upgrading first pins the image to the branch's
+# current security level at build time rather than to whenever the tag was last rebuilt.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache \
     ca-certificates \
     tzdata \
     postgresql-client
 
 # Create application directory structure
 WORKDIR /app
-RUN mkdir -p /app/console/dist /app/notification_center/dist /app/data
+RUN mkdir -p /app/console/dist /app/notification_center/dist /app/web_analytics_sdk/dist /app/data /app/geoip
 
 # Copy the binary from the builder stage
+# The licence texts, in the directory a registry scanner opens. Both are needed: the image
+# carries BSL bytes and AGPL bytes, and shipping only one of them misdescribes what is inside.
+COPY LICENSE /licenses/LICENSE
+COPY web_analytics_sdk/LICENSE /licenses/web_analytics_sdk-LICENSE
+
 COPY --from=backend-builder /tmp/server /app/server
 
 # Copy the built console files
@@ -87,6 +132,25 @@ COPY --from=console-frontend-builder /build/console/dist/ /app/console/dist/
 
 # Copy the built notification center files
 COPY --from=notification-center-builder /build/notification_center/dist/ /app/notification_center/dist/
+
+# Ship the web analytics browser SDK as a static asset, not inside the binary.
+# The bundle links ua-parser-js (AGPL-3.0-or-later), so embedding it would
+# carry that code into the server binary itself; served from disk, the licence
+# boundary stays at web_analytics_sdk/, which carries its own LICENSE and
+# NOTICE. The server looks it up relative to its working directory (/app) and
+# simply does not register /na.js if it is missing.
+COPY --from=web-analytics-sdk-builder /build/web_analytics_sdk/dist/notifuse-analytics.min.js /app/web_analytics_sdk/dist/notifuse-analytics.min.js
+COPY web_analytics_sdk/LICENSE /app/web_analytics_sdk/LICENSE
+COPY web_analytics_sdk/NOTICE /app/web_analytics_sdk/NOTICE
+
+# Ship the MaxMind GeoLite2 City database so web analytics resolves locations
+# with no configuration. NOT under /app/data: compose bind-mounts the host's
+# ./data over that directory, which would hide anything the image put there.
+# A fresher database dropped in the mounted ./data takes precedence (see
+# geoip.DefaultPaths), as does GEOIP_DB_PATH, neither needing a rebuild.
+# This product includes GeoLite2 data created by MaxMind, available from
+# https://www.maxmind.com.
+COPY data/GeoLite2-City.mmdb /app/geoip/GeoLite2-City.mmdb
 
 # Expose the application ports
 EXPOSE 8080

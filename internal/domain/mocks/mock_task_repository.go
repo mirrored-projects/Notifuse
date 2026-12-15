@@ -93,6 +93,21 @@ func (mr *MockTaskRepositoryMockRecorder) DeleteAll(arg0, arg1 interface{}) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteAll", reflect.TypeOf((*MockTaskRepository)(nil).DeleteAll), arg0, arg1)
 }
 
+// DeleteBroadcastTasksTx mocks base method.
+func (m *MockTaskRepository) DeleteBroadcastTasksTx(arg0 context.Context, arg1 *sql.Tx, arg2, arg3 string) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteBroadcastTasksTx", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteBroadcastTasksTx indicates an expected call of DeleteBroadcastTasksTx.
+func (mr *MockTaskRepositoryMockRecorder) DeleteBroadcastTasksTx(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteBroadcastTasksTx", reflect.TypeOf((*MockTaskRepository)(nil).DeleteBroadcastTasksTx), arg0, arg1, arg2, arg3)
+}
+
 // Get mocks base method.
 func (m *MockTaskRepository) Get(arg0 context.Context, arg1, arg2 string) (*domain.Task, error) {
 	m.ctrl.T.Helper()
@@ -271,31 +286,31 @@ func (mr *MockTaskRepositoryMockRecorder) MarkAsFailedTx(arg0, arg1, arg2, arg3,
 }
 
 // MarkAsPaused mocks base method.
-func (m *MockTaskRepository) MarkAsPaused(arg0 context.Context, arg1, arg2 string, arg3 time.Time, arg4 float64, arg5 *domain.TaskState) error {
+func (m *MockTaskRepository) MarkAsPaused(arg0 context.Context, arg1, arg2 string, arg3 time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "MarkAsPaused", arg0, arg1, arg2, arg3, arg4, arg5)
+	ret := m.ctrl.Call(m, "MarkAsPaused", arg0, arg1, arg2, arg3)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // MarkAsPaused indicates an expected call of MarkAsPaused.
-func (mr *MockTaskRepositoryMockRecorder) MarkAsPaused(arg0, arg1, arg2, arg3, arg4, arg5 interface{}) *gomock.Call {
+func (mr *MockTaskRepositoryMockRecorder) MarkAsPaused(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsPaused", reflect.TypeOf((*MockTaskRepository)(nil).MarkAsPaused), arg0, arg1, arg2, arg3, arg4, arg5)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsPaused", reflect.TypeOf((*MockTaskRepository)(nil).MarkAsPaused), arg0, arg1, arg2, arg3)
 }
 
 // MarkAsPausedTx mocks base method.
-func (m *MockTaskRepository) MarkAsPausedTx(arg0 context.Context, arg1 *sql.Tx, arg2, arg3 string, arg4 time.Time, arg5 float64, arg6 *domain.TaskState) error {
+func (m *MockTaskRepository) MarkAsPausedTx(arg0 context.Context, arg1 *sql.Tx, arg2, arg3 string, arg4 time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "MarkAsPausedTx", arg0, arg1, arg2, arg3, arg4, arg5, arg6)
+	ret := m.ctrl.Call(m, "MarkAsPausedTx", arg0, arg1, arg2, arg3, arg4)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // MarkAsPausedTx indicates an expected call of MarkAsPausedTx.
-func (mr *MockTaskRepositoryMockRecorder) MarkAsPausedTx(arg0, arg1, arg2, arg3, arg4, arg5, arg6 interface{}) *gomock.Call {
+func (mr *MockTaskRepositoryMockRecorder) MarkAsPausedTx(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsPausedTx", reflect.TypeOf((*MockTaskRepository)(nil).MarkAsPausedTx), arg0, arg1, arg2, arg3, arg4, arg5, arg6)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsPausedTx", reflect.TypeOf((*MockTaskRepository)(nil).MarkAsPausedTx), arg0, arg1, arg2, arg3, arg4)
 }
 
 // MarkAsPending mocks base method.
@@ -354,6 +369,91 @@ func (mr *MockTaskRepositoryMockRecorder) MarkAsRunningTx(arg0, arg1, arg2, arg3
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAsRunningTx", reflect.TypeOf((*MockTaskRepository)(nil).MarkAsRunningTx), arg0, arg1, arg2, arg3, arg4)
 }
 
+// ReleaseTask mocks base method.
+func (m *MockTaskRepository) ReleaseTask(arg0 context.Context, arg1, arg2, arg3 string, arg4 time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseTask", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReleaseTask indicates an expected call of ReleaseTask.
+func (mr *MockTaskRepositoryMockRecorder) ReleaseTask(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseTask", reflect.TypeOf((*MockTaskRepository)(nil).ReleaseTask), arg0, arg1, arg2, arg3, arg4)
+}
+
+// ReleaseTaskTx mocks base method.
+func (m *MockTaskRepository) ReleaseTaskTx(arg0 context.Context, arg1 *sql.Tx, arg2, arg3, arg4 string, arg5 time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseTaskTx", arg0, arg1, arg2, arg3, arg4, arg5)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReleaseTaskTx indicates an expected call of ReleaseTaskTx.
+func (mr *MockTaskRepositoryMockRecorder) ReleaseTaskTx(arg0, arg1, arg2, arg3, arg4, arg5 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseTaskTx", reflect.TypeOf((*MockTaskRepository)(nil).ReleaseTaskTx), arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
+// RequeueTask mocks base method.
+func (m *MockTaskRepository) RequeueTask(arg0 context.Context, arg1, arg2 string, arg3 domain.TaskStatus, arg4 time.Time, arg5 float64, arg6 *domain.TaskState) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RequeueTask", arg0, arg1, arg2, arg3, arg4, arg5, arg6)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RequeueTask indicates an expected call of RequeueTask.
+func (mr *MockTaskRepositoryMockRecorder) RequeueTask(arg0, arg1, arg2, arg3, arg4, arg5, arg6 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequeueTask", reflect.TypeOf((*MockTaskRepository)(nil).RequeueTask), arg0, arg1, arg2, arg3, arg4, arg5, arg6)
+}
+
+// ResetBroadcastTaskTx mocks base method.
+func (m *MockTaskRepository) ResetBroadcastTaskTx(arg0 context.Context, arg1 *sql.Tx, arg2, arg3 string, arg4 *domain.TaskState, arg5 time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResetBroadcastTaskTx", arg0, arg1, arg2, arg3, arg4, arg5)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ResetBroadcastTaskTx indicates an expected call of ResetBroadcastTaskTx.
+func (mr *MockTaskRepositoryMockRecorder) ResetBroadcastTaskTx(arg0, arg1, arg2, arg3, arg4, arg5 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResetBroadcastTaskTx", reflect.TypeOf((*MockTaskRepository)(nil).ResetBroadcastTaskTx), arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
+// ResetRetryBudget mocks base method.
+func (m *MockTaskRepository) ResetRetryBudget(arg0 context.Context, arg1, arg2 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResetRetryBudget", arg0, arg1, arg2)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ResetRetryBudget indicates an expected call of ResetRetryBudget.
+func (mr *MockTaskRepositoryMockRecorder) ResetRetryBudget(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResetRetryBudget", reflect.TypeOf((*MockTaskRepository)(nil).ResetRetryBudget), arg0, arg1, arg2)
+}
+
+// RestorePermanentTasks mocks base method.
+func (m *MockTaskRepository) RestorePermanentTasks(arg0 context.Context, arg1 string) (domain.PermanentTaskRestore, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestorePermanentTasks", arg0, arg1)
+	ret0, _ := ret[0].(domain.PermanentTaskRestore)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RestorePermanentTasks indicates an expected call of RestorePermanentTasks.
+func (mr *MockTaskRepositoryMockRecorder) RestorePermanentTasks(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestorePermanentTasks", reflect.TypeOf((*MockTaskRepository)(nil).RestorePermanentTasks), arg0, arg1)
+}
+
 // SaveState mocks base method.
 func (m *MockTaskRepository) SaveState(arg0 context.Context, arg1, arg2 string, arg3 float64, arg4 *domain.TaskState) error {
 	m.ctrl.T.Helper()
@@ -408,6 +508,21 @@ func (m *MockTaskRepository) UpdateTx(arg0 context.Context, arg1 *sql.Tx, arg2 s
 func (mr *MockTaskRepositoryMockRecorder) UpdateTx(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateTx", reflect.TypeOf((*MockTaskRepository)(nil).UpdateTx), arg0, arg1, arg2, arg3)
+}
+
+// WakeTask mocks base method.
+func (m *MockTaskRepository) WakeTask(arg0 context.Context, arg1, arg2 string, arg3 time.Time) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WakeTask", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// WakeTask indicates an expected call of WakeTask.
+func (mr *MockTaskRepositoryMockRecorder) WakeTask(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WakeTask", reflect.TypeOf((*MockTaskRepository)(nil).WakeTask), arg0, arg1, arg2, arg3)
 }
 
 // WithTransaction mocks base method.

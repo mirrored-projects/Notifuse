@@ -2,7 +2,10 @@ package repository
 
 import (
 	"context"
+	"database/sql/driver"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -511,7 +514,7 @@ func TestInboundWebhookEventRepository_DeleteForEmail(t *testing.T) {
 			GetConnection(gomock.Any(), workspaceID).
 			Return(db, nil)
 
-		mock.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1 WHERE recipient_email = \$2`).
+		mock.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1, raw_payload = '\{\}', bounce_diagnostic = NULL WHERE recipient_email = \$2`).
 			WithArgs(redactedEmail, email).
 			WillReturnResult(sqlmock.NewResult(0, 3))
 
@@ -533,7 +536,7 @@ func TestInboundWebhookEventRepository_DeleteForEmail(t *testing.T) {
 			GetConnection(gomock.Any(), workspaceID).
 			Return(db2, nil)
 
-		mock2.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1 WHERE recipient_email = \$2`).
+		mock2.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1, raw_payload = '\{\}', bounce_diagnostic = NULL WHERE recipient_email = \$2`).
 			WithArgs(redactedEmail, email).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 
@@ -566,7 +569,7 @@ func TestInboundWebhookEventRepository_DeleteForEmail(t *testing.T) {
 			GetConnection(gomock.Any(), workspaceID).
 			Return(db3, nil)
 
-		mock3.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1 WHERE recipient_email = \$2`).
+		mock3.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1, raw_payload = '\{\}', bounce_diagnostic = NULL WHERE recipient_email = \$2`).
 			WithArgs(redactedEmail, email).
 			WillReturnError(errors.New("execution error"))
 
@@ -586,7 +589,7 @@ func TestInboundWebhookEventRepository_DeleteForEmail(t *testing.T) {
 			GetConnection(gomock.Any(), workspaceID).
 			Return(db4, nil)
 
-		mock4.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1 WHERE recipient_email = \$2`).
+		mock4.ExpectExec(`UPDATE inbound_webhook_events SET recipient_email = \$1, raw_payload = '\{\}', bounce_diagnostic = NULL WHERE recipient_email = \$2`).
 			WithArgs(redactedEmail, email).
 			WillReturnResult(sqlmock.NewErrorResult(errors.New("rows affected error")))
 
@@ -618,7 +621,7 @@ func TestCountConsecutiveSoftBounces_NoPriorDelivery(t *testing.T) {
 
 	// No prior delivery row exists in message_history → LEFT JOIN yields NULL ts
 	// → window is the full event history (timestamp > epoch).
-	mock.ExpectQuery(`WITH last_delivery .* FROM inbound_webhook_events e\s+LEFT JOIN last_delivery d`).
+	mock.ExpectQuery(`WITH last_delivery .* FROM inbound_webhook_events e\s+JOIN message_history mh .* LEFT JOIN last_delivery d`).
 		WillReturnRows(rows)
 
 	got, err := repo.CountConsecutiveSoftBounces(ctx, workspaceID, emails)
@@ -720,6 +723,30 @@ func TestCountConsecutiveSoftBounces_ExcludesIgnoredSubtypes(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestCountConsecutiveSoftBounces_OnlyCountsBouncesOfEmailsSentToTheAddress(t *testing.T) {
+	// A stored bounce counts only when it names an email sent to that address. Pins the
+	// query text; the behaviour is proven against Postgres in tests/integration.
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockWorkspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+	repo := NewInboundWebhookEventRepository(mockWorkspaceRepo)
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "ws-123").Return(db, nil)
+
+	mock.ExpectQuery(`FROM inbound_webhook_events e\s+JOIN message_history mh ON mh\.id = e\.message_id AND mh\.contact_email = e\.recipient_email\s+LEFT JOIN last_delivery d`).
+		WillReturnRows(sqlmock.NewRows([]string{"recipient_email", "count"}))
+
+	got, err := repo.CountConsecutiveSoftBounces(context.Background(), "ws-123", []string{"a@example.com"})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestCountConsecutiveSoftBounces_EmptyEmailsShortCircuits(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -745,4 +772,125 @@ func TestCountConsecutiveSoftBounces_WorkspaceConnectionError(t *testing.T) {
 	_, err := repo.CountConsecutiveSoftBounces(context.Background(), "ws-123", []string{"a@example.com"})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to get workspace connection")
+}
+
+// TestInboundWebhookEventRepository_ListEvents_CursorSubSecondPrecision guards the
+// webhook events log against the same truncation as the broadcast log: providers
+// deliver events in bursts that land inside one wall-clock second, so the emitted
+// cursor must keep the sub-second part of the timestamp.
+func TestInboundWebhookEventRepository_ListEvents_CursorSubSecondPrecision(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockWorkspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+	repo := NewInboundWebhookEventRepository(mockWorkspaceRepo)
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	workspaceID := "ws-123"
+
+	first := time.Date(2026, 8, 6, 20, 53, 20, 903753000, time.UTC)
+	second := time.Date(2026, 8, 6, 20, 53, 20, 760394000, time.UTC)
+
+	mockWorkspaceRepo.EXPECT().
+		GetConnection(gomock.Any(), workspaceID).
+		Return(db, nil)
+
+	rows := sqlmock.NewRows([]string{
+		"id", "type", "source", "integration_id", "recipient_email",
+		"message_id", "timestamp", "raw_payload",
+		"bounce_type", "bounce_category", "bounce_diagnostic", "complaint_feedback_type",
+		"created_at",
+	}).
+		AddRow("evt-a", domain.EmailEventDelivered, domain.WebhookSourceSES, "integration-1", "a@example.com",
+			"msg-a", first, `{"key": "a"}`, "", "", "", "", first).
+		AddRow("evt-b", domain.EmailEventDelivered, domain.WebhookSourceSES, "integration-1", "b@example.com",
+			"msg-b", second, `{"key": "b"}`, "", "", "", "", second)
+
+	mock.ExpectQuery(`SELECT .+ FROM inbound_webhook_events`).
+		WillReturnRows(rows)
+
+	result, err := repo.ListEvents(ctx, workspaceID, domain.InboundWebhookEventListParams{Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, result.Events, 1)
+	require.True(t, result.HasMore)
+	require.NotEmpty(t, result.NextCursor)
+
+	decoded, err := base64.StdEncoding.DecodeString(result.NextCursor)
+	require.NoError(t, err)
+	parts := strings.Split(string(decoded), "~")
+	require.Len(t, parts, 2)
+	assert.Equal(t, "evt-a", parts[1])
+
+	cursorTime, err := time.Parse(time.RFC3339Nano, parts[0])
+	require.NoError(t, err)
+	assert.True(t, cursorTime.Equal(first),
+		"cursor must preserve sub-second precision: encoded %q, want %s", parts[0], first.Format(time.RFC3339Nano))
+	assert.True(t, second.Before(cursorTime),
+		"event at %s would be skipped by the next page's WHERE timestamp < %s",
+		second.Format(time.RFC3339Nano), cursorTime.Format(time.RFC3339Nano))
+}
+
+// The source filter adds its condition, with the provider as an argument, and nothing
+// without it.
+func TestInboundWebhookEventRepository_ListEvents_Source(t *testing.T) {
+	columns := []string{
+		"id", "type", "source", "integration_id", "recipient_email",
+		"message_id", "timestamp", "raw_payload",
+		"bounce_type", "bounce_category", "bounce_diagnostic", "complaint_feedback_type",
+		"created_at",
+	}
+	for _, tc := range []struct {
+		name   string
+		source domain.WebhookSource
+		query  string
+		args   []driver.Value
+	}{
+		{"with source", domain.WebhookSourcePostmark, `FROM inbound_webhook_events WHERE source = \$1 ORDER BY`, []driver.Value{"postmark"}},
+		{"without source", "", `FROM inbound_webhook_events ORDER BY`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			mockWorkspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+			repo := NewInboundWebhookEventRepository(mockWorkspaceRepo)
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), "ws-123").Return(db, nil)
+
+			expect := mock.ExpectQuery(tc.query)
+			if tc.args != nil {
+				expect = expect.WithArgs(tc.args...)
+			} else {
+				expect = expect.WithoutArgs()
+			}
+			expect.WillReturnRows(sqlmock.NewRows(columns))
+
+			_, err = repo.ListEvents(context.Background(), "ws-123", domain.InboundWebhookEventListParams{Limit: 10, Source: tc.source})
+			require.NoError(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+// The threshold counts the emails that bounced, so a provider that reports each attempt
+// to deliver one email (Mailgun) counts it once, and it leaves out the Postmark reports
+// that ClassifyBounce ignores, which are stored like any bounce. Pins the query text; the
+// behaviour is proven against Postgres in tests/integration.
+func TestCountConsecutiveSoftBounces_CountsEmailsAndLeavesOutIgnoredPostmarkReports(t *testing.T) {
+	assert.Contains(t, countConsecutiveSoftBouncesSQL, "COUNT(DISTINCT e.message_id)")
+	assert.NotContains(t, countConsecutiveSoftBouncesSQL, "COUNT(*)")
+	assert.Contains(t, countConsecutiveSoftBouncesSQL, "e.source = 'postmark'")
+	for _, postmarkType := range []string{
+		"autoresponder", "addresschange", "subscribe", "unsubscribe", "spamnotification",
+		"openrelaytest", "virusnotification", "challengeverification", "smtpapierror",
+		"inbounderror", "dmarcpolicy", "templaterenderingfailed", "unconfirmed",
+		"manuallydeactivated", "spamcomplaint", "messagecontent", "ruleblocked",
+	} {
+		assert.Contains(t, countConsecutiveSoftBouncesSQL, "'"+postmarkType+"'")
+	}
 }

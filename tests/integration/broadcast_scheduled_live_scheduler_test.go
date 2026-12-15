@@ -13,7 +13,6 @@ import (
 	"github.com/Notifuse/notifuse/config"
 	"github.com/Notifuse/notifuse/internal/app"
 	"github.com/Notifuse/notifuse/internal/domain"
-	"github.com/Notifuse/notifuse/internal/service"
 	"github.com/Notifuse/notifuse/tests/testutil"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -234,8 +233,6 @@ func TestScheduledBroadcast_LiveScheduler_MultiWorkspace_Issue317(t *testing.T) 
 
 	client := suite.APIClient
 	factory := suite.DataFactory
-	appIface := suite.ServerManager.GetApp()
-	taskRepo := appIface.GetTaskRepository()
 
 	// Each workspace's own owner + auth — scheduled broadcasts run under the
 	// workspace's integration, but the API calls to set things up need an auth'd user.
@@ -280,7 +277,7 @@ func TestScheduledBroadcast_LiveScheduler_MultiWorkspace_Issue317(t *testing.T) 
 		// Seed the recurring segment queue task — this is what the issue
 		// reporter's multi-workspace setup has alongside scheduled broadcasts.
 		require.NoError(t,
-			service.EnsureContactSegmentQueueProcessingTask(context.Background(), taskRepo, workspace.ID),
+			factory.EnsurePermanentTask(workspace.ID, domain.TaskTypeProcessContactSegmentQueue),
 			"seed segment queue task #%d", i)
 
 		list, err := factory.CreateList(workspace.ID,
@@ -508,6 +505,13 @@ func TestTask_StaleRunning_Reaped_Issue317(t *testing.T) {
 	})
 	require.NoError(t, err)
 	updateResp.Body.Close()
+
+	// The task belongs to a broadcast that was scheduled: a run refuses to send a draft's.
+	broadcastRepo := appIface.GetBroadcastRepository()
+	stored, err := broadcastRepo.GetBroadcast(context.Background(), workspace.ID, broadcast.ID)
+	require.NoError(t, err)
+	stored.Status = domain.BroadcastStatusScheduled
+	require.NoError(t, broadcastRepo.UpdateBroadcast(context.Background(), stored))
 
 	// Seed a send_broadcast task directly in status=running with timeout_after
 	// long in the past — simulating a task whose prior execution died after

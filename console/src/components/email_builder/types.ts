@@ -91,6 +91,35 @@ export interface ContainerAttributes {
 }
 
 // Base interface for all MJML blocks
+export type DisplayConditionOperator =
+  | 'is_true'
+  | 'is_blank'
+  | 'is_present'
+  | 'is_absent'
+  | 'eq'
+  | 'neq'
+  | 'contains'
+  | 'not_contains'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+
+// One test on a template variable; operators of is_* take no value.
+export interface DisplayConditionRule {
+  variable: string
+  operator: DisplayConditionOperator
+  value?: string
+}
+
+// Shows a block only when all ("all") or any ("any") of its rules hold on the template
+// data. Sending evaluates it as Liquid in pkg/notifuse_mjml/display_condition.go;
+// displayCondition.ts mirrors that evaluation for the editor.
+export interface DisplayCondition {
+  match: 'all' | 'any'
+  rules: DisplayConditionRule[]
+}
+
 export interface BaseBlock {
   id: string
   type: MJMLComponentType
@@ -98,6 +127,7 @@ export interface BaseBlock {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   attributes?: Record<string, any>
   content?: string
+  display_condition?: DisplayCondition
 }
 
 // MJML Head - Contains head components
@@ -130,8 +160,15 @@ export interface MJMLBlock extends BaseBlock {
   attributes?: Record<string, never> // mjml doesn't have attributes
 }
 
+// Enforces that a component-keyed lookup table covers every member of
+// MJMLComponentType. A missing key makes the indexed access in
+// MJAttributeElementBlock illegal, which silently degrades its `attributes` to
+// `unknown` and breaks the whole block hierarchy; this turns that drift into a
+// local error on the table declaration instead.
+type RequireAllComponentTypes<T extends Record<MJMLComponentType, unknown>> = T
+
 // Helper type to extract attributes from each block type
-type ComponentAttributesMap = {
+type ComponentAttributesMap = RequireAllComponentTypes<{
   mjml: MJMLBlock['attributes']
   'mj-body': MJBodyBlock['attributes']
   'mj-wrapper': MJWrapperBlock['attributes']
@@ -155,13 +192,19 @@ type ComponentAttributesMap = {
   'mj-title': MJTitleBlock['attributes']
   'mj-raw': MJRawBlock['attributes']
   'mj-liquid': MJLiquidBlock['attributes']
-}
+  // mj-all and mj-class have no block of their own: they exist only as children of
+  // mj-attributes, where they carry default values for other components.
+  'mj-all': MJAllAttributes
+  'mj-class': MJClassAttributes
+}>
 
 // Individual attribute element within mj-attributes
 export interface MJAttributeElementBlock<T extends MJMLComponentType = MJMLComponentType>
   extends BaseBlock {
   type: T
   children?: never
+  // Legal because ComponentAttributesMap is exhaustive over MJMLComponentType,
+  // so `keyof ComponentAttributesMap` and the constraint on T are the same union.
   attributes?: ComponentAttributesMap[T]
 }
 
@@ -466,6 +509,8 @@ export type MJSectionAttributes = BackgroundAttributes &
   CommonAttributes & {
     direction?: 'ltr' | 'rtl'
     fullWidth?: 'full-width'
+    // Space between the columns (px or %), MJML 5
+    gutter?: string
     textAlign?: 'left' | 'right' | 'center' | 'justify'
   }
 
@@ -543,6 +588,22 @@ export type MJHeadAttributes = Record<string, never>
 
 export type MJMLAttributes = Record<string, never>
 
+// mj-all applies default values to every component, so it accepts the shared
+// attribute groups rather than any single component's attribute set.
+export type MJAllAttributes = BackgroundAttributes &
+  BorderAttributes &
+  PaddingAttributes &
+  TextAttributes &
+  LayoutAttributes &
+  LinkAttributes &
+  ContainerAttributes &
+  CommonAttributes
+
+// mj-class declares a named set of defaults referenced by a component's mj-class attribute.
+export type MJClassAttributes = MJAllAttributes & {
+  name?: string
+}
+
 export type MJDividerAttributes = BorderAttributes &
   PaddingAttributes &
   ContainerAttributes &
@@ -564,13 +625,22 @@ export type MJSocialAttributes = PaddingAttributes &
   ContainerAttributes &
   CommonAttributes & {
     align?: 'left' | 'right' | 'center'
+    // Border of every icon, passed to the elements, MJML 5
+    border?: string
     borderRadius?: string
+    color?: string
+    fontFamily?: string
+    fontSize?: string
+    fontStyle?: string
+    fontWeight?: string
     iconHeight?: string
+    iconPadding?: string
     iconSize?: string
     innerPadding?: string
     lineHeight?: string
     mode?: 'horizontal' | 'vertical'
     tableLayout?: 'auto' | 'fixed'
+    textDecoration?: string
     textPadding?: string
   }
 
@@ -582,6 +652,8 @@ export interface MJSocialElementAttributes {
   // Icon properties
   alt?: string
   backgroundColor?: string
+  // The icon's border, MJML 5
+  border?: string
   borderRadius?: string
   iconHeight?: string
   iconSize?: string
@@ -629,6 +701,20 @@ export interface MJSocialElementBlock extends BaseBlock {
 }
 
 export type SaveOperation = 'create' | 'update'
+
+// Saves a block in the workspace's saved blocks. Resolves with the saved block's id once saved; rejects when the
+// save failed, after telling the user why.
+export type SaveBlockHandler = (
+  block: EmailBlock,
+  operation: SaveOperation,
+  nameOrId: string
+) => Promise<string>
+
+// Renames a saved block, keeping its content. Resolves once renamed; rejects after telling the user why it failed.
+export type RenameSavedBlockHandler = (id: string, name: string) => Promise<void>
+
+// Removes a saved block from the workspace's library. Resolves once removed; rejects after telling the user why.
+export type DeleteSavedBlockHandler = (id: string) => Promise<void>
 
 // Helper type for merged attributes that provides string access with proper typing
 export interface MergedBlockAttributes {
@@ -686,6 +772,7 @@ export interface MergedBlockAttributes {
   width?: string
   direction?: string
   fullWidth?: string
+  gutter?: string
   // Link attributes
   href?: string
   rel?: string

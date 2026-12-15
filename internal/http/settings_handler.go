@@ -3,7 +3,9 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +14,8 @@ import (
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/http/middleware"
 	"github.com/Notifuse/notifuse/internal/service"
+	"github.com/Notifuse/notifuse/pkg/branding"
+	"github.com/Notifuse/notifuse/pkg/license"
 	"github.com/Notifuse/notifuse/pkg/logger"
 )
 
@@ -22,18 +26,20 @@ const (
 
 // SystemSettingsData represents the editable system settings
 type SystemSettingsData struct {
-	RootEmail               string `json:"root_email"`
-	APIEndpoint             string `json:"api_endpoint"`
-	SMTPHost                string `json:"smtp_host"`
-	SMTPPort                int    `json:"smtp_port"`
-	SMTPUsername            string `json:"smtp_username"`
-	SMTPPassword            string `json:"smtp_password"`
-	SMTPFromEmail           string `json:"smtp_from_email"`
-	SMTPFromName            string `json:"smtp_from_name"`
-	SMTPUseTLS              bool   `json:"smtp_use_tls"`
-	SMTPEHLOHostname        string `json:"smtp_ehlo_hostname"`
-	TelemetryEnabled        bool   `json:"telemetry_enabled"`
-	CheckForUpdates         bool   `json:"check_for_updates"`
+	RootEmail        string `json:"root_email"`
+	APIEndpoint      string `json:"api_endpoint"`
+	SMTPHost         string `json:"smtp_host"`
+	SMTPPort         int    `json:"smtp_port"`
+	SMTPUsername     string `json:"smtp_username"`
+	SMTPPassword     string `json:"smtp_password"`
+	SMTPFromEmail    string `json:"smtp_from_email"`
+	SMTPFromName     string `json:"smtp_from_name"`
+	SMTPUseTLS       bool   `json:"smtp_use_tls"`
+	SMTPEHLOHostname string `json:"smtp_ehlo_hostname"`
+	TelemetryEnabled bool   `json:"telemetry_enabled"`
+	CheckForUpdates  bool   `json:"check_for_updates"`
+	// Deployment default retention for the audit log, in days; 0 keeps forever.
+	AuditLogsRetentionDays  int    `json:"audit_logs_retention_days"`
 	SMTPBridgeEnabled       bool   `json:"smtp_bridge_enabled"`
 	SMTPBridgeDomain        string `json:"smtp_bridge_domain"`
 	SMTPBridgePort          int    `json:"smtp_bridge_port"`
@@ -48,12 +54,119 @@ type SystemSettingsData struct {
 	OIDCButtonLabel         string `json:"oidc_button_label"`
 	OIDCAutoCreateUsers     bool   `json:"oidc_auto_create_users"`
 	OIDCAllowedDomains      string `json:"oidc_allowed_domains"`
+	// RequireTwoFactor makes every person on the instance pass a second factor. On GET it
+	// is the value in force, REQUIRE_TWO_FACTOR included.
+	RequireTwoFactor bool `json:"require_two_factor"`
+	// Instance branding, as stored (not the identity currently shown, which depends on the
+	// licence). An absent key keeps the stored value, "" clears it, null is refused.
+	BrandingName         string `json:"branding_name"`
+	BrandingLogoURL      string `json:"branding_logo_url"`
+	BrandingIconURL      string `json:"branding_icon_url"`
+	BrandingHideHelpMenu bool   `json:"branding_hide_help_menu"`
+	// BrandingBackgroundURL replaces the photo behind the sign-in, invitation and workspace pages.
+	BrandingBackgroundURL string `json:"branding_background_url"`
+}
+
+// brandingRequestKeys are the branding keys of a settings.update body. A null value for any of
+// them is refused: absent and "" already say "keep" and "clear", and a null would silently mean
+// "keep" through json.Decode.
+var brandingRequestKeys = []string{
+	branding.FieldName, branding.FieldLogoURL, branding.FieldIconURL, branding.FieldHideHelpMenu,
+	branding.FieldBackgroundURL,
+}
+
+// maxSettingsBodyBytes bounds a settings.update body, which carries certificates at most.
+const maxSettingsBodyBytes = 1 << 20
+
+// SettingsUpdateResponse answers a successful settings.update. BootID names the process that
+// saved; the console waits for /api/setup.status to report another boot ID together with the
+// saved BrandingRevision before it treats the restart as done.
+type SettingsUpdateResponse struct {
+	Success          bool   `json:"success"`
+	Message          string `json:"message"`
+	BootID           string `json:"boot_id,omitempty"`
+	BrandingRevision string `json:"branding_revision"`
+}
+
+// TwoFactorSettings is what the Security panel shows beside the switch.
+type TwoFactorSettings struct {
+	Required bool `json:"required"`
+	// FromEnv: REQUIRE_TWO_FACTOR sets the value, and the switch is read-only.
+	FromEnv bool `json:"from_env"`
+	// UsersWithout are the people (not API keys) who have not turned it on, for the root
+	// user to warn before switching the requirement on.
+	UsersWithout []string `json:"users_without"`
 }
 
 // SystemSettingsResponse wraps settings with env override info
 type SystemSettingsResponse struct {
 	Settings     SystemSettingsData `json:"settings"`
 	EnvOverrides map[string]bool    `json:"env_overrides"`
+	TwoFactor    TwoFactorSettings  `json:"two_factor"`
+	// BrandingError is set when the stored instance brand cannot be read. The branding fields
+	// are then empty; saving branding values, or clearing them, replaces the stored row.
+	BrandingError string `json:"branding_error,omitempty"`
+}
+
+// brandingUnreadableMessage is the BrandingError text.
+const brandingUnreadableMessage = "The stored instance branding cannot be read. Saving branding values, or clearing them, replaces it."
+
+// Error code of a root user turning on the requirement without meeting it.
+const twoFactorRequiredForRootCode = "two_factor_required_for_root"
+
+// LicenseServiceInterface is the slice of the licence service the two licence endpoints
+// need, declared here in the consuming package the way UserServiceInterface is.
+//
+// Two methods and no more. The handler reads the resolved grant and installs a pasted key;
+// it has no way to reach the raw key, because the only safe answer to "what is my licence
+// key" over HTTP is that the endpoint cannot say.
+//
+// service.LicenseService satisfies it.
+type LicenseServiceInterface interface {
+	Entitlements() domain.Entitlements
+	SetKey(ctx context.Context, raw string) error
+}
+
+// LicenseResponse is the body of GET /api/licence.get, and of a successful
+// POST /api/licence.set so the console can repaint from one round trip.
+//
+// It never carries the key. A licence key is a bearer credential — whoever holds it can
+// license their own deployment with it — and an endpoint that echoed it back would copy it
+// into every console session, browser cache, proxy log and support screenshot. Everything a
+// console needs is already in the verified claims: who it is licensed to, what it grants,
+// and until when.
+type LicenseResponse struct {
+	// Entitlements is the very value every gate reads, so what the console greys out and
+	// what the backend refuses cannot drift apart.
+	Entitlements domain.Entitlements `json:"entitlements"`
+}
+
+// SetLicenseRequest is the body of POST /api/licence.set: the envelope, verbatim.
+//
+// Nothing else is accepted. Tier, features and quota are read from the signature, never from
+// the request — a body that could set them would be a licence generator with a JSON API.
+type SetLicenseRequest struct {
+	Key string `json:"key"`
+}
+
+// licenseKeyRejections are the pkg/license failures a pasted key can produce. All of them
+// mean the paste is wrong rather than the server broken, so all of them answer 400 carrying
+// the sentence pkg/license already wrote — those sentences are the entire support story for
+// "I pasted a key and nothing happened", which is otherwise indistinguishable from "the key
+// never arrived".
+//
+// Enumerated rather than inferred, because the only way to infer it is from the other side —
+// treating everything that is not a storage failure as a bad key — and a storage failure has
+// no sentinel to match on. A sentinel added to pkg/license and not added here degrades to a
+// 500: the wrong status, but a safe one. Nothing is stored on either path.
+var licenseKeyRejections = []error{
+	license.ErrMalformedEnvelope,
+	license.ErrBadEncoding,
+	license.ErrNoTrustedKey,
+	license.ErrBadSignature,
+	license.ErrMalformedPayload,
+	license.ErrUnknownVersion,
+	license.ErrFutureIssuedAt,
 }
 
 // SettingsHandler handles system settings endpoints (root user only)
@@ -61,14 +174,121 @@ type SettingsHandler struct {
 	setupService   *service.SetupService
 	settingService *service.SettingService
 	userService    UserServiceInterface
+	licenseService LicenseServiceInterface
 	getJWTSecret   func() ([]byte, error)
 	logger         logger.Logger
 	secretKey      string
 	rootEmail      string
 	app            AppShutdowner
+	authService    domain.AuthService
+	twoFactor      TwoFactorServiceInterface
+	// requireTwoFactorEnv is REQUIRE_TWO_FACTOR: "true", "false", or "" when unset.
+	requireTwoFactorEnv string
+	// retentionDefaults serves dataRetention.getDefaults and setDefaults; nil answers 503.
+	retentionDefaults retentionDefaultsService
+	// bootID is the identifier /api/setup.status reports for this process, shared with the
+	// setup handler rather than drawn again, so the two endpoints name the same process.
+	bootID string
+}
+
+// SetBootID shares the setup handler's boot identifier with settings.update, whose response
+// names the process that saved.
+func (h *SettingsHandler) SetBootID(bootID string) {
+	h.bootID = bootID
+}
+
+// retentionDefaultsService is what the settings handler needs from DataRetentionService.
+type retentionDefaultsService interface {
+	Defaults(ctx context.Context) (*domain.RetentionDefaults, error)
+	SetDefaults(ctx context.Context, categories map[domain.RetentionCategory]int) (*domain.RetentionDefaults, error)
+}
+
+// SetDataRetention supplies the deployment's data retention defaults (root only).
+func (h *SettingsHandler) SetDataRetention(svc retentionDefaultsService) {
+	h.retentionDefaults = svc
+}
+
+// GET /api/dataRetention.getDefaults — the deployment's default periods (root), and the
+// change that waits, if any. Not part of settings.update: saving it needs no restart.
+func (h *SettingsHandler) handleGetRetentionDefaults(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.requireRootUser(w, r) == nil {
+		return
+	}
+	if h.retentionDefaults == nil {
+		WriteJSONError(w, "Data retention is not available", http.StatusServiceUnavailable)
+		return
+	}
+	stored, err := h.retentionDefaults.Defaults(r.Context())
+	if err != nil {
+		h.logger.WithField("error", err.Error()).Error("Failed to read the data retention defaults")
+		WriteJSONError(w, "Failed to read the data retention defaults", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"defaults":   stored.ResolvedDefaults(time.Now()),
+		"stored":     stored,
+		"categories": domain.RetentionCategorySpecs,
+	})
+}
+
+// POST /api/dataRetention.setDefaults {"categories": {...}} — root. A default that deletes
+// more waits 7 days and the owners of the workspaces it reaches are told.
+func (h *SettingsHandler) handleSetRetentionDefaults(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.requireRootUser(w, r) == nil {
+		return
+	}
+	if h.retentionDefaults == nil {
+		WriteJSONError(w, "Data retention is not available", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Categories map[domain.RetentionCategory]int `json:"categories"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if req.Categories == nil {
+		WriteJSONError(w, "categories is required", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	before, _ := h.retentionDefaults.Defaults(ctx) // for the audit diff only; SetDefaults reports a failed read
+	saved, err := h.retentionDefaults.SetDefaults(ctx, req.Categories)
+	if err != nil {
+		if writeServiceError(w, err, "Failed to set the data retention defaults") {
+			return
+		}
+		h.logger.WithField("error", err.Error()).Error("Failed to set the data retention defaults")
+		WriteJSONError(w, "Failed to set the data retention defaults", http.StatusInternalServerError)
+		return
+	}
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		audit.SetTarget(domain.AuditTargetSettings, "data_retention_defaults", "")
+		audit.SetChanges(domain.AuditDiff(before, saved))
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"stored": saved, "defaults": saved.ResolvedDefaults(time.Now())})
 }
 
 // NewSettingsHandler creates a new settings handler
+//
+// The licence service is a REQUIRED positional parameter, not a trailing variadic. It used to
+// be variadic, app.go omitted it, and the result was the worst outcome this design exists to
+// prevent: gates refusing capabilities while /api/licence.set answered 500, so the operator
+// had no way to buy their way out. Omitting the argument must be a compile error.
+//
+// The handler still tolerates a nil interface value at RUNTIME — see licenseResponse — because
+// the settings page is the page an operator opens when something is already wrong and it must
+// not be the second thing that fails. That is a fail-safe for a service that failed to build,
+// not a licence for a caller to skip the argument.
 func NewSettingsHandler(
 	setupService *service.SetupService,
 	settingService *service.SettingService,
@@ -78,16 +298,25 @@ func NewSettingsHandler(
 	secretKey string,
 	rootEmail string,
 	app AppShutdowner,
+	licenseService LicenseServiceInterface,
+	authService domain.AuthService,
+	twoFactor TwoFactorServiceInterface,
+	requireTwoFactorEnv string,
 ) *SettingsHandler {
 	return &SettingsHandler{
 		setupService:   setupService,
 		settingService: settingService,
 		userService:    userService,
+		licenseService: licenseService,
 		getJWTSecret:   getJWTSecret,
 		logger:         logger,
 		secretKey:      secretKey,
 		rootEmail:      rootEmail,
 		app:            app,
+		authService:    authService,
+		twoFactor:      twoFactor,
+
+		requireTwoFactorEnv: requireTwoFactorEnv,
 	}
 }
 
@@ -96,20 +325,49 @@ func NewSettingsHandler(
 func (h *SettingsHandler) requireRootUser(w http.ResponseWriter, r *http.Request) *domain.User {
 	ctx := r.Context()
 
-	userID, ok := ctx.Value(domain.UserIDKey).(string)
-	if !ok || userID == "" {
+	userID, _ := ctx.Value(domain.UserIDKey).(string)
+	if userID == "" {
 		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
 		return nil
 	}
 
-	user, err := h.userService.GetUserByID(ctx, userID)
+	// Root is a person, so only a live session of a person's account gets through. An
+	// API key is never root, whatever account it names: refused as a credential that
+	// lacks the access, not as a dead one.
+	if !isConsoleSession(ctx) {
+		WriteJSONError(w, "Forbidden: root user access required", http.StatusForbidden)
+		return nil
+	}
+	sessionID, _ := ctx.Value(domain.SessionIDKey).(string)
+	if sessionID == "" {
+		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
+		return nil
+	}
+
+	user, err := h.userService.VerifyUserSession(ctx, userID, sessionID)
 	if err != nil {
+		if sessionCheckStatus(err) != http.StatusUnauthorized {
+			h.logger.WithField("error", err.Error()).Error("Failed to verify session")
+			WriteJSONError(w, "Failed to verify session", http.StatusInternalServerError)
+			return nil
+		}
 		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
 		return nil
 	}
 
 	if !config.IsRootEmail(h.rootEmail, user.Email) {
 		WriteJSONError(w, "Forbidden: root user access required", http.StatusForbidden)
+		return nil
+	}
+
+	// The instance's two-factor requirement, and, for a root user who turned two-factor
+	// authentication on, a session that passed it: these routes change the root email, SMTP
+	// and single sign-on.
+	if err := h.authService.RequireCompliantRootSession(ctx); err != nil {
+		if !writePermissionError(w, err) {
+			h.logger.WithField("error", err.Error()).Error("Failed to verify the root session")
+			WriteJSONError(w, "Failed to verify session", http.StatusInternalServerError)
+		}
 		return nil
 	}
 
@@ -161,6 +419,14 @@ func (h *SettingsHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 		OIDCButtonLabel:     sysConfig.OIDCButtonLabel,
 		OIDCAutoCreateUsers: sysConfig.OIDCAutoCreateUsers,
 		OIDCAllowedDomains:  sysConfig.OIDCAllowedDomains,
+		// The stored value, which systemSettingsFromConfig also carries: without it, a form that
+		// saves what it was shown would reset the retention to 0 (keep forever).
+		AuditLogsRetentionDays: sysConfig.AuditLogsRetentionDays,
+		BrandingName:           sysConfig.BrandingName,
+		BrandingLogoURL:        sysConfig.BrandingLogoURL,
+		BrandingIconURL:        sysConfig.BrandingIconURL,
+		BrandingHideHelpMenu:   sysConfig.BrandingHideHelpMenu,
+		BrandingBackgroundURL:  sysConfig.BrandingBackgroundURL,
 	}
 
 	envOverrides := h.setupService.GetEnvOverrides()
@@ -264,13 +530,103 @@ func (h *SettingsHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 		settings.OIDCClientSecret = passwordMask
 	}
 
+	settings.RequireTwoFactor = h.twoFactor.RequireTwoFactor()
+	envOverrides["require_two_factor"] = h.requireTwoFactorEnv != ""
+	// A list for the root user's information: a failure to read it must not close the
+	// settings, which is where the root user repairs things.
+	usersWithout, err := h.twoFactor.UsersWithoutTwoFactor(ctx)
+	if err != nil {
+		h.logger.WithField("error", err.Error()).Error("Failed to list the people without two-factor authentication")
+		usersWithout = nil
+	}
+	if usersWithout == nil {
+		usersWithout = []string{}
+	}
+
+	brandingError := ""
+	if sysConfig.BrandingUnreadable {
+		brandingError = brandingUnreadableMessage
+	}
 	response := SystemSettingsResponse{
-		Settings:     settings,
-		EnvOverrides: envOverrides,
+		BrandingError: brandingError,
+		Settings:      settings,
+		EnvOverrides:  envOverrides,
+		TwoFactor: TwoFactorSettings{
+			Required:     settings.RequireTwoFactor,
+			FromEnv:      h.requireTwoFactorEnv != "",
+			UsersWithout: usersWithout,
+		},
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+// systemSettingsFromConfig projects the stored config onto the wire shape, so an update
+// body can be decoded over it and only the keys it carries take effect. Secrets are
+// included in the clear because the result is the base of a write path that stays in
+// memory — unlike handleGet's response struct, this one is never serialized back out.
+func systemSettingsFromConfig(c *service.SystemConfig) SystemSettingsData {
+	return SystemSettingsData{
+		RootEmail:               c.RootEmail,
+		APIEndpoint:             c.APIEndpoint,
+		SMTPHost:                c.SMTPHost,
+		SMTPPort:                c.SMTPPort,
+		SMTPUsername:            c.SMTPUsername,
+		SMTPPassword:            c.SMTPPassword,
+		SMTPFromEmail:           c.SMTPFromEmail,
+		SMTPFromName:            c.SMTPFromName,
+		SMTPUseTLS:              c.SMTPUseTLS,
+		SMTPEHLOHostname:        c.SMTPEHLOHostname,
+		TelemetryEnabled:        c.TelemetryEnabled,
+		CheckForUpdates:         c.CheckForUpdates,
+		AuditLogsRetentionDays:  c.AuditLogsRetentionDays,
+		SMTPBridgeEnabled:       c.SMTPBridgeEnabled,
+		SMTPBridgeDomain:        c.SMTPBridgeDomain,
+		SMTPBridgePort:          c.SMTPBridgePort,
+		SMTPBridgeTLSCertBase64: c.SMTPBridgeTLSCertBase64,
+		SMTPBridgeTLSKeyBase64:  c.SMTPBridgeTLSKeyBase64,
+		OIDCEnabled:             c.OIDCEnabled,
+		OIDCIssuerURL:           c.OIDCIssuerURL,
+		OIDCClientID:            c.OIDCClientID,
+		OIDCClientSecret:        c.OIDCClientSecret,
+		OIDCRedirectURI:         c.OIDCRedirectURI,
+		OIDCScopes:              c.OIDCScopes,
+		OIDCButtonLabel:         c.OIDCButtonLabel,
+		OIDCAutoCreateUsers:     c.OIDCAutoCreateUsers,
+		OIDCAllowedDomains:      c.OIDCAllowedDomains,
+		RequireTwoFactor:        c.RequireTwoFactor != nil && *c.RequireTwoFactor,
+		BrandingName:            c.BrandingName,
+		BrandingLogoURL:         c.BrandingLogoURL,
+		BrandingIconURL:         c.BrandingIconURL,
+		BrandingHideHelpMenu:    c.BrandingHideHelpMenu,
+		BrandingBackgroundURL:   c.BrandingBackgroundURL,
+	}
+}
+
+// inspectBrandingKeys answers 400 when a branding key is present with a null value, and reports
+// whether it did and whether the body carries any branding key at all.
+func inspectBrandingKeys(w http.ResponseWriter, body []byte) (rejected, present bool) {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &keys); err != nil {
+		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return true, false
+	}
+	// json.Unmarshal matches keys case-insensitively, so this check does too: a
+	// "Branding_Name": null must not slip through as a silent "keep".
+	for bodyKey, raw := range keys {
+		for _, key := range brandingRequestKeys {
+			if !strings.EqualFold(bodyKey, key) {
+				continue
+			}
+			present = true
+			if strings.TrimSpace(string(raw)) == "null" {
+				WriteJSONError(w, fmt.Sprintf("%s must not be null: omit it to keep the stored value", key), http.StatusBadRequest)
+				return true, present
+			}
+		}
+	}
+	return false, present
 }
 
 // handleUpdate updates system settings and triggers a server restart
@@ -286,17 +642,40 @@ func (h *SettingsHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	var reqData SystemSettingsData
-	if err := json.NewDecoder(r.Body).Decode(&reqData); err != nil {
-		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	// Load current config to handle masked field round-trip
+	// Load current config to handle masked field round-trip, and to seed the request below
 	currentConfig, err := h.settingService.GetSystemConfig(ctx, h.secretKey)
 	if err != nil {
 		h.logger.WithField("error", err).Error("Failed to load current system config")
 		WriteJSONError(w, "Failed to load current settings", http.StatusInternalServerError)
+		return
+	}
+
+	// Decode ONTO the stored settings rather than into a zero struct: json.Decode only
+	// touches the keys the body actually carries, so an absent key keeps its stored value
+	// instead of arriving as "" or false. No field here is optional-looking — every one has
+	// a meaningful zero — and the console's form library submits only the fields it
+	// registered, so a key it never registers is absent from every save. That is how
+	// oidc_redirect_uri got blanked on each save, breaking SSO wherever the callback is not
+	// derivable from api_endpoint (a reverse proxy, or a vanity SSO domain).
+	//
+	// Clearing a field stays expressible: the key is present, carrying the empty value.
+	reqData := systemSettingsFromConfig(currentConfig)
+	// The value in force, as settings.get shows it: a body without the key then changes
+	// nothing, whether REQUIRE_TWO_FACTOR or the stored setting decides it.
+	if h.requireTwoFactorEnv != "" {
+		reqData.RequireTwoFactor = h.requireTwoFactorEnv == "true"
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSettingsBodyBytes+1))
+	if err != nil || len(body) > maxSettingsBodyBytes {
+		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	rejected, brandingKeysPresent := inspectBrandingKeys(w, body)
+	if rejected {
+		return
+	}
+	if err := json.Unmarshal(body, &reqData); err != nil {
+		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
@@ -346,6 +725,7 @@ func (h *SettingsHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		SMTPEHLOHostname:        reqData.SMTPEHLOHostname,
 		TelemetryEnabled:        reqData.TelemetryEnabled,
 		CheckForUpdates:         reqData.CheckForUpdates,
+		AuditLogsRetentionDays:  reqData.AuditLogsRetentionDays,
 		SMTPBridgeEnabled:       reqData.SMTPBridgeEnabled,
 		SMTPBridgeDomain:        reqData.SMTPBridgeDomain,
 		SMTPBridgePort:          reqData.SMTPBridgePort,
@@ -360,6 +740,35 @@ func (h *SettingsHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		OIDCButtonLabel:         reqData.OIDCButtonLabel,
 		OIDCAutoCreateUsers:     reqData.OIDCAutoCreateUsers,
 		OIDCAllowedDomains:      reqData.OIDCAllowedDomains,
+		BrandingName:            reqData.BrandingName,
+		BrandingLogoURL:         reqData.BrandingLogoURL,
+		BrandingIconURL:         reqData.BrandingIconURL,
+		BrandingHideHelpMenu:    reqData.BrandingHideHelpMenu,
+		BrandingBackgroundURL:   reqData.BrandingBackgroundURL,
+		// An unreadable stored brand is replaced only by a save that carries branding keys;
+		// any other save leaves the row as it is, for the operator to see and repair.
+		KeepStoredBranding: currentConfig.BrandingUnreadable && !brandingKeysPresent,
+	}
+
+	// The two-factor requirement: written only when the body changes it. When
+	// REQUIRE_TWO_FACTOR is set, the form shows its value: sending it back changes
+	// nothing, sending another is refused.
+	stored := currentConfig.RequireTwoFactor != nil && *currentConfig.RequireTwoFactor
+	if h.requireTwoFactorEnv != "" {
+		if reqData.RequireTwoFactor != (h.requireTwoFactorEnv == "true") {
+			WriteJSONError(w, "require_two_factor is set by REQUIRE_TWO_FACTOR", http.StatusConflict)
+			return
+		}
+	} else if reqData.RequireTwoFactor != stored {
+		next := reqData.RequireTwoFactor
+		if !h.allowRequireTwoFactorChange(w, r, stored, next) {
+			return
+		}
+		newConfig.RequireTwoFactor = &next
+	}
+	if newConfig.RequireTwoFactor == nil {
+		// Unchanged: rewritten as it is, so the audit diff shows no change.
+		newConfig.RequireTwoFactor = currentConfig.RequireTwoFactor
 	}
 
 	// Fail fast on an invalid OIDC config BEFORE persisting + restarting. Without this
@@ -372,16 +781,51 @@ func (h *SettingsHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		WriteJSONError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := domain.ValidateAuditRetentionDays(newConfig.AuditLogsRetentionDays); err != nil {
+		WriteJSONError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := h.setupService.ValidateSMTPCredentials(newConfig.SMTPUsername, newConfig.SMTPPassword); err != nil {
+		WriteJSONError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	if err := h.settingService.SetSystemConfig(ctx, newConfig, h.secretKey); err != nil {
+		// Refusals are checked before the first write, so none of these left anything saved,
+		// and none restarts the process.
+		var fieldErr *branding.FieldError
+		if errors.As(err, &fieldErr) {
+			WriteJSONError(w, fieldErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if writePermissionError(w, err) {
+			return
+		}
 		h.logger.WithField("error", err).Error("Failed to save system settings")
 		WriteJSONError(w, fmt.Sprintf("Failed to save settings: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	response := map[string]interface{}{
-		"success": true,
-		"message": "Settings saved successfully. Server is restarting...",
+	// The audit row for settings.update carries what changed. AuditDiff marks
+	// every password, secret and key as changed-but-redacted; the values never
+	// reach the log.
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		audit.SetTarget(domain.AuditTargetSettings, "system", "")
+		audit.SetChanges(domain.AuditDiff(currentConfig, newConfig))
+	}
+
+	savedBranding := branding.Branding{
+		Name:          newConfig.BrandingName,
+		LogoURL:       newConfig.BrandingLogoURL,
+		IconURL:       newConfig.BrandingIconURL,
+		HideHelpMenu:  newConfig.BrandingHideHelpMenu,
+		BackgroundURL: newConfig.BrandingBackgroundURL,
+	}
+	response := SettingsUpdateResponse{
+		Success:          true,
+		Message:          "Settings saved successfully. Server is restarting...",
+		BootID:           h.bootID,
+		BrandingRevision: savedBranding.Revision(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -396,10 +840,35 @@ func (h *SettingsHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		h.logger.Info("Settings updated - initiating graceful shutdown for configuration reload")
-		if err := h.app.Shutdown(context.Background()); err != nil {
+		if err := reloadShutdown(h.app); err != nil {
 			h.logger.WithField("error", err).Error("Error during graceful shutdown")
 		}
 	}()
+}
+
+// allowRequireTwoFactorChange refuses turning the requirement on from a root session that
+// would not meet it (service.CheckRequireTwoFactorChange): the next sign-in would lock the
+// root user out.
+func (h *SettingsHandler) allowRequireTwoFactorChange(w http.ResponseWriter, r *http.Request, current, next bool) bool {
+	ctx := r.Context()
+	user, session, err := h.authService.AuthenticateSession(ctx)
+	if err != nil {
+		if !writePermissionError(w, err) {
+			WriteJSONError(w, "Failed to verify session", http.StatusInternalServerError)
+		}
+		return false
+	}
+	status, err := h.twoFactor.Status(ctx, user.ID)
+	if err != nil {
+		h.logger.WithField("error", err.Error()).Error("Failed to read the root user's two-factor state")
+		WriteJSONError(w, "Failed to read the two-factor state", http.StatusInternalServerError)
+		return false
+	}
+	if err := service.CheckRequireTwoFactorChange(current, &next, *session, status.Enabled); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": twoFactorRequiredForRootCode, "message": err.Error()})
+		return false
+	}
+	return true
 }
 
 // handleTestSMTP tests SMTP connection with the provided configuration
@@ -461,6 +930,123 @@ func (h *SettingsHandler) handleTestSMTP(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(response)
 }
 
+// handleLicenseGet returns what this deployment is licensed for, and whether the console is
+// currently walled.
+//
+// It lives on the settings handler rather than in a handler of its own because this one is
+// already root-only and already carries requireRootUser: a new file would mean a second root
+// guard to keep correct, and a licence page is a settings page.
+//
+// Root-only although the banner it feeds is shown to everyone. Non-root users learn their
+// deployment is unlicensed from the banner and the 402s, which is all they can act on — the
+// licensee's name and billing address are not theirs to read, and only root can paste a key.
+func (h *SettingsHandler) handleLicenseGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if h.requireRootUser(w, r) == nil {
+		return
+	}
+
+	writeJSON(w, http.StatusOK, h.licenseResponse())
+}
+
+// handleLicenseSet installs a pasted licence key: verify, persist, swap, in that order.
+//
+// The ordering is the service's, and it is what makes a bad paste free: nothing is written
+// and nothing in memory moves until the signature verifies, so a typo, a truncated copy or a
+// key minted by somebody else leaves the deployment on exactly the licence it had a second
+// earlier.
+//
+// No licence gate stands in front of this route, and none ever may: every licensed capability
+// is unlocked by pasting a key here, so an endpoint that refused the unlicensed would be a
+// lock with the key on the inside.
+func (h *SettingsHandler) handleLicenseSet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if h.requireRootUser(w, r) == nil {
+		return
+	}
+
+	var req SetLicenseRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if h.licenseService == nil {
+		h.logger.Error("Licence key submitted but no licence service is wired")
+		WriteJSONError(w, "Licence management is unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	if err := h.licenseService.SetKey(r.Context(), req.Key); err != nil {
+		h.writeLicenseSetError(w, err)
+		return
+	}
+
+	// The new state, so the console repaints its banner from the same round trip that
+	// installed the key rather than from a follow-up read that could race the swap.
+	writeJSON(w, http.StatusOK, h.licenseResponse())
+}
+
+// licenseResponse builds the body both licence endpoints answer with.
+//
+// A nil service reports Community rather than an error. That is the same fail-safe rule the
+// licence service itself follows — every failure degrades to the free tier, none of them
+// breaks the deployment — applied one layer up so that a dependency which failed to wire
+// cannot 500 the page an operator opens precisely because something is wrong.
+func (h *SettingsHandler) licenseResponse() LicenseResponse {
+	if h.licenseService == nil {
+		return LicenseResponse{Entitlements: domain.CommunityEntitlements()}
+	}
+
+	return LicenseResponse{Entitlements: h.licenseService.Entitlements()}
+}
+
+// writeLicenseSetError maps a refused key to a status the console can act on.
+//
+// Three outcomes, three remedies, and the operator can only tell them apart if the statuses
+// differ: fix the paste (400), edit the environment and restart (409), or call support
+// (500). Collapsing them into one 400 would send an operator hunting for a typo in a key
+// that is perfectly good and simply cannot take effect.
+func (h *SettingsHandler) writeLicenseSetError(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrLicenseKeyEmpty) {
+		WriteJSONError(w, "Licence key is required", http.StatusBadRequest)
+		return
+	}
+
+	// 409 rather than 400: the key may well be valid, it just cannot win. The deployment's
+	// own configuration is what conflicts, and the remedy is in NOTIFUSE_LICENSE_KEY rather
+	// than in the box the operator just typed into. The service refuses instead of storing
+	// a row that would silently lose to the environment at the next restart — a discrepancy
+	// that would surface weeks later, to somebody else.
+	if errors.Is(err, service.ErrLicenseKeyLockedByEnv) {
+		WriteJSONError(w, err.Error(), http.StatusConflict)
+		return
+	}
+
+	for _, rejection := range licenseKeyRejections {
+		if errors.Is(err, rejection) {
+			// The sentinel's own sentence, not the wrapping prose: "licence key
+			// signature does not verify" is the difference between a truncated paste
+			// and a key for a different signing authority.
+			WriteJSONError(w, rejection.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	// Anything left is the settings table failing to accept the write. The stored key and
+	// the running licence are both untouched, so the deployment is exactly where it was.
+	h.logger.WithField("error", err.Error()).Error("Failed to store licence key")
+	WriteJSONError(w, "Failed to save licence key", http.StatusInternalServerError)
+}
+
 // RegisterRoutes registers the settings handler routes
 func (h *SettingsHandler) RegisterRoutes(mux *http.ServeMux) {
 	authMiddleware := middleware.NewAuthMiddleware(h.getJWTSecret)
@@ -469,6 +1055,14 @@ func (h *SettingsHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/settings.get", requireAuth(http.HandlerFunc(h.handleGet)))
 	mux.Handle("/api/settings.update", requireAuth(http.HandlerFunc(h.handleUpdate)))
 	mux.Handle("/api/settings.testSmtp", requireAuth(http.HandlerFunc(h.handleTestSMTP)))
+	mux.Handle("/api/dataRetention.getDefaults", requireAuth(http.HandlerFunc(h.handleGetRetentionDefaults)))
+	mux.Handle("/api/dataRetention.setDefaults", requireAuth(http.HandlerFunc(h.handleSetRetentionDefaults)))
+
+	// licence.* rather than settings.licence.*: the console reads the licence on pages that
+	// have nothing to do with settings, so filing it under the settings namespace would name
+	// it after the one screen it is least often read from.
+	mux.Handle("/api/licence.get", requireAuth(http.HandlerFunc(h.handleLicenseGet)))
+	mux.Handle("/api/licence.set", requireAuth(http.HandlerFunc(h.handleLicenseSet)))
 }
 
 // validateOIDCForUpdate runs the canonical config.OIDCConfig.Validate() against a

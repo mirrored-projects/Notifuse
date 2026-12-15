@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/Notifuse/notifuse/config"
 	"github.com/Notifuse/notifuse/internal/database"
-	"github.com/lib/pq"
+	"github.com/Notifuse/notifuse/internal/domain"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -28,6 +27,11 @@ type ConnectionManager interface {
 
 	// CloseWorkspaceConnection closes a workspace database connection pool
 	CloseWorkspaceConnection(workspaceID string) error
+
+	// ForgetUnknownWorkspace drops the cached "no such workspace" answer for an ID,
+	// so a workspace created under it is usable at once. Called after the workspace
+	// row is inserted.
+	ForgetUnknownWorkspace(workspaceID string)
 
 	// GetStats returns connection statistics
 	GetStats() ConnectionStats
@@ -64,6 +68,14 @@ type ConnectionPoolStats struct {
 // can never hang indefinitely on an unreachable server.
 const workspacePoolCreateTimeout = 30 * time.Second
 
+// unknownWorkspaceTTL is how long an ID with no workspace row is answered as not found
+// without querying the system database again.
+const unknownWorkspaceTTL = 5 * time.Second
+
+// maxUnknownWorkspaces caps the not-found cache: anyone can name random IDs. Past it
+// the cache is emptied, which only costs a query per ID again.
+const maxUnknownWorkspaces = 10_000
+
 // connectionManager implements ConnectionManager
 type connectionManager struct {
 	mu                  sync.RWMutex
@@ -75,6 +87,25 @@ type connectionManager struct {
 	maxConnectionsPerDB int
 	inflightPools       int                // pools reserved but not yet inserted, counted against capacity
 	createGroup         singleflight.Group // coalesces concurrent pool creation per workspace
+
+	// unknownWorkspaces caches IDs with no workspace row (ID -> expiry), so requests
+	// naming random IDs cost one primary-key query per ID per unknownWorkspaceTTL and
+	// never reserve capacity or dial. Guarded by unknownMu, never by mu.
+	unknownMu         sync.Mutex
+	unknownWorkspaces map[string]time.Time
+	// forgetEpoch moves on every ForgetUnknownWorkspace. A registration check stores
+	// not-found only if it has not moved since the check began, so a check that read
+	// "no row" just before the row was inserted cannot cache it after the forget.
+	forgetEpoch uint64
+
+	// openPool opens and verifies a workspace pool; nil means openAndVerifyPool. A
+	// seam for tests, which count dials without a real database.
+	openPool func(ctx context.Context, dsn, workspaceID string) (*sql.DB, error)
+	// ensureWorkspaceDatabase creates a registered workspace's missing database; nil
+	// means database.EnsureWorkspaceDatabaseExists. A seam for tests.
+	ensureWorkspaceDatabase func(ctx context.Context, cfg *config.DatabaseConfig, workspaceID string, stillRegistered func(ctx context.Context) error) error
+	// now is the clock of the not-found cache; nil means time.Now.
+	now func() time.Time
 }
 
 var (
@@ -176,6 +207,17 @@ func (cm *connectionManager) GetWorkspaceConnection(ctx context.Context, workspa
 		return pool, nil
 	}
 
+	// An ID that cannot name a database takes no capacity, evicts no idle pool and opens
+	// no connection. A cached pool was checked when it was created.
+	if _, err := database.WorkspaceDatabaseName(cm.config.Database.Prefix, workspaceID); err != nil {
+		return nil, err
+	}
+
+	// An ID known to have no workspace row is refused without a query.
+	if cm.isUnknownWorkspace(workspaceID) {
+		return nil, &domain.ErrWorkspaceNotFound{WorkspaceID: workspaceID}
+	}
+
 	// Slow path: create the pool. singleflight coalesces concurrent creators for
 	// the SAME workspace into a single creation, and — crucially — no global
 	// lock is held across the network I/O of pool creation, so creating one
@@ -189,18 +231,30 @@ func (cm *connectionManager) GetWorkspaceConnection(ctx context.Context, workspa
 			return existing, nil
 		}
 
-		// Reserve capacity (fast, in-memory; may evict LRU idle pools).
-		if err := cm.reserveCapacityForNewPool(workspaceID); err != nil {
-			return nil, err
-		}
-		defer cm.releasePoolReservation()
-
 		// Detach creation from the (arbitrary) first coalesced caller's context:
 		// singleflight serves every waiter from this one creation, so one
 		// caller's cancellation must not fail the others. A bounded timeout keeps
 		// a hung connect from wedging all waiters.
 		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workspacePoolCreateTimeout)
 		defer cancel()
+
+		// Only a registered workspace may take capacity, which can close other
+		// workspaces' idle pools, or open a connection. Unauthenticated routes name
+		// workspace IDs, so this runs before either.
+		epoch := cm.currentForgetEpoch()
+		if err := cm.checkWorkspaceRegistered(createCtx, workspaceID); err != nil {
+			var notFound *domain.ErrWorkspaceNotFound
+			if errors.As(err, &notFound) {
+				cm.rememberUnknownWorkspace(workspaceID, epoch)
+			}
+			return nil, err
+		}
+
+		// Reserve capacity (fast, in-memory; may evict LRU idle pools).
+		if err := cm.reserveCapacityForNewPool(workspaceID); err != nil {
+			return nil, err
+		}
+		defer cm.releasePoolReservation()
 
 		// Network I/O happens WITHOUT cm.mu held.
 		newPool, err := cm.createWorkspacePool(createCtx, workspaceID)
@@ -218,6 +272,58 @@ func (cm *connectionManager) GetWorkspaceConnection(ctx context.Context, workspa
 		return nil, err
 	}
 	return v.(*sql.DB), nil
+}
+
+// ForgetUnknownWorkspace drops the cached not-found answer for workspaceID and moves
+// the forget epoch, so no registration check already in flight caches one after it.
+func (cm *connectionManager) ForgetUnknownWorkspace(workspaceID string) {
+	cm.unknownMu.Lock()
+	defer cm.unknownMu.Unlock()
+	delete(cm.unknownWorkspaces, workspaceID)
+	cm.forgetEpoch++
+}
+
+func (cm *connectionManager) currentForgetEpoch() uint64 {
+	cm.unknownMu.Lock()
+	defer cm.unknownMu.Unlock()
+	return cm.forgetEpoch
+}
+
+func (cm *connectionManager) clock() time.Time {
+	if cm.now != nil {
+		return cm.now()
+	}
+	return time.Now()
+}
+
+// isUnknownWorkspace reports whether workspaceID was found to have no row within the
+// last unknownWorkspaceTTL.
+func (cm *connectionManager) isUnknownWorkspace(workspaceID string) bool {
+	cm.unknownMu.Lock()
+	defer cm.unknownMu.Unlock()
+	expires, ok := cm.unknownWorkspaces[workspaceID]
+	if !ok {
+		return false
+	}
+	if cm.clock().Before(expires) {
+		return true
+	}
+	delete(cm.unknownWorkspaces, workspaceID)
+	return false
+}
+
+// rememberUnknownWorkspace caches that workspaceID has no row, unless a forget happened
+// since epoch was read.
+func (cm *connectionManager) rememberUnknownWorkspace(workspaceID string, epoch uint64) {
+	cm.unknownMu.Lock()
+	defer cm.unknownMu.Unlock()
+	if cm.forgetEpoch != epoch {
+		return
+	}
+	if cm.unknownWorkspaces == nil || len(cm.unknownWorkspaces) >= maxUnknownWorkspaces {
+		cm.unknownWorkspaces = make(map[string]time.Time)
+	}
+	cm.unknownWorkspaces[workspaceID] = cm.clock().Add(unknownWorkspaceTTL)
 }
 
 // reserveCapacityForNewPool verifies there is room for one more workspace pool
@@ -261,37 +367,54 @@ func (cm *connectionManager) releasePoolReservation() {
 	cm.mu.Unlock()
 }
 
+func (cm *connectionManager) ensureDatabase() func(ctx context.Context, cfg *config.DatabaseConfig, workspaceID string, stillRegistered func(ctx context.Context) error) error {
+	if cm.ensureWorkspaceDatabase != nil {
+		return cm.ensureWorkspaceDatabase
+	}
+	return database.EnsureWorkspaceDatabaseExists
+}
+
 // createWorkspacePool creates a new connection pool for a workspace database.
 //
 // The workspace database is normally provisioned up-front at workspace creation
-// (see workspaceRepository.CreateDatabase). We therefore connect directly and
+// (see database.CreateWorkspaceDatabase). We therefore connect directly and
 // only fall back to EnsureWorkspaceDatabaseExists — which connects to the
 // `postgres` admin database — when the workspace DB is genuinely missing. Doing
 // that admin-DB round-trip on every pool creation caused a storm of admin
 // connections whenever pools were recreated.
 func (cm *connectionManager) createWorkspacePool(ctx context.Context, workspaceID string) (*sql.DB, error) {
-	safeID := strings.ReplaceAll(workspaceID, "-", "_")
-	dbName := fmt.Sprintf("%s_ws_%s", cm.config.Database.Prefix, safeID)
+	dsn, err := database.GetWorkspaceDSN(&cm.config.Database, workspaceID)
+	if err != nil {
+		return nil, err
+	}
 
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		cm.config.Database.User,
-		cm.config.Database.Password,
-		cm.config.Database.Host,
-		cm.config.Database.Port,
-		dbName,
-		cm.config.Database.SSLMode,
-	)
+	open := cm.openPool
+	if open == nil {
+		open = cm.openAndVerifyPool
+	}
 
-	db, err := cm.openAndVerifyPool(ctx, dsn, workspaceID)
+	db, err := open(ctx, dsn, workspaceID)
 	if err != nil {
 		// If the workspace database does not exist yet (e.g. first touch by a
 		// fresh process), create it once and retry — instead of paying an
-		// admin-DB round-trip on every pool creation.
-		if isDatabaseDoesNotExistErr(err) {
-			if ensureErr := database.EnsureWorkspaceDatabaseExists(&cm.config.Database, workspaceID); ensureErr != nil {
+		// admin-DB round-trip on every pool creation. GetWorkspaceConnection has
+		// already checked the workspace is registered: a request naming a workspace
+		// ID is no reason to create a database. The check runs again inside the
+		// workspace's name lock, so a request that waited on a deletion in progress
+		// finds the workspace gone and creates nothing.
+		if database.IsDatabaseMissingError(err) {
+			// A server that must already hold the data creates nothing: a missing
+			// database there means the wrong server or a partial restore.
+			if cm.config.Database.ExpectExisting {
+				return nil, fmt.Errorf("the database of workspace %s does not exist, and DB_EXPECT_EXISTING is set, so Notifuse does not create it: restore it, or unset DB_EXPECT_EXISTING to create it empty: %w", workspaceID, err)
+			}
+			stillRegistered := func(ctx context.Context) error {
+				return cm.checkWorkspaceRegistered(ctx, workspaceID)
+			}
+			if ensureErr := cm.ensureDatabase()(ctx, &cm.config.Database, workspaceID, stillRegistered); ensureErr != nil {
 				return nil, ensureErr
 			}
-			db, err = cm.openAndVerifyPool(ctx, dsn, workspaceID)
+			db, err = open(ctx, dsn, workspaceID)
 		}
 		if err != nil {
 			return nil, err
@@ -306,6 +429,20 @@ func (cm *connectionManager) createWorkspacePool(ctx context.Context, workspaceI
 	db.SetConnMaxIdleTime(cm.config.Database.ConnectionMaxIdleTime)
 
 	return db, nil
+}
+
+// checkWorkspaceRegistered returns an error unless the system database has a
+// workspace with this ID.
+func (cm *connectionManager) checkWorkspaceRegistered(ctx context.Context, workspaceID string) error {
+	var exists bool
+	err := cm.systemDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)`, workspaceID).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("failed to check workspace %s: %w", workspaceID, err)
+	}
+	if !exists {
+		return &domain.ErrWorkspaceNotFound{WorkspaceID: workspaceID}
+	}
+	return nil
 }
 
 // openAndVerifyPool opens a connection pool for the given DSN and verifies it is
@@ -329,16 +466,6 @@ func (cm *connectionManager) openAndVerifyPool(ctx context.Context, dsn, workspa
 	}
 
 	return db, nil
-}
-
-// isDatabaseDoesNotExistErr reports whether err is PostgreSQL's
-// invalid_catalog_name (3D000), i.e. the target database does not exist.
-func isDatabaseDoesNotExistErr(err error) bool {
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) {
-		return pqErr.Code == "3D000"
-	}
-	return false
 }
 
 // hasCapacityForNewPool checks if we have capacity for a new connection pool.

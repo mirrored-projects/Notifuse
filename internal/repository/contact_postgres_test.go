@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ import (
 
 // contactColumnsPattern is the regex pattern for matching explicit contact columns in queries.
 // This matches the contactColumnsWithPrefix("c") output in contact_postgres.go.
-const contactColumnsPattern = `c\.email, c\.external_id, c\.timezone, c\.language, c\.first_name, c\.last_name, c\.full_name, c\.phone, c\.address_line_1, c\.address_line_2, c\.country, c\.postcode, c\.state, c\.job_title, c\.custom_string_1, c\.custom_string_2, c\.custom_string_3, c\.custom_string_4, c\.custom_string_5, c\.custom_number_1, c\.custom_number_2, c\.custom_number_3, c\.custom_number_4, c\.custom_number_5, c\.custom_datetime_1, c\.custom_datetime_2, c\.custom_datetime_3, c\.custom_datetime_4, c\.custom_datetime_5, c\.custom_json_1, c\.custom_json_2, c\.custom_json_3, c\.custom_json_4, c\.custom_json_5, c\.created_at, c\.updated_at, c\.db_created_at, c\.db_updated_at`
+const contactColumnsPattern = `c\.email, c\.external_id, c\.timezone, c\.language, c\.first_name, c\.last_name, c\.full_name, c\.phone, c\.address_line_1, c\.address_line_2, c\.country, c\.postcode, c\.state, c\.job_title, c\.custom_string_1, c\.custom_string_2, c\.custom_string_3, c\.custom_string_4, c\.custom_string_5, c\.custom_number_1, c\.custom_number_2, c\.custom_number_3, c\.custom_number_4, c\.custom_number_5, c\.custom_datetime_1, c\.custom_datetime_2, c\.custom_datetime_3, c\.custom_datetime_4, c\.custom_datetime_5, c\.custom_json_1, c\.custom_json_2, c\.custom_json_3, c\.custom_json_4, c\.custom_json_5, c\.created_at, c\.updated_at, c\.db_created_at, c\.db_updated_at, c\.tracking_opens_consent, c\.tracking_clicks_consent, c\.tracking_consent_updated_at, c\.tracking_consent_source`
 
 // setupMockDB creates a mock database and sqlmock for testing
 func setupMockDB(t *testing.T) (*sql.DB, sqlmock.Sqlmock, func()) {
@@ -60,7 +61,7 @@ func TestGetContactByEmail(t *testing.T) {
 		"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 		"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 		"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-		"created_at", "updated_at", "db_created_at", "db_updated_at",
+		"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 	}).
 		AddRow(
 			email, "ext123", "Europe/Paris", "en-US",
@@ -70,7 +71,7 @@ func TestGetContactByEmail(t *testing.T) {
 			42.0, 43.0, 44.0, 45.0, 46.0,
 			now, now, now, now, now,
 			[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-			now, now, now, now,
+			now, now, now, now, nil, nil, nil, nil,
 		)
 
 	mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE c.email = \$1`).
@@ -84,7 +85,7 @@ func TestGetContactByEmail(t *testing.T) {
 		"list1", "active", now, now, nil, "Marketing List",
 	)
 
-	mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL`).
+	mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL`).
 		WithArgs(email).
 		WillReturnRows(listRows)
 
@@ -143,7 +144,7 @@ func TestGetContactByExternalID(t *testing.T) {
 		"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 		"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 		"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-		"created_at", "updated_at", "db_created_at", "db_updated_at",
+		"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 	}).
 		AddRow(
 			email, externalID, "Europe/Paris", "en-US",
@@ -153,7 +154,7 @@ func TestGetContactByExternalID(t *testing.T) {
 			42.0, 43.0, 44.0, 45.0, 46.0,
 			now, now, now, now, now,
 			[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-			now, now, now, now,
+			now, now, now, now, nil, nil, nil, nil,
 		)
 
 	mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE c.external_id = \$1`).
@@ -167,7 +168,7 @@ func TestGetContactByExternalID(t *testing.T) {
 		"list1", "active", now, now, nil, "Marketing List",
 	)
 
-	mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL`).
+	mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL`).
 		WithArgs(email).
 		WillReturnRows(listRows)
 
@@ -215,12 +216,12 @@ func TestGetContactByExternalID(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-			"created_at", "updated_at", "db_created_at", "db_updated_at",
+			"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			email, "e-123", "Europe/Paris", "en-US", "John", "Doe", "John Doe", "", "", "", "", "", "", "",
 			"", "", "", "", "", 0, 0, 0, 0, 0, time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{},
 			[]byte("{}"), []byte("{}"), []byte("{}"), []byte("{}"), []byte("{}"),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE c.external_id = \$1`).
@@ -232,7 +233,7 @@ func TestGetContactByExternalID(t *testing.T) {
 			"list_id", "status", "created_at", "updated_at", "deleted_at", "list_name",
 		})
 
-		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1`).
+		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL`).
 			WithArgs(email).
 			WillReturnRows(listRows)
 
@@ -284,7 +285,7 @@ func TestFetchContact(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-			"created_at", "updated_at", "db_created_at", "db_updated_at",
+			"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).
 			AddRow(
 				email, "ext123", "Europe/Paris", "en-US",
@@ -294,7 +295,7 @@ func TestFetchContact(t *testing.T) {
 				42.0, 43.0, 44.0, 45.0, 46.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-				now, now, now, now,
+				now, now, now, now, nil, nil, nil, nil,
 			)
 
 		phone := "+1234567890"
@@ -311,7 +312,7 @@ func TestFetchContact(t *testing.T) {
 			"list2", "active", now, now, nil, "Newsletter",
 		)
 
-		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1`).
+		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL`).
 			WithArgs(email).
 			WillReturnRows(listRows)
 
@@ -352,7 +353,7 @@ func TestFetchContact(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-			"created_at", "updated_at", "db_created_at", "db_updated_at",
+			"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).
 			AddRow(
 				email, "ext123", "Europe/Paris", "en-US",
@@ -362,7 +363,7 @@ func TestFetchContact(t *testing.T) {
 				42.0, 43.0, 44.0, 45.0, 46.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-				now, now, now, now,
+				now, now, now, now, nil, nil, nil, nil,
 			)
 
 		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE c.email = \$1`).
@@ -370,7 +371,7 @@ func TestFetchContact(t *testing.T) {
 			WillReturnRows(rows)
 
 		// Set up expectations for contact lists query with error
-		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1`).
+		mock.ExpectQuery(`SELECT cl\.list_id, cl\.status, cl\.created_at, cl\.updated_at, cl\.deleted_at, l\.name as list_name FROM contact_lists cl JOIN lists l ON cl\.list_id = l\.id WHERE cl\.email = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL`).
 			WithArgs(email).
 			WillReturnError(errors.New("database error"))
 
@@ -405,7 +406,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -415,7 +416,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c ORDER BY c\.created_at DESC, c\.email ASC LIMIT 11`).
@@ -486,7 +487,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -496,7 +497,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		mock.ExpectQuery(`SELECT `+contactColumnsPattern+` FROM contacts c WHERE c\.email ILIKE \$1 AND c\.first_name ILIKE \$2 AND c\.country ILIKE \$3 ORDER BY c\.created_at DESC, c\.email ASC LIMIT 11`).
@@ -568,7 +569,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		})
 
 		// Add multiple contacts to ensure pagination works
@@ -583,7 +584,7 @@ func TestGetContacts(t *testing.T) {
 				now, now, now, now, now,
 				[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 				[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-				now.Add(time.Duration(-i)*time.Hour), now, now.Add(time.Duration(-i)*time.Hour), now, // Use decreasing created_at times
+				now.Add(time.Duration(-i)*time.Hour), now, now.Add(time.Duration(-i)*time.Hour), now, nil, nil, nil, nil, // Use decreasing created_at times
 			)
 		}
 
@@ -814,7 +815,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -824,7 +825,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		mock.ExpectQuery(`SELECT `+contactColumnsPattern+` FROM contacts c WHERE c\.email ILIKE \$1 AND c\.external_id ILIKE \$2 AND c\.first_name ILIKE \$3 AND c\.last_name ILIKE \$4 AND c\.phone ILIKE \$5 AND c\.country ILIKE \$6 ORDER BY c\.created_at DESC, c\.email ASC LIMIT 11`).
@@ -928,7 +929,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -938,7 +939,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		// Match the query using a regex pattern that includes the EXISTS subquery
@@ -1008,7 +1009,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -1018,7 +1019,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		// Match the query using a regex pattern that includes the EXISTS subquery
@@ -1088,7 +1089,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -1098,7 +1099,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		// Match the query using a regex pattern that includes the EXISTS subquery with both list_id and status filters
@@ -1167,7 +1168,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -1177,7 +1178,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		// Match the query using a regex pattern that includes the EXISTS subquery for segments
@@ -1257,7 +1258,7 @@ func TestGetContacts(t *testing.T) {
 			"custom_number_4", "custom_number_5", "custom_datetime_1", "custom_datetime_2",
 			"custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).AddRow(
 			"test@example.com", "ext123", "UTC", "en", "John", "Doe", "John Doe",
 			"+1234567890", "123 Main St", "Apt 4B", "US", "12345", "CA",
@@ -1267,7 +1268,7 @@ func TestGetContacts(t *testing.T) {
 			time.Now(), time.Now(), time.Now(), time.Now(), time.Now(),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
 			[]byte(`{"key": "value"}`), []byte(`{"key": "value"}`),
-			time.Now(), time.Now(), time.Now(), time.Now(),
+			time.Now(), time.Now(), time.Now(), time.Now(), nil, nil, nil, nil,
 		)
 
 		// Match the query using a regex pattern that includes the EXISTS subquery for a single segment
@@ -1333,7 +1334,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			ExcludeUnsubscribed: true,
 		}
 
-		// Set up expectations for the database query with all 42 columns (40 contact + 2 list)
+		// The contact columns, then list_id and list_name.
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		rows := sqlmock.NewRows([]string{
 			"email", "external_id", "timezone", "language",
@@ -1343,8 +1344,8 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
-			"list_id", "list_name", // Additional columns for list filtering (makes it 42 total)
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
+			"list_id", "list_name", // Additional columns for list filtering
 		}).
 			AddRow(
 				"test1@example.com", "ext123", "Europe/Paris", "en-US",
@@ -1354,7 +1355,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 				42.0, 43.0, 44.0, 45.0, 46.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-				now, now, now, now,
+				now, now, now, now, domain.TrackingConsentDenied, domain.TrackingConsentGranted, now, domain.TrackingConsentSourceImport,
 				"list1", "Marketing List", // Additional values for list filtering
 			).
 			AddRow(
@@ -1365,12 +1366,12 @@ func TestGetContactsForBroadcast(t *testing.T) {
 				52.0, 53.0, 54.0, 55.0, 56.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1-2"}`), []byte(`{"key": "value2-2"}`), []byte(`{"key": "value3-2"}`), []byte(`{"key": "value4-2"}`), []byte(`{"key": "value5-2"}`),
-				now, now, now, now,
+				now, now, now, now, nil, nil, nil, nil,
 				"list1", "Marketing List", // Additional values for list filtering - same list
 			)
 
 			// Expect query with JOINS for list filtering, excludeUnsubscribed, and double opt-in guard (cursor-based pagination)
-		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) ORDER BY c\.email ASC LIMIT 10`).
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) ORDER BY c\.email ASC LIMIT 10`).
 			WithArgs("list1",
 				domain.ContactListStatusUnsubscribed,
 				domain.ContactListStatusBounced,
@@ -1390,10 +1391,85 @@ func TestGetContactsForBroadcast(t *testing.T) {
 		assert.Equal(t, "test1@example.com", contacts[0].Contact.Email)
 		assert.Equal(t, "list1", contacts[0].ListID)
 		assert.Equal(t, "Marketing List", contacts[0].ListName)
+		// The consent is read with the contact, ahead of the list columns: the
+		// send decides on it.
+		require.NotNil(t, contacts[0].Contact.TrackingOpensConsent)
+		assert.Equal(t, domain.TrackingConsentDenied, contacts[0].Contact.TrackingOpensConsent.String)
+		require.NotNil(t, contacts[0].Contact.TrackingClicksConsent)
+		assert.Equal(t, domain.TrackingConsentGranted, contacts[0].Contact.TrackingClicksConsent.String)
+		require.NotNil(t, contacts[0].Contact.TrackingConsentSource)
+		assert.Equal(t, domain.TrackingConsentSourceImport, contacts[0].Contact.TrackingConsentSource.String)
+		assert.Nil(t, contacts[1].Contact.TrackingOpensConsent)
 
 		assert.Equal(t, "test2@example.com", contacts[1].Contact.Email)
 		assert.Equal(t, "list1", contacts[1].ListID)
 		assert.Equal(t, "Marketing List", contacts[1].ListName)
+	})
+
+	// A later page bounds contact_lists by the cursor as well as contacts: the bound on
+	// cl.email is what lets the planner start the list's scan at the cursor.
+	t.Run("a later page of a list bounds both contacts and the list rows by the cursor", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\) AND c\.email > \$6 AND cl\.email > \$7 ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("list1",
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending,
+				"previous@example.com",
+				"previous@example.com").
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{List: "list1"}, 10, "previous@example.com")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// The segments are an EXISTS, and the cursor bounds contact_segments inside it.
+	t.Run("a later page of a list and segments bounds contact_segments by the cursor too", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\) AND c\.email > \$6 AND cl\.email > \$7 AND EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$8,\$9\) AND cs\.email > \$10\) ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("list1",
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending,
+				"previous@example.com",
+				"previous@example.com",
+				"segment1",
+				"segment2",
+				"previous@example.com").
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{List: "list1", Segments: []string{"segment1", "segment2"}}, 10, "previous@example.com")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("should get contacts without list filtering", func(t *testing.T) {
@@ -1427,7 +1503,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).
 			AddRow(
 				"test1@example.com", "ext123", "Europe/Paris", "en-US",
@@ -1437,7 +1513,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 				42.0, 43.0, 44.0, 45.0, 46.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1"}`), []byte(`{"key": "value2"}`), []byte(`{"key": "value3"}`), []byte(`{"key": "value4"}`), []byte(`{"key": "value5"}`),
-				now, now, now, now,
+				now, now, now, now, nil, nil, nil, nil,
 			).
 			AddRow(
 				"test2@example.com", "ext456", "America/New_York", "en-US",
@@ -1447,7 +1523,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 				52.0, 53.0, 54.0, 55.0, 56.0,
 				now, now, now, now, now,
 				[]byte(`{"key": "value1-2"}`), []byte(`{"key": "value2-2"}`), []byte(`{"key": "value3-2"}`), []byte(`{"key": "value4-2"}`), []byte(`{"key": "value5-2"}`),
-				now, now, now, now,
+				now, now, now, now, nil, nil, nil, nil,
 			)
 
 		// Expect query without JOINS for all contacts (cursor-based pagination)
@@ -1519,7 +1595,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 		}
 
 		// Expect query with error (cursor-based pagination, includes double opt-in guard)
-		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) ORDER BY c\.email ASC LIMIT 10`).
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) ORDER BY c\.email ASC LIMIT 10`).
 			WithArgs("list1",
 				domain.ContactListStatusUnsubscribed,
 				domain.ContactListStatusBounced,
@@ -1558,7 +1634,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 		}
 
 		// Set up expectations for the query
-		// When selecting from contacts with segment filtering, we should see a JOIN with contact_segments
+		// When selecting from contacts with segment filtering, we should see an EXISTS on contact_segments
 		createdAt1 := time.Now().UTC().Add(-24 * time.Hour)
 		createdAt2 := time.Now().UTC()
 		rows := sqlmock.NewRows([]string{
@@ -1568,17 +1644,17 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
-			"created_at", "updated_at", "db_created_at", "db_updated_at",
+			"created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 		}).
 			AddRow("test1@example.com", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-				nil, nil, nil, nil, nil, createdAt1, createdAt1, createdAt1, createdAt1).
+				nil, nil, nil, nil, nil, createdAt1, createdAt1, createdAt1, createdAt1, nil, nil, nil, nil).
 			AddRow("test2@example.com", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-				nil, nil, nil, nil, nil, createdAt2, createdAt2, createdAt2, createdAt2)
+				nil, nil, nil, nil, nil, createdAt2, createdAt2, createdAt2, createdAt2, nil, nil, nil, nil)
 
-		// Expect the query to join contacts with contact_segments (cursor-based pagination)
-		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c JOIN contact_segments cs ON c\.email = cs\.email WHERE cs\.segment_id IN \(\$1\) ORDER BY c\.email ASC LIMIT 10`).
+		// Expect the query to keep the contacts in the segment with an EXISTS, not a join
+		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$1\)\) ORDER BY c\.email ASC LIMIT 10`).
 			WithArgs("segment1").
 			WillReturnRows(rows)
 
@@ -1595,6 +1671,89 @@ func TestGetContactsForBroadcast(t *testing.T) {
 		assert.Equal(t, "", contacts[0].ListName)
 	})
 
+	// Only a broadcast stored before lists became required has no list: there is no
+	// contact_lists row to bound.
+	t.Run("a later page without a list or segments bounds contacts only by the cursor", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT ` + contactColumnsPattern + ` FROM contacts c WHERE c\.email > \$1 ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("previous@example.com").
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{}, 10, "previous@example.com")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a later page of segments without a list bounds contacts and contact_segments by the cursor", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+` FROM contacts c WHERE c\.email > \$1 AND EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$2,\$3\) AND cs\.email > \$4\) ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("previous@example.com", "segment1", "segment2", "previous@example.com").
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{Segments: []string{"segment1", "segment2"}}, 10, "previous@example.com")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// A join on contact_segments returned a contact in both segments once per segment;
+	// TestBroadcastSegmentAudience_Integration checks the EXISTS returns them once.
+	t.Run("a list and two segments filter with an EXISTS, segment ids last", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) AND EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$7,\$8\)\) ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("list1",
+				domain.ContactListStatusUnsubscribed,
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending,
+				"segment1",
+				"segment2").
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{List: "list1", Segments: []string{"segment1", "segment2"}, ExcludeUnsubscribed: true}, 10, "")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	// Issue #344: contacts with status='pending' on a double opt-in list must be excluded.
 	t.Run("should exclude pending contacts from a double opt-in list", func(t *testing.T) {
 		mockDB, mock, cleanup := setupMockDB(t)
@@ -1608,7 +1767,8 @@ func TestGetContactsForBroadcast(t *testing.T) {
 
 		repo := NewContactRepository(workspaceRepo)
 
-		// Audience targets a list; ExcludeUnsubscribed is false to isolate the double opt-in guard.
+		// Audience targets a list; ExcludeUnsubscribed is false, so only the always-on bounce and
+		// complaint filters sit beside the double opt-in guard.
 		audience := domain.AudienceSettings{
 			List:                "list-doi",
 			ExcludeUnsubscribed: false,
@@ -1624,7 +1784,7 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			"custom_number_1", "custom_number_2", "custom_number_3", "custom_number_4", "custom_number_5",
 			"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 			"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4",
-			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at",
+			"custom_json_5", "created_at", "updated_at", "db_created_at", "db_updated_at", "tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 			"list_id", "list_name",
 		}).AddRow(
 			"confirmed@example.com", nil, nil, nil,
@@ -1634,16 +1794,16 @@ func TestGetContactsForBroadcast(t *testing.T) {
 			nil, nil, nil, nil, nil,
 			nil, nil, nil, nil, nil,
 			nil, nil, nil, nil,
-			nil, now, now, now, now,
+			nil, now, now, now, now, nil, nil, nil, nil,
 			"list-doi", "Double Opt-In List",
 		)
 
 		// The query must include the double opt-in guard:
-		// (l.is_double_optin = $2 OR cl.status <> $3)
+		// (l.is_double_optin = $4 OR cl.status <> $5)
 		// This predicate, when evaluated by the DB, keeps only rows where either the list does
 		// NOT use double opt-in, or the contact's status is not 'pending'.
-		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND \(l\.is_double_optin = \$2 OR cl\.status <> \$3\) ORDER BY c\.email ASC LIMIT 10`).
-			WithArgs("list-doi", false, domain.ContactListStatusPending).
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\) ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("list-doi", domain.ContactListStatusBounced, domain.ContactListStatusComplained, false, domain.ContactListStatusPending).
 			WillReturnRows(rows)
 
 		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123", audience, 10, "")
@@ -1652,6 +1812,41 @@ func TestGetContactsForBroadcast(t *testing.T) {
 		require.Len(t, contacts, 1)
 		assert.Equal(t, "confirmed@example.com", contacts[0].Contact.Email)
 		assert.Equal(t, "list-doi", contacts[0].ListID)
+	})
+
+	// exclude_unsubscribed false is a deliberate send to the list's unsubscribed contacts,
+	// never to an address that bounced or complained. WithArgs pins every bound status, so
+	// an unsubscribed filter, or a missing bounce or complaint one, fails the match.
+	t.Run("without exclude_unsubscribed still skips bounced and complained contacts", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		audience := domain.AudienceSettings{
+			List:                "list1",
+			ExcludeUnsubscribed: false,
+		}
+
+		mock.ExpectQuery(`SELECT `+contactColumnsPattern+`, cl\.list_id, l\.name as list_name FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\) ORDER BY c\.email ASC LIMIT 10`).
+			WithArgs("list1",
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		contacts, err := repo.GetContactsForBroadcast(context.Background(), "workspace123", audience, 10, "")
+
+		require.NoError(t, err)
+		assert.Empty(t, contacts)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -1681,7 +1876,7 @@ func TestCountContactsForBroadcast(t *testing.T) {
 
 		// Expect query with JOINS for list filtering, soft-deleted lists filtering, excludeUnsubscribed,
 		// and the double opt-in guard (l.is_double_optin = $5 OR cl.status <> $6).
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\)`).
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\)`).
 			WithArgs("list1",
 				domain.ContactListStatusUnsubscribed,
 				domain.ContactListStatusBounced,
@@ -1819,8 +2014,8 @@ func TestCountContactsForBroadcast(t *testing.T) {
 		// Set up expectations for the count query
 		rows := sqlmock.NewRows([]string{"count"}).AddRow(42)
 
-		// Expect query with JOIN for segment filtering
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_segments cs ON c\.email = cs\.email WHERE cs\.segment_id IN \(\$1,\$2\)`).
+		// Expect an EXISTS for segment filtering, not a join
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c WHERE EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$1,\$2\)\)`).
 			WithArgs("segment1", "segment2").
 			WillReturnRows(rows)
 
@@ -1856,9 +2051,10 @@ func TestCountContactsForBroadcast(t *testing.T) {
 		// Set up expectations for the count query
 		rows := sqlmock.NewRows([]string{"count"}).AddRow(15)
 
-		// Expect query with JOINs for both list, lists table (for soft-delete filter), segment filtering,
-		// and the double opt-in guard (l.is_double_optin = $5 OR cl.status <> $6).
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id JOIN contact_segments cs ON c\.email = cs\.email WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) AND cs\.segment_id IN \(\$7\)`).
+		// Expect query with JOINs for the list and the lists table (for soft-delete filter),
+		// the double opt-in guard (l.is_double_optin = $5 OR cl.status <> $6), and an
+		// EXISTS for segment filtering.
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) AND EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$7\)\)`).
 			WithArgs("list1",
 				domain.ContactListStatusUnsubscribed,
 				domain.ContactListStatusBounced,
@@ -1876,6 +2072,38 @@ func TestCountContactsForBroadcast(t *testing.T) {
 		assert.Equal(t, 15, count)
 	})
 
+	// The count filters on the segments as the pages do
+	t.Run("a list and two segments count with an EXISTS, segment ids last", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND cl\.status <> \$4 AND \(l\.is_double_optin = \$5 OR cl\.status <> \$6\) AND EXISTS \(SELECT 1 FROM contact_segments cs WHERE cs\.email = c\.email AND cs\.segment_id IN \(\$7,\$8\)\)`).
+			WithArgs("list1",
+				domain.ContactListStatusUnsubscribed,
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending,
+				"segment1",
+				"segment2").
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(7))
+
+		count, err := repo.CountContactsForBroadcast(context.Background(), "workspace123",
+			domain.AudienceSettings{List: "list1", Segments: []string{"segment1", "segment2"}, ExcludeUnsubscribed: true})
+
+		require.NoError(t, err)
+		assert.Equal(t, 7, count, "the count is scanned from the row")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	// Issue #344: pending contacts on a double opt-in list must not be counted.
 	t.Run("should exclude pending contacts when counting for a double opt-in list", func(t *testing.T) {
 		mockDB, mock, cleanup := setupMockDB(t)
@@ -1889,7 +2117,8 @@ func TestCountContactsForBroadcast(t *testing.T) {
 
 		repo := NewContactRepository(workspaceRepo)
 
-		// Audience targets a list; ExcludeUnsubscribed is false to isolate the double opt-in guard.
+		// Audience targets a list; ExcludeUnsubscribed is false, so only the always-on bounce and
+		// complaint filters sit beside the double opt-in guard.
 		audience := domain.AudienceSettings{
 			List:                "list-doi",
 			ExcludeUnsubscribed: false,
@@ -1898,14 +2127,46 @@ func TestCountContactsForBroadcast(t *testing.T) {
 		rows := sqlmock.NewRows([]string{"count"}).AddRow(3)
 
 		// Only confirmed contacts (status != 'pending') from a double opt-in list are counted.
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND \(l\.is_double_optin = \$2 OR cl\.status <> \$3\)`).
-			WithArgs("list-doi", false, domain.ContactListStatusPending).
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\)`).
+			WithArgs("list-doi", domain.ContactListStatusBounced, domain.ContactListStatusComplained, false, domain.ContactListStatusPending).
 			WillReturnRows(rows)
 
 		count, err := repo.CountContactsForBroadcast(context.Background(), "workspace123", audience)
 
 		require.NoError(t, err)
 		assert.Equal(t, 3, count)
+	})
+
+	t.Run("without exclude_unsubscribed still skips bounced and complained contacts", func(t *testing.T) {
+		mockDB, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(mockDB, nil)
+
+		repo := NewContactRepository(workspaceRepo)
+
+		audience := domain.AudienceSettings{
+			List:                "list1",
+			ExcludeUnsubscribed: false,
+		}
+
+		// The same filters as GetContactsForBroadcast, so the count shown matches the send
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM contacts c JOIN contact_lists cl ON c\.email = cl\.email JOIN lists l ON cl\.list_id = l\.id WHERE cl\.list_id = \$1 AND l\.deleted_at IS NULL AND cl\.deleted_at IS NULL AND cl\.status <> \$2 AND cl\.status <> \$3 AND \(l\.is_double_optin = \$4 OR cl\.status <> \$5\)`).
+			WithArgs("list1",
+				domain.ContactListStatusBounced,
+				domain.ContactListStatusComplained,
+				false,
+				domain.ContactListStatusPending).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(7))
+
+		count, err := repo.CountContactsForBroadcast(context.Background(), "workspace123", audience)
+
+		require.NoError(t, err)
+		assert.Equal(t, 7, count)
 	})
 }
 
@@ -2416,6 +2677,81 @@ func TestContactRepository_GetBatchForSegment(t *testing.T) {
 	})
 }
 
+func TestContactRepository_GetBatchForSegmentAfter(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockWorkspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+	repo := NewContactRepository(mockWorkspaceRepo)
+
+	db, mock, cleanup := setupMockDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	workspaceID := "workspace123"
+	const query = `SELECT email FROM contacts WHERE email > \$1 ORDER BY email ASC LIMIT \$2`
+
+	t.Run("Success - Returns the emails after the cursor", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, workspaceID).Return(db, nil)
+
+		mock.ExpectQuery(query).
+			WithArgs("b@example.com", 10).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).
+				AddRow("c@example.com").
+				AddRow("d@example.com"))
+
+		emails, err := repo.GetBatchForSegmentAfter(ctx, workspaceID, "b@example.com", 10)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"c@example.com", "d@example.com"}, emails)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Success - Empty cursor starts from the first email", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, workspaceID).Return(db, nil)
+
+		mock.ExpectQuery(query).
+			WithArgs("", 10).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+
+		emails, err := repo.GetBatchForSegmentAfter(ctx, workspaceID, "", 10)
+		assert.NoError(t, err)
+		assert.Empty(t, emails)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Error - Connection error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, workspaceID).Return(nil, errors.New("connection error"))
+
+		emails, err := repo.GetBatchForSegmentAfter(ctx, workspaceID, "", 10)
+		assert.Error(t, err)
+		assert.Nil(t, emails)
+		assert.Contains(t, err.Error(), "failed to get workspace connection")
+	})
+
+	t.Run("Error - Query error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, workspaceID).Return(db, nil)
+
+		mock.ExpectQuery(query).WithArgs("", 10).WillReturnError(errors.New("query error"))
+
+		emails, err := repo.GetBatchForSegmentAfter(ctx, workspaceID, "", 10)
+		assert.Error(t, err)
+		assert.Nil(t, emails)
+		assert.Contains(t, err.Error(), "failed to query emails")
+	})
+
+	t.Run("Error - Scan error", func(t *testing.T) {
+		mockWorkspaceRepo.EXPECT().GetConnection(ctx, workspaceID).Return(db, nil)
+
+		mock.ExpectQuery(query).
+			WithArgs("", 10).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(nil))
+
+		emails, err := repo.GetBatchForSegmentAfter(ctx, workspaceID, "", 10)
+		assert.Error(t, err)
+		assert.Nil(t, emails)
+	})
+}
+
 func TestMarkEmailsAsBounced_FlipsActiveLists(t *testing.T) {
 	db, mock, cleanup := setupMockDB(t)
 	defer cleanup()
@@ -2430,12 +2766,48 @@ func TestMarkEmailsAsBounced_FlipsActiveLists(t *testing.T) {
 	at := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
 	emails := []string{"a@example.com", "b@example.com"}
 
-	// 4 list rows flipped from active → bounced across the two emails.
-	mock.ExpectExec(`UPDATE contact_lists\s+SET status = 'bounced',\s+updated_at = \$2\s+WHERE email = ANY\(\$1\)\s+AND status NOT IN \('complained', 'bounced'\)\s+AND deleted_at IS NULL`).
+	// Every row of the two emails flips to bounced, except a complained or bounced one
+	mock.ExpectExec(`^UPDATE contact_lists SET status = 'bounced', updated_at = \$2 WHERE email = ANY\(\$1\) AND status NOT IN \('complained', 'bounced'\)$`).
 		WithArgs(sqlmock.AnyArg(), at).
 		WillReturnResult(sqlmock.NewResult(0, 4))
 
 	err := repo.MarkEmailsAsBounced(context.Background(), "ws-123", emails, at)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// A removal ends membership, not a bounce: the row of a contact removed from a list takes
+// the bounce too, and stays removed. The automation email gate reads a removed row, so a
+// removed row left active would let the list's automations keep emailing the address.
+func TestMarkEmailsAsBounced_ReachesRemovedRowsAndKeepsThemRemoved(t *testing.T) {
+	// The statement must neither filter on deleted_at nor write it, wherever in the
+	// query either would appear; the complained-row guard stays.
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+		if strings.Contains(actual, "deleted_at") {
+			return fmt.Errorf("the bounce statement mentions deleted_at: %s", actual)
+		}
+		if !strings.Contains(actual, "status NOT IN ('complained', 'bounced')") {
+			return fmt.Errorf("the bounce statement lost its complained-row guard: %s", actual)
+		}
+		return nil
+	})))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+	workspaceRepo.EXPECT().GetConnection(gomock.Any(), "ws-123").Return(db, nil)
+
+	repo := NewContactRepository(workspaceRepo)
+	at := time.Now().UTC()
+
+	mock.ExpectExec(`UPDATE contact_lists`).
+		WithArgs(sqlmock.AnyArg(), at).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = repo.MarkEmailsAsBounced(context.Background(), "ws-123", []string{"a@example.com"}, at)
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -2536,4 +2908,115 @@ func TestMarkEmailsAsBounced_ExecError(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to mark emails as bounced")
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestCreateContactIfAbsent covers the write the web analytics identify() path
+// needs: an insert that is a no-op when the address is already a contact.
+//
+// UpsertContact cannot serve this. It merges every non-null field of the
+// incoming contact over the stored one, so a beat carrying a geo-derived country
+// would silently rewrite an address a human had corrected — and, because two
+// beats for one new address race, the loser would emit a contact.updated webhook
+// for a contact it did not change. DO NOTHING makes "create only if absent"
+// atomic rather than a check followed by a write.
+func TestCreateContactIfAbsent(t *testing.T) {
+	newRepo := func(t *testing.T) (*contactRepository, sqlmock.Sqlmock, func()) {
+		t.Helper()
+		db, mock, cleanup := setupMockDB(t)
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "workspace123").Return(db, nil).AnyTimes()
+		return NewContactRepository(workspaceRepo).(*contactRepository), mock, cleanup
+	}
+
+	t.Run("inserts an absent contact and reports it as created", func(t *testing.T) {
+		repo, mock, cleanup := newRepo(t)
+		defer cleanup()
+
+		mock.ExpectExec(`INSERT INTO contacts .+ ON CONFLICT \(email\) DO NOTHING`).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		created, err := repo.CreateContactIfAbsent(context.Background(), "workspace123", &domain.Contact{
+			Email:    "visitor@example.com",
+			Country:  &domain.NullableString{String: "FR"},
+			Language: &domain.NullableString{String: "fr-FR"},
+		})
+		require.NoError(t, err)
+		assert.True(t, created)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("reports not-created when the address already exists", func(t *testing.T) {
+		repo, mock, cleanup := newRepo(t)
+		defer cleanup()
+
+		// Zero rows affected is the whole signal: the ON CONFLICT arm ran, so the
+		// stored contact was left exactly as it was.
+		mock.ExpectExec(`INSERT INTO contacts .+ ON CONFLICT \(email\) DO NOTHING`).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		created, err := repo.CreateContactIfAbsent(context.Background(), "workspace123",
+			&domain.Contact{Email: "known@example.com"})
+		require.NoError(t, err)
+		assert.False(t, created)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("surfaces a database failure instead of claiming creation", func(t *testing.T) {
+		repo, mock, cleanup := newRepo(t)
+		defer cleanup()
+
+		mock.ExpectExec(`INSERT INTO contacts`).WillReturnError(errors.New("connection reset"))
+
+		created, err := repo.CreateContactIfAbsent(context.Background(), "workspace123",
+			&domain.Contact{Email: "visitor@example.com"})
+		require.Error(t, err)
+		assert.False(t, created)
+	})
+}
+
+func TestGetContacts_Search(t *testing.T) {
+	searchCondition := regexp.QuoteMeta(`(c.email ILIKE $1 OR c.first_name ILIKE $2 OR c.last_name ILIKE $3 OR c.full_name ILIKE $4 OR CONCAT_WS(' ', c.first_name, c.last_name) ILIKE $5 OR c.external_id ILIKE $6)`)
+	run := func(t *testing.T, req *domain.GetContactsRequest, pattern string, args ...driver.Value) {
+		t.Helper()
+		db, mock, cleanup := setupMockDB(t)
+		defer cleanup()
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		workspaceRepo := mocks.NewMockWorkspaceRepository(ctrl)
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "ws").Return(db, nil)
+		mock.ExpectQuery(pattern).WithArgs(args...).WillReturnRows(sqlmock.NewRows(contactColumns))
+
+		req.WorkspaceID = "ws"
+		req.Limit = 10
+		_, err := NewContactRepository(workspaceRepo).GetContacts(context.Background(), req)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+	six := func(p string) []driver.Value { return []driver.Value{p, p, p, p, p, p} }
+
+	t.Run("one pattern over email, names, first and last name together, and external ID", func(t *testing.T) {
+		run(t, &domain.GetContactsRequest{Search: "John"},
+			`FROM contacts c WHERE `+searchCondition+` ORDER BY`, six("%John%")...)
+	})
+
+	t.Run("an underscore is not a wildcard", func(t *testing.T) {
+		run(t, &domain.GetContactsRequest{Search: "a_b"}, searchCondition, six(`%a\_b%`)...)
+	})
+
+	t.Run("percent and backslash are escaped", func(t *testing.T) {
+		run(t, &domain.GetContactsRequest{Search: `50%\off`}, searchCondition, six(`%50\%\\off%`)...)
+	})
+
+	t.Run("combined with list_id", func(t *testing.T) {
+		args := append(six("%ann%"), "list1")
+		run(t, &domain.GetContactsRequest{Search: "ann", ListID: "list1"},
+			searchCondition+regexp.QuoteMeta(` AND EXISTS (SELECT 1 FROM contact_lists cl WHERE cl.email = c.email AND cl.deleted_at IS NULL AND cl.list_id = $7)`),
+			args...)
+	})
+
+	t.Run("empty adds no condition", func(t *testing.T) {
+		run(t, &domain.GetContactsRequest{}, `FROM contacts c ORDER BY`)
+	})
 }

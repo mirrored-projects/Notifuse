@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,11 +28,10 @@ import (
 )
 
 const (
-	// oidcExchangeTTL is the SINGLE shared TTL for the one-time exchange code. The
-	// cache Set TTL and the optional cookie Max-Age both derive from this one
-	// constant so they can never drift.
+	// oidcExchangeTTL bounds the life of the one-time exchange code. Kept short
+	// deliberately: together with single-use GetAndDelete and 256-bit entropy it, not
+	// the per-IP rate limit, is what makes the code unguessable in practice.
 	oidcExchangeTTL       = 60 * time.Second
-	oidcExchangeMaxAge    = int(oidcExchangeTTL / time.Second) // cookie Max-Age, same source of truth
 	oidcExchangeKeyPrefix = "oidc:exchange:"
 
 	// oidcInitRetryWindow bounds how often a failed provider init is re-attempted so
@@ -47,13 +47,39 @@ type OIDCServiceConfig struct {
 	OIDCConfig            config.OIDCConfig
 	SessionExpiry         time.Duration
 	RateLimiter           *ratelimiter.RateLimiter
-	ExchangeCache         cache.Cache       // app wires an InMemoryCache
-	HTTPTimeout           time.Duration     // bounds discovery/JWKS/token-exchange HTTP calls (default 10s)
-	SecretKey             string            // AEAD passphrase for sealing the flow-state cookie
-	IsRootEmail           func(string) bool // config.IsRootEmail — guards JIT against ROOT_EMAIL
-	IsProduction          bool
-	Logger                logger.Logger
-	Tracer                tracing.Tracer
+	ExchangeCache         cache.Cache   // app wires an InMemoryCache
+	HTTPTimeout           time.Duration // bounds discovery/JWKS/token-exchange HTTP calls (default 10s)
+	SecretKey             string        // AEAD passphrase for sealing the flow-state cookie
+	// IsRootEmail guards both provisioning paths against a ROOT_EMAIL account. It is
+	// injected and nil-tolerant, so leaving it unset silently removes the guard — no
+	// compile error, no failing unit test. The app wires the case-INSENSITIVE matcher
+	// on purpose: an IdP that returns a differently-cased address must not slip past.
+	IsRootEmail  func(string) bool
+	IsProduction bool
+	// Entitlements answers whether this deployment is licensed for SSO. It is read on
+	// every IsEnabled call rather than snapshotted, so a key pasted into the console
+	// brings the sign-in button back without a restart.
+	//
+	// Like IsRootEmail above it is nil-tolerant, and for the same structural reason:
+	// this is a struct literal, so an omitted field is a nil nobody's compiler notices.
+	// Unlike IsRootEmail, nil here WIDENS — see IsEnabled for why that is the right
+	// direction and internal/app/app_license_wiring_test.go for what stops it from
+	// happening in production.
+	Entitlements domain.EntitlementProvider
+	// Invitations lets a pending workspace invitation provision the account on a first
+	// sign-in, and lets the provisioning policy refuse a provider that is not authoritative
+	// for an invited address (see resolveOrProvisionUser). It must be wired: left nil,
+	// sign-in ignores invitations while JoinInvitation still honours them, so an account a
+	// weak provider created could claim one. internal/app/app_license_wiring_test.go checks it.
+	Invitations PendingInvitationFinder
+	Logger      logger.Logger
+	Tracer      tracing.Tracer
+}
+
+// PendingInvitationFinder is the slice of the workspace repository a first SSO sign-in
+// reads: whether the address has live invitations waiting.
+type PendingInvitationFinder interface {
+	ListPendingInvitationsForEmail(ctx context.Context, email string) ([]*domain.PendingInvitation, error)
 }
 
 // OIDCService mints Notifuse sessions from a verified external OIDC identity. It is
@@ -71,6 +97,8 @@ type OIDCService struct {
 	secretKey     string
 	isRootEmail   func(string) bool
 	isProduction  bool
+	entitlements  domain.EntitlementProvider
+	invitations   PendingInvitationFinder
 	logger        logger.Logger
 	tracer        tracing.Tracer
 
@@ -104,6 +132,8 @@ func NewOIDCService(cfg OIDCServiceConfig) *OIDCService {
 		secretKey:     cfg.SecretKey,
 		isRootEmail:   cfg.IsRootEmail,
 		isProduction:  cfg.IsProduction,
+		entitlements:  cfg.Entitlements,
+		invitations:   cfg.Invitations,
 		logger:        cfg.Logger,
 		tracer:        tracer,
 	}
@@ -111,14 +141,50 @@ func NewOIDCService(cfg OIDCServiceConfig) *OIDCService {
 
 var _ domain.OIDCServiceInterface = (*OIDCService)(nil)
 
-// IsEnabled reports config.Enabled without touching the provider.
-func (s *OIDCService) IsEnabled() bool { return s.cfg.Enabled }
+// IsEnabled reports whether SSO may run on this deployment: switched on AND licensed
+// for. It does not touch the provider.
+//
+// This is the ONE definition of "is SSO on". ensureProvider and ExchangeCode call it
+// rather than restating it, and root_handler.go is wired to it so the OIDC_ENABLED flag
+// in config.js cannot disagree with the endpoint the button leads to. The licence half
+// is deliberately live rather than a boot snapshot: cfg.Enabled is resolved once at
+// startup, but a key pasted into the console takes effect immediately, and an operator
+// who has just paid should not have to restart to see the button return.
+//
+// Refusing here rather than walling the console is the whole shape of this gate. It
+// removes exactly the capability that was not bought and nothing else: magic-code login
+// keeps working for every user — resolveOrProvisionUser refuses an identity with no
+// email address, so an SSO account is always an ordinary users row with a reachable
+// address — sessions already minted stay valid, because the JWT does not record which
+// method issued it, and nothing else about the deployment changes.
+//
+// A nil provider answers "licensed". Every gate in this codebase fails that way: the
+// absence of a working licence subsystem must never be what removes a capability, or a
+// deployment that has paid loses its feature to a bug it cannot see. What keeps that
+// tolerance from quietly becoming the production behaviour is
+// internal/app/app_license_wiring_test.go, which asserts this service holds the App's
+// own licence service — this config is a struct literal, so an omitted field is a nil no
+// compiler and no unit test would otherwise notice.
+func (s *OIDCService) IsEnabled() bool {
+	if !s.cfg.Enabled {
+		return false
+	}
+	if s.entitlements == nil {
+		return true
+	}
+	return s.entitlements.Entitlements().Has(domain.FeatureSSO)
+}
 
 // ensureProvider lazily builds (and self-heals) the provider/verifier/oauth2 config.
 // Success is cached forever; a failed init is retried at most once per
 // oidcInitRetryWindow so a transient issuer outage recovers without a restart.
 func (s *OIDCService) ensureProvider(ctx context.Context) error {
-	if !s.cfg.Enabled {
+	// IsEnabled, not cfg.Enabled: every path that talks to the IdP comes through here,
+	// which makes this the one place the licence check cannot be forgotten. Taken before
+	// initMu — IsEnabled takes the licence service's own read lock and the licence
+	// service never calls back into this one, so the two locks are unordered and stay
+	// that way.
+	if !s.IsEnabled() {
 		return domain.ErrOIDCNotConfigured
 	}
 	s.initMu.Lock()
@@ -146,7 +212,13 @@ func (s *OIDCService) ensureProvider(ctx context.Context) error {
 	if err != nil {
 		s.initErr = fmt.Errorf("oidc provider init (%s): %w", s.cfg.IssuerURL, err)
 		if s.logger != nil {
-			s.logger.WithField("issuer", s.cfg.IssuerURL).WithField("error", err.Error()).
+			// Discovery is an unauthenticated GET, so unlike the token endpoint its
+			// response cannot carry a secret and the text is worth keeping — a wrong
+			// OIDC_ISSUER_URL is the most common misconfiguration and the status is how
+			// you spot it. go-oidc does append the whole response body on a non-200,
+			// though, so bound it: an issuer behind a proxy can answer with a full HTML
+			// page, and that belongs nowhere near a log line.
+			s.logger.WithField("issuer", s.cfg.IssuerURL).WithField("error", truncateForLog(err.Error(), 256)).
 				Error("OIDC provider unreachable; routes will 503 and retry in ~30s (magic-code login unaffected)")
 		}
 		return domain.ErrOIDCNotConfigured
@@ -159,7 +231,11 @@ func (s *OIDCService) ensureProvider(ctx context.Context) error {
 		Endpoint:     provider.Endpoint(),
 		Scopes:       s.cfg.Scopes, // includes "openid"
 	}
-	// Pin asymmetric algs; leave all Skip*/Insecure* false.
+	// Pin asymmetric algs; leave all Skip*/Insecure* false. A symmetric alg would be
+	// forgeable by anyone holding the client secret, and each Skip* switch drops a
+	// check the rest of HandleCallback assumes has already passed. The key set is a
+	// self-refreshing RemoteKeySet rather than a snapshot, so issuer key rotation
+	// takes effect without a restart.
 	s.verifier = provider.Verifier(&gooidc.Config{
 		ClientID:             s.cfg.ClientID,
 		SupportedSigningAlgs: []string{gooidc.RS256, gooidc.ES256},
@@ -201,14 +277,26 @@ func (s *OIDCService) BuildAuthURL(ctx context.Context) (*domain.OIDCAuthRequest
 
 // HandleCallback runs all ID-token checks then the identity state machine, mints a
 // session, stores the AuthResponse under a one-time code, and returns that code.
-func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallbackInput) (string, error) {
+func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallbackInput) (code string, retErr error) {
+	// The callback answers with a redirect whatever happened, so the audit row
+	// cannot read the outcome off the status: a failure is named here, and the
+	// actor is set once a session was minted.
+	audit := domain.AuditFromContext(ctx)
+	audit.SetAuthMethod(domain.AuditAuthSSO)
+	defer func() {
+		if retErr != nil {
+			audit.Fail("sso_error")
+		}
+	}()
 	ctx, span := s.tracer.StartServiceSpan(ctx, "OIDCService", "HandleCallback")
 	defer span.End()
 
 	if err := s.ensureProvider(ctx); err != nil {
 		return "", err
 	}
-	// (0) CSRF: cookie state must equal ?state=.
+	// (0) CSRF: cookie state must equal ?state=. The two emptiness tests are not
+	// redundant with the compare below — ConstantTimeCompare("", "") returns 1, so
+	// dropping them would let a callback carrying no state match a flow with none.
 	if in.State == "" || in.FlowState.State == "" ||
 		subtle.ConstantTimeCompare([]byte(in.State), []byte(in.FlowState.State)) != 1 {
 		s.tracer.AddAttribute(ctx, "error", "state_mismatch")
@@ -230,11 +318,13 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 	netCtx, cancelNet := context.WithTimeout(ctx, s.httpTimeout)
 	defer cancelNet()
 
-	// Exchange code (PKCE verifier from flow-state).
+	// Exchange code (PKCE verifier from flow-state). The error is reduced to metadata
+	// before it goes anywhere — see sanitizeTokenExchangeError.
 	oauth2Token, err := s.oauthCfg.Exchange(netCtx, in.Code, oauth2.VerifierOption(in.FlowState.Verifier))
 	if err != nil {
-		s.tracer.MarkSpanError(ctx, err)
-		return "", fmt.Errorf("oidc code exchange: %w", err)
+		safeErr := sanitizeTokenExchangeError(err)
+		s.tracer.MarkSpanError(ctx, safeErr)
+		return "", safeErr
 	}
 	rawIDToken, ok := oauth2Token.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
@@ -262,7 +352,9 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 		s.tracer.AddAttribute(ctx, "error", "idtoken_iss_mismatch")
 		return "", fmt.Errorf("oidc id_token issuer mismatch")
 	}
-	// Manual nonce equality — go-oidc Verify does NOT check nonce.
+	// Manual nonce equality — go-oidc Verify does NOT check nonce. As with the state
+	// compare above, the empty test carries its own weight: a token with no nonce at
+	// all would otherwise compare equal to an empty flow nonce.
 	if idToken.Nonce == "" ||
 		subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(in.FlowState.Nonce)) != 1 {
 		s.tracer.AddAttribute(ctx, "error", "nonce_mismatch")
@@ -272,9 +364,17 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 		Sub           string        `json:"sub"`
 		Email         string        `json:"email"`
 		EmailVerified *flexibleBool `json:"email_verified"` // nil = claim absent; tolerates string "true"/"false"
-		Name          string        `json:"name"`
-		Azp           string        `json:"azp"`
-		Aud           audience      `json:"aud"` // tolerates string OR []string
+		// Read only to decide whether the provider is authoritative for the address
+		// (emailIsAuthoritative): Google's Workspace domain, Entra ID's optional "email
+		// domain owner verified" claim, and the home provider Entra names for a guest.
+		// Lenient, because they matter only on an invitee's first sign-in: a value of an
+		// unexpected type reads as absent rather than failing every login.
+		HostedDomain        lenientString `json:"hd"`
+		DomainOwnerVerified lenientBool   `json:"xms_edov"`
+		IdentityProvider    lenientString `json:"idp"`
+		Name                string        `json:"name"`
+		Azp                 string        `json:"azp"`
+		Aud                 audience      `json:"aud"` // tolerates string OR []string
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		s.tracer.MarkSpanError(ctx, err)
@@ -293,7 +393,9 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 	s.tracer.AddAttribute(ctx, "oidc.sub", sub)
 	s.tracer.AddAttribute(ctx, "oidc.issuer", issuer)
 
-	user, err := s.resolveOrProvisionUser(ctx, issuer, sub, email, (*bool)(claims.EmailVerified), claims.Name)
+	authoritative := emailIsAuthoritative(issuer, email, (*bool)(claims.EmailVerified),
+		claims.DomainOwnerVerified.ptr(), string(claims.HostedDomain), string(claims.IdentityProvider))
+	user, err := s.resolveOrProvisionUser(ctx, issuer, sub, email, (*bool)(claims.EmailVerified), claims.Name, authoritative)
 	if err != nil {
 		return "", err // typed errors flow to the HTTP layer for redirect mapping
 	}
@@ -301,6 +403,7 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 	if err != nil {
 		return "", err
 	}
+	audit.SetActor(user, nil, false)
 	oneTimeCode, err := randToken(32)
 	if err != nil {
 		return "", fmt.Errorf("oidc one-time code gen: %w", err)
@@ -311,6 +414,40 @@ func (s *OIDCService) HandleCallback(ctx context.Context, in domain.OIDCCallback
 			WithField("issuer", issuer).Info("OIDC login succeeded")
 	}
 	return oneTimeCode, nil
+}
+
+// lenientBool decodes an optional boolean hint that must never fail the claims decode: a
+// value flexibleBool cannot read is treated as absent.
+type lenientBool struct {
+	set, value bool
+}
+
+func (b *lenientBool) UnmarshalJSON(data []byte) error {
+	var v flexibleBool
+	if json.Unmarshal(data, &v) == nil {
+		b.set, b.value = true, bool(v)
+	}
+	return nil
+}
+
+// ptr returns the value, or nil when the claim was absent or unreadable.
+func (b lenientBool) ptr() *bool {
+	if !b.set {
+		return nil
+	}
+	v := b.value
+	return &v
+}
+
+// lenientString decodes an optional string hint; any other JSON type reads as empty.
+type lenientString string
+
+func (s *lenientString) UnmarshalJSON(data []byte) error {
+	var v string
+	if json.Unmarshal(data, &v) == nil {
+		*s = lenientString(v)
+	}
+	return nil
 }
 
 // flexibleBool decodes a JSON boolean claim that some IdPs (or claim-mapping
@@ -341,9 +478,11 @@ func (b *flexibleBool) UnmarshalJSON(data []byte) error {
 	}
 }
 
-// resolveOrProvisionUser implements the identity/linking state machine.
+// resolveOrProvisionUser implements the identity/linking state machine. emailAuthoritative
+// is emailIsAuthoritative's verdict on the same token; it only matters on a first sign-in
+// for an address with pending invitations.
 func (s *OIDCService) resolveOrProvisionUser(
-	ctx context.Context, issuer, sub, email string, emailVerified *bool, name string,
+	ctx context.Context, issuer, sub, email string, emailVerified *bool, name string, emailAuthoritative bool,
 ) (*domain.User, error) {
 
 	// (1) Stable identity lookup by (issuer, sub). Email NOT used for auth here.
@@ -352,6 +491,16 @@ func (s *OIDCService) resolveOrProvisionUser(
 		u, uerr := s.userRepo.GetUserByID(ctx, fi.UserID)
 		if uerr != nil {
 			return nil, fmt.Errorf("oidc linked user load: %w", uerr)
+		}
+		// The bridge below refuses to link an api_key identity in the first place, so
+		// a link to one can only predate that guard. Re-check here rather than let a
+		// stale row keep minting sessions.
+		if u.Type == domain.UserTypeAPIKey {
+			if s.logger != nil {
+				s.logger.WithField("user_id", u.ID).WithField("oidc_sub", sub).WithField("issuer", issuer).
+					Error("OIDC refused: linked identity belongs to an API key")
+			}
+			return nil, domain.ErrOIDCAccountNotProvisioned
 		}
 		return u, nil
 	}
@@ -387,6 +536,19 @@ func (s *OIDCService) resolveOrProvisionUser(
 	// (2) Existing Notifuse user by email (invited-user bridge) — CASE-INSENSITIVE.
 	existing, uerr := s.userRepo.GetUserByEmailInsensitive(ctx, email)
 	if uerr == nil {
+		// API-KEY guard: an api_key is a users row with a real email, so an IdP
+		// asserting that address would otherwise bridge a machine credential onto a
+		// human session. An API key authenticates with its own long-lived token and
+		// has no business holding a session, so the bridge refuses before it links.
+		// The generic not-provisioned error keeps the response from singling the
+		// address out.
+		if existing.Type == domain.UserTypeAPIKey {
+			if s.logger != nil {
+				s.logger.WithField("user_id", existing.ID).WithField("oidc_sub", sub).WithField("issuer", issuer).
+					Error("OIDC refused: email belongs to an API key identity")
+			}
+			return nil, domain.ErrOIDCAccountNotProvisioned
+		}
 		linked, lerr := s.fedRepo.GetByUserAndIssuer(ctx, existing.ID, issuer)
 		if lerr == nil {
 			// Deterministic by UNIQUE(user_id, idp_issuer): at most one row.
@@ -420,7 +582,16 @@ func (s *OIDCService) resolveOrProvisionUser(
 			}
 			return nil, domain.ErrOIDCAccountNotProvisioned
 		}
-		// LINK: bridge invited user to this identity.
+		// LINK: bridge invited user to this identity. This is the one place email
+		// decides anything, and it carries an accepted residual risk: an account that
+		// was invited but never signed in is matched on email alone, so an address
+		// deprovisioned and later reassigned at the same IdP would bridge the new
+		// holder onto the stale invitation. Three things bound it — email_verified is
+		// mandatory before any link, the bridge runs at most once per account (every
+		// later login keys off (issuer, sub) above), and the conflict branch refuses a
+		// second sub outright. Closing it fully means dropping the email bridge and
+		// requiring an explicit link action from an already-authenticated session,
+		// which costs every invited user a second sign-in method to get started.
 		if cerr := s.linkIdentity(ctx, existing.ID, issuer, sub); cerr != nil {
 			return nil, cerr
 		}
@@ -435,28 +606,60 @@ func (s *OIDCService) resolveOrProvisionUser(
 		return nil, fmt.Errorf("oidc user-by-email lookup: %w", uerr)
 	}
 
-	// Provisioning policy.
-	if !s.cfg.AutoCreateUsers {
+	// ROOT_EMAIL guard: NEVER create a user whose email matches a configured ROOT_EMAIL
+	// — it is synthesized owner of ALL workspaces, so auto-minting it would be privilege
+	// escalation. It runs ahead of both provisioning paths below, invitations included:
+	// InviteMember refuses a root address, but compares it case-sensitively, so a
+	// case variant of one could still be pending.
+	if s.isRootEmail != nil && s.isRootEmail(email) {
+		if s.logger != nil {
+			s.logger.WithField("email", email).WithField("oidc_sub", sub).
+				Error("OIDC provisioning refused: email matches ROOT_EMAIL (would be privilege escalation)")
+		}
+		return nil, domain.ErrOIDCAccountNotProvisioned
+	}
+
+	// Provisioning policy. A pending invitation to this address is the owner's explicit
+	// grant for it, so — when the provider is authoritative for the address — it
+	// provisions the account in invited-only mode and outside the domain allowlist, as
+	// the emailed link would. It is not accepted here: the user joins from the console.
+	//
+	// When the provider is not authoritative, no path may create the account, JIT
+	// included: that account could claim the invitation from the console without anyone
+	// having proved the address, which is the nOAuth takeover with an invitation as the
+	// prize. The invitee is left with the link, which proves it.
+	invited, err := s.hasPendingInvitation(ctx, email)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case invited && !emailAuthoritative:
+		if s.logger != nil {
+			s.logger.WithField("email", email).WithField("oidc_sub", sub).WithField("issuer", issuer).
+				Warn("OIDC login rejected: the address has a pending invitation, but the identity provider is not " +
+					"authoritative for it, so the invitation link is required. Authoritative means email_verified=true; " +
+					"from Entra ID, xms_edov=true for a tenant member; from Google, only @gmail.com and Workspace (hd) accounts")
+		}
+		// Outside the allowlist, the same answer an uninvited outsider gets, so the reason
+		// does not tell a prober which addresses have an invitation waiting.
+		if s.cfg.AutoCreateUsers && len(s.cfg.AllowedDomains) > 0 && !domainAllowed(email, s.cfg.AllowedDomains) {
+			return nil, domain.ErrOIDCDomainNotAllowed
+		}
+		return nil, domain.ErrOIDCAccountNotProvisioned
+	case invited:
+		if s.logger != nil {
+			s.logger.WithField("email", email).WithField("oidc_sub", sub).
+				Info("OIDC provisioning a pending invitee")
+		}
+	case !s.cfg.AutoCreateUsers:
 		if s.logger != nil {
 			s.logger.WithField("email", email).WithField("oidc_sub", sub).
 				Warn("OIDC login rejected: no Notifuse account (invited-only)")
 		}
 		return nil, domain.ErrOIDCAccountNotProvisioned
-	}
-	// ROOT_EMAIL guard: NEVER JIT-create a user whose email matches a configured
-	// ROOT_EMAIL — it is synthesized owner of ALL workspaces, so auto-minting it
-	// would be privilege escalation. Force the invite path.
-	if s.isRootEmail != nil && s.isRootEmail(email) {
-		if s.logger != nil {
-			s.logger.WithField("email", email).WithField("oidc_sub", sub).
-				Error("OIDC JIT refused: email matches ROOT_EMAIL (would be privilege escalation); invite path required")
-		}
+	case len(s.cfg.AllowedDomains) == 0: // defense in depth (boot fails otherwise)
 		return nil, domain.ErrOIDCAccountNotProvisioned
-	}
-	if len(s.cfg.AllowedDomains) == 0 { // defense in depth (boot fails otherwise)
-		return nil, domain.ErrOIDCAccountNotProvisioned
-	}
-	if !domainAllowed(email, s.cfg.AllowedDomains) {
+	case !domainAllowed(email, s.cfg.AllowedDomains):
 		if s.logger != nil {
 			s.logger.WithField("email", email).Warn("OIDC JIT rejected: domain not in allowlist")
 		}
@@ -473,6 +676,10 @@ func (s *OIDCService) resolveOrProvisionUser(
 	}
 	if cerr := s.userRepo.CreateUser(ctx, newUser); cerr != nil {
 		var exists *domain.ErrUserExists
+		// Recovering onto the winner's row rather than failing is only safe because
+		// the email was lower-cased upstream and users.email is a case-SENSITIVE
+		// UNIQUE: the row this re-fetch finds is necessarily the one that just lost
+		// the race, not some pre-existing mixed-case account.
 		if errors.As(cerr, &exists) { // race: another login created it
 			if u, gerr := s.userRepo.GetUserByEmailInsensitive(ctx, email); gerr == nil {
 				newUser = u
@@ -488,7 +695,8 @@ func (s *OIDCService) resolveOrProvisionUser(
 	}
 	if s.logger != nil {
 		s.logger.WithField("user_id", newUser.ID).WithField("oidc_sub", sub).
-			Info("OIDC JIT-provisioned new user")
+			WithField("pending_invitee", invited).
+			Info("OIDC provisioned new user")
 	}
 	return newUser, nil
 }
@@ -496,6 +704,12 @@ func (s *OIDCService) resolveOrProvisionUser(
 // linkIdentity inserts (user_id, issuer, sub). A duplicate-key on EITHER unique
 // constraint is REFUSED as an identity conflict unless a re-read proves it is the
 // exact same link landing via a race (idempotent success).
+//
+// The two constraints fail for different reasons and both must refuse: a clash on
+// (idp_issuer, idp_sub) means a DIFFERENT user already holds that subject, and one
+// on (user_id, idp_issuer) means this user already has a different subject at this
+// issuer. Swallowing either as success is what would turn a recycled email into an
+// account takeover, so the refusal is the control, not an edge case.
 func (s *OIDCService) linkIdentity(ctx context.Context, userID, issuer, sub string) error {
 	err := s.fedRepo.Create(ctx, &domain.FederatedIdentity{
 		UserID: userID, IDPIssuer: issuer, IDPSub: sub,
@@ -522,13 +736,18 @@ func (s *OIDCService) linkIdentity(ctx context.Context, userID, issuer, sub stri
 // mintSession creates a session row (no magic code) and an HS256 JWT — identical to
 // the RootSignin minting path.
 func (s *OIDCService) mintSession(ctx context.Context, user *domain.User) (*domain.AuthResponse, error) {
-	expiresAt := time.Now().Add(s.sessionExpiry)
+	now := time.Now()
+	expiresAt := now.Add(s.sessionExpiry)
 	session := &domain.Session{
 		ID:        generateID(),
 		UserID:    user.ID,
 		ExpiresAt: expiresAt,
-		CreatedAt: time.Now(),
-		// MagicCode / MagicCodeExpires left nil — identical to RootSignin.
+		CreatedAt: now,
+		// MagicCode / MagicCodeExpires left nil — identical to RootSignin. The identity
+		// provider owns multi-factor authentication: the session meets the instance's
+		// two-factor requirement without the Notifuse code.
+		AuthMethod:      domain.AuthMethodSSO,
+		AuthenticatedAt: &now,
 	}
 	if err := s.userRepo.CreateSession(ctx, session); err != nil {
 		s.tracer.MarkSpanError(ctx, err)
@@ -546,20 +765,31 @@ func (s *OIDCService) ExchangeCode(ctx context.Context, oneTimeCode string) (*do
 	ctx, span := s.tracer.StartServiceSpan(ctx, "OIDCService", "ExchangeCode")
 	defer span.End()
 
-	if !s.cfg.Enabled {
+	// A one-time code minted while the licence was still current must not be redeemable
+	// after it lapsed. The window is 60 seconds wide (oidcExchangeTTL) and costs one map
+	// lookup to close.
+	if !s.IsEnabled() {
+		domain.AuditFromContext(ctx).Fail("sso_disabled")
 		return nil, domain.ErrOIDCNotConfigured
 	}
 	if oneTimeCode == "" {
+		domain.AuditFromContext(ctx).Fail("sso_empty_code")
 		return nil, fmt.Errorf("oidc exchange: empty code")
 	}
 	v, ok := s.exchangeCache.GetAndDelete(oidcExchangeKeyPrefix + oneTimeCode)
 	if !ok {
 		s.tracer.AddAttribute(ctx, "error", "code_not_found_or_used")
+		domain.AuditFromContext(ctx).Fail("sso_code_invalid")
 		return nil, fmt.Errorf("oidc exchange: invalid or expired code")
 	}
 	authResp, ok := v.(*domain.AuthResponse)
 	if !ok {
 		return nil, fmt.Errorf("oidc exchange: corrupt cache entry")
+	}
+	if audit := domain.AuditFromContext(ctx); audit != nil {
+		user := authResp.User
+		audit.SetActor(&user, nil, false)
+		audit.SetAuthMethod(domain.AuditAuthSSO)
 	}
 	return authResp, nil
 }
@@ -625,6 +855,70 @@ func randToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+// hasPendingInvitation reports whether email has live workspace invitations waiting. With
+// no finder wired there is no invitation path at all.
+func (s *OIDCService) hasPendingInvitation(ctx context.Context, email string) (bool, error) {
+	if s.invitations == nil {
+		return false, nil
+	}
+	invitations, err := s.invitations.ListPendingInvitationsForEmail(ctx, email)
+	if err != nil {
+		return false, fmt.Errorf("oidc pending invitation lookup: %w", err)
+	}
+	return len(invitations) > 0, nil
+}
+
+// googleIssuer is the issuer Google signs its ID tokens with.
+const googleIssuer = "https://accounts.google.com"
+
+// entraIssuerHosts are the hosts Microsoft Entra ID issues tenant tokens from (v2.0, v1.0,
+// and the US government and China clouds).
+var entraIssuerHosts = map[string]bool{
+	"login.microsoftonline.com":        true,
+	"sts.windows.net":                  true,
+	"login.microsoftonline.us":         true,
+	"login.partner.microsoftonline.cn": true,
+}
+
+func isEntraIssuer(issuer string) bool {
+	u, err := url.Parse(issuer)
+	return err == nil && entraIssuerHosts[strings.ToLower(u.Host)]
+}
+
+// emailIsAuthoritative reports whether the identity provider vouches for the address
+// strongly enough for a pending invitation to that address to stand in for an account.
+//
+// That is a higher bar than signing in. OIDC_ALLOW_UNVERIFIED_EMAIL lets an absent
+// email_verified through so that Entra ID and Cloudflare Access can sign in at all, but an
+// invitation names an address, and claiming one on an address nobody verified is how nOAuth
+// took accounts over. So the provider must positively vouch, and only where it can:
+//
+//   - Google sets email_verified on every account, including a consumer account registered
+//     on someone else's domain, where it reflects a check made when the account was created
+//     and not who holds the mailbox now. Google documents itself as authoritative only for
+//     @gmail.com addresses and Workspace accounts (the hd claim).
+//   - Entra ID sends no email_verified; its optional xms_edov claim says the address's domain
+//     owner verified it. It is also true for guests signing in with a Microsoft or Google
+//     consumer account or a one-time passcode — the same weak case as Google's — so it counts
+//     only for members of the tenant, whose idp claim is absent or the issuer itself.
+//   - Any other provider: email_verified must be present and true. xms_edov means nothing
+//     outside Entra.
+//
+// A provider that brokers others (Keycloak, Dex) vouches with its own email_verified, so it
+// answers for the providers behind it.
+func emailIsAuthoritative(issuer, email string, emailVerified, domainOwnerVerified *bool, hostedDomain, identityProvider string) bool {
+	verified := emailVerified != nil && *emailVerified
+	switch {
+	case issuer == googleIssuer:
+		return verified && (strings.HasSuffix(email, "@gmail.com") || hostedDomain != "")
+	case isEntraIssuer(issuer):
+		member := identityProvider == "" || identityProvider == issuer
+		return member && domainOwnerVerified != nil && *domainOwnerVerified
+	default:
+		return verified
+	}
+}
+
 // domainAllowed reports whether email's domain is in the allowlist (case-insensitive).
 func domainAllowed(email string, allowed []string) bool {
 	at := strings.LastIndex(email, "@")
@@ -650,6 +944,65 @@ func hasDistinctSecondAudience(aud audience, clientID string) bool {
 		}
 	}
 	return false
+}
+
+// truncateForLog caps a remote-supplied string at max runes, marking any cut so a
+// reader can tell the difference between a short message and a trimmed one.
+func truncateForLog(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…(truncated)"
+}
+
+// sanitizeTokenExchangeError reduces a token-endpoint failure to metadata that is
+// safe to hand to a log sink.
+//
+// oauth2.RetrieveError.Error() prints the endpoint's raw response body verbatim
+// whenever the response is not a well-formed OAuth error object. Wrapping it with %w
+// would put an IdP payload nobody has inspected into every sink that renders the
+// error chain, so the original is deliberately NOT wrapped: nothing downstream can
+// walk back to the body. What survives is the HTTP status and the RFC 6749 error
+// code, which is what actually tells an operator what went wrong. error_description
+// is dropped on purpose — it is free text by design; read it at the IdP.
+func sanitizeTokenExchangeError(err error) error {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) {
+		// Transport-level failure (dial, TLS, timeout): the text is Go's own and
+		// carries no endpoint payload, so it is kept as-is for diagnosis.
+		return fmt.Errorf("oidc code exchange: %w", err)
+	}
+	status := "no response"
+	if re.Response != nil {
+		status = re.Response.Status
+	}
+	if code := safeOAuthErrorCode(re.ErrorCode); code != "" {
+		return fmt.Errorf("oidc code exchange rejected by token endpoint (%s, error=%s)", status, code)
+	}
+	return fmt.Errorf("oidc code exchange rejected by token endpoint (%s)", status)
+}
+
+// safeOAuthErrorCode passes through an error code that looks like the bare token RFC
+// 6749 defines and rejects anything else. The field is IdP-controlled, and the spec
+// permits nearly every printable character in it, so a code that is not a plain token
+// is treated as unusable rather than copied into a log. Extension codes real
+// providers emit still pass; a JSON fragment or a prose sentence does not.
+func safeOAuthErrorCode(code string) string {
+	if code == "" {
+		return ""
+	}
+	if len(code) > 64 {
+		return "unrecognized"
+	}
+	for _, r := range code {
+		isTokenChar := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.'
+		if !isTokenChar {
+			return "unrecognized"
+		}
+	}
+	return code
 }
 
 // rejectAccessTokenTyp rejects a JWT whose header typ is an access-token type

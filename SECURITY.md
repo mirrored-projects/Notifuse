@@ -69,10 +69,21 @@ are strongly encouraged to track the latest release. See
 
 ## Hardening Notes for Self-Hosted Operators
 
-- Run Notifuse behind a network egress policy where possible. Some features make
-  outbound HTTP requests (for example, broadcast data feeds); outbound requests
-  are SSRF-protected by default and refuse private/loopback/link-local targets.
-  The `BROADCAST_DATA_FEED_ALLOW_PRIVATE_HOSTS` setting (off by default) relaxes
-  this only for trusted internal feeds — leave it disabled unless you need it.
+- Run Notifuse behind a network egress policy where possible. Several features
+  make outbound HTTP requests to addresses a workspace member supplies —
+  broadcast data feeds, outgoing webhooks (subscriptions and automation webhook
+  nodes), and link/favicon previews. All of them are SSRF-protected by default:
+  private, loopback, link-local and reserved targets are refused at dial time,
+  on the first hop and on every redirect. So is the file storage (S3) endpoint
+  an owner configures, which the server calls when any member lists, deletes or
+  uploads files. Three settings relax this, each scoped to one feature and all
+  off by default: `BROADCAST_DATA_FEED_ALLOW_PRIVATE_HOSTS` for data feeds,
+  `WEBHOOK_DELIVERY_ALLOW_PRIVATE_HOSTS` for outgoing webhooks and
+  `FILE_STORAGE_ALLOW_PRIVATE_HOSTS` for a bucket on your own network (MinIO,
+  selfhost_s3). Leave them disabled unless you deliberately target your own
+  internal network. Integration endpoints that only workspace owners configure
+  and only owners trigger (an OpenAI-compatible or Firecrawl base URL, a
+  SparkPost endpoint, an SMTP host) are not restricted, because they often point
+  at internal services such as a local LLM; grant the owner role accordingly.
 - Grant workspace members the least privilege necessary; many privileged actions
   require resource-specific write permissions.

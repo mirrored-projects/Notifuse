@@ -3,12 +3,18 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/Notifuse/notifuse/internal/domain"
 )
+
+// blogPostEntity names a blog post in typed errors.
+const blogPostEntity = "blog_post"
 
 // blogCategoryRepository implements domain.BlogCategoryRepository for PostgreSQL
 type blogCategoryRepository struct {
@@ -418,9 +424,10 @@ func (r *blogPostRepository) CreatePost(ctx context.Context, post *domain.BlogPo
 		return fmt.Errorf("workspace_id not found in context")
 	}
 
-	return r.WithTransaction(ctx, workspaceID, func(tx *sql.Tx) error {
+	err := r.WithTransaction(ctx, workspaceID, func(tx *sql.Tx) error {
 		return r.CreatePostTx(ctx, tx, post)
 	})
+	return r.refineBlogSlugTaken(ctx, workspaceID, err)
 }
 
 // CreatePostTx persists a new blog post within a transaction
@@ -445,6 +452,9 @@ func (r *blogPostRepository) CreatePostTx(ctx context.Context, tx *sql.Tx, post 
 		post.UpdatedAt,
 	)
 	if err != nil {
+		if taken := blogSlugTaken(err, post.Slug); taken != nil {
+			return taken
+		}
 		return fmt.Errorf("failed to create blog post: %w", err)
 	}
 
@@ -481,7 +491,7 @@ func (r *blogPostRepository) GetPost(ctx context.Context, id string) (*domain.Bl
 		&post.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("blog post not found")
+		return nil, &domain.ErrNotFound{Entity: blogPostEntity, ID: id}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get blog post: %w", err)
@@ -510,7 +520,7 @@ func (r *blogPostRepository) GetPostTx(ctx context.Context, tx *sql.Tx, id strin
 		&post.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("blog post not found")
+		return nil, &domain.ErrNotFound{Entity: blogPostEntity, ID: id}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get blog post: %w", err)
@@ -549,7 +559,7 @@ func (r *blogPostRepository) GetPostBySlug(ctx context.Context, slug string) (*d
 		&post.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("blog post not found")
+		return nil, &domain.ErrNotFound{Entity: blogPostEntity, ID: slug}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get blog post: %w", err)
@@ -578,7 +588,7 @@ func (r *blogPostRepository) GetPostBySlugTx(ctx context.Context, tx *sql.Tx, sl
 		&post.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("blog post not found")
+		return nil, &domain.ErrNotFound{Entity: blogPostEntity, ID: slug}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get blog post: %w", err)
@@ -618,7 +628,7 @@ func (r *blogPostRepository) GetPostByCategoryAndSlug(ctx context.Context, categ
 		&post.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("blog post not found")
+		return nil, &domain.ErrNotFound{Entity: blogPostEntity, ID: categorySlug + "/" + postSlug}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get blog post: %w", err)
@@ -634,9 +644,10 @@ func (r *blogPostRepository) UpdatePost(ctx context.Context, post *domain.BlogPo
 		return fmt.Errorf("workspace_id not found in context")
 	}
 
-	return r.WithTransaction(ctx, workspaceID, func(tx *sql.Tx) error {
+	err := r.WithTransaction(ctx, workspaceID, func(tx *sql.Tx) error {
 		return r.UpdatePostTx(ctx, tx, post)
 	})
+	return r.refineBlogSlugTaken(ctx, workspaceID, err)
 }
 
 // UpdatePostTx updates an existing blog post within a transaction
@@ -658,6 +669,9 @@ func (r *blogPostRepository) UpdatePostTx(ctx context.Context, tx *sql.Tx, post 
 		post.ID,
 	)
 	if err != nil {
+		if taken := blogSlugTaken(err, post.Slug); taken != nil {
+			return taken
+		}
 		return fmt.Errorf("failed to update blog post: %w", err)
 	}
 
@@ -667,7 +681,7 @@ func (r *blogPostRepository) UpdatePostTx(ctx context.Context, tx *sql.Tx, post 
 	}
 
 	if rowsAffected == 0 {
-		return fmt.Errorf("blog post not found")
+		return &domain.ErrNotFound{Entity: blogPostEntity, ID: post.ID}
 	}
 
 	return nil
@@ -704,10 +718,68 @@ func (r *blogPostRepository) DeletePostTx(ctx context.Context, tx *sql.Tx, id st
 	}
 
 	if rowsAffected == 0 {
-		return fmt.Errorf("blog post not found")
+		return &domain.ErrNotFound{Entity: blogPostEntity, ID: id}
 	}
 
 	return nil
+}
+
+// CountPosts reads every post that is not deleted in one query grouped by category, so the
+// totals and the per-category counts come from the same snapshot. A search narrows the counts by
+// status (and their total) to the titles containing it, with ListPosts' condition, so a status
+// tab counts the rows it lists; all_total and by_category keep counting every post.
+func (r *blogPostRepository) CountPosts(ctx context.Context, workspaceID string, categoryID string, search string, now time.Time) (*domain.BlogPostCounts, error) {
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	// published_at is a UTC timestamp without time zone: compared with a UTC instant.
+	args := []interface{}{now.UTC()}
+	matching := "COUNT(*)"
+	match := ""
+	if search != "" {
+		args = append(args, "%"+escapeLikePattern(search)+"%")
+		matching = "COUNT(*) FILTER (WHERE settings->>'title' ILIKE $2)"
+		match = "settings->>'title' ILIKE $2 AND "
+	}
+	rows, err := workspaceDB.QueryContext(ctx, `
+		SELECT category_id, COUNT(*), `+matching+`,
+		       COUNT(*) FILTER (WHERE `+match+`published_at IS NOT NULL),
+		       COUNT(*) FILTER (WHERE `+match+`published_at > $1),
+		       COUNT(*) FILTER (WHERE `+match+`published_at IS NULL)
+		FROM blog_posts
+		WHERE deleted_at IS NULL
+		GROUP BY category_id
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count blog posts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	counts := domain.NewBlogPostCounts()
+	for rows.Next() {
+		var category sql.NullString
+		var total, matched, published, scheduled, draft int
+		if err := rows.Scan(&category, &total, &matched, &published, &scheduled, &draft); err != nil {
+			return nil, fmt.Errorf("failed to scan blog post counts: %w", err)
+		}
+		counts.AllTotal += total
+		if category.Valid {
+			counts.ByCategory[category.String] = total
+		}
+		if categoryID == "" || (category.Valid && category.String == categoryID) {
+			counts.Total += matched
+			counts.Published += published
+			counts.Scheduled += scheduled
+			counts.Draft += draft
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating blog post counts: %w", err)
+	}
+
+	return &counts, nil
 }
 
 // ListPosts retrieves blog posts with filtering and pagination
@@ -738,7 +810,28 @@ func (r *blogPostRepository) ListPosts(ctx context.Context, params domain.ListBl
 		whereConditions = append(whereConditions, "published_at IS NULL")
 	case domain.BlogPostStatusPublished:
 		whereConditions = append(whereConditions, "published_at IS NOT NULL")
+	case domain.BlogPostStatusScheduled:
+		// published_at is a UTC timestamp without time zone: compared with a UTC instant.
+		now := params.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		whereConditions = append(whereConditions, fmt.Sprintf("published_at IS NOT NULL AND published_at > $%d", argIndex))
+		args = append(args, now.UTC())
+		argIndex++
 		// BlogPostStatusAll means no filter on published_at
+	}
+
+	if params.PublishedBefore != nil {
+		whereConditions = append(whereConditions, fmt.Sprintf("published_at <= $%d", argIndex))
+		args = append(args, params.PublishedBefore.UTC())
+		argIndex++
+	}
+
+	if params.Search != "" {
+		whereConditions = append(whereConditions, fmt.Sprintf("settings->>'title' ILIKE $%d", argIndex))
+		args = append(args, "%"+escapeLikePattern(params.Search)+"%")
+		argIndex++
 	}
 
 	whereClause := "WHERE " + whereConditions[0]
@@ -746,10 +839,19 @@ func (r *blogPostRepository) ListPosts(ctx context.Context, params domain.ListBl
 		whereClause += " AND " + whereConditions[i]
 	}
 
-	// Determine ORDER BY clause based on status
-	orderByClause := "ORDER BY created_at DESC"
-	if params.Status == domain.BlogPostStatusPublished {
-		orderByClause = "ORDER BY published_at DESC"
+	// Determine ORDER BY clause based on status: each list follows the date a post is known by,
+	// its publication date (to come, for a scheduled one) or, for a draft, its last edit, so a
+	// date column reads in order. The id tiebreaker keeps LIMIT/OFFSET pages disjoint: posts
+	// imported with the same backdated published_at would otherwise come back in an arbitrary
+	// order per query, repeating some posts across pages and skipping others.
+	orderByClause := "ORDER BY COALESCE(published_at, updated_at) DESC, id DESC"
+	switch params.Status {
+	case domain.BlogPostStatusDraft:
+		orderByClause = "ORDER BY updated_at DESC, id DESC"
+	case domain.BlogPostStatusPublished:
+		orderByClause = "ORDER BY published_at DESC, id DESC"
+	case domain.BlogPostStatusScheduled:
+		orderByClause = "ORDER BY published_at ASC, id ASC"
 	}
 
 	// Count total
@@ -844,6 +946,10 @@ func (r *blogPostRepository) ListFeedPosts(ctx context.Context, categorySlug *st
 		categoryFilter = " AND c.slug = $1"
 		args = append(args, *categorySlug)
 	}
+	// published_at is a TIMESTAMP without time zone holding UTC: compare it to
+	// the current UTC time rather than NOW(), which follows the session's zone.
+	args = append(args, time.Now().UTC())
+	nowPlaceholder := fmt.Sprintf("$%d", len(args))
 	args = append(args, limit)
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
@@ -853,11 +959,11 @@ func (r *blogPostRepository) ListFeedPosts(ctx context.Context, categorySlug *st
 		JOIN blog_categories c ON c.id = p.category_id AND c.deleted_at IS NULL
 		WHERE p.deleted_at IS NULL
 		  AND p.published_at IS NOT NULL
-		  AND p.published_at <= NOW()
+		  AND p.published_at <= %s
 		  %s
 		ORDER BY p.published_at DESC
 		LIMIT %s
-	`, categoryFilter, limitPlaceholder)
+	`, nowPlaceholder, categoryFilter, limitPlaceholder)
 
 	rows, err := workspaceDB.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -888,11 +994,92 @@ func (r *blogPostRepository) ListFeedPosts(ctx context.Context, categorySlug *st
 	return posts, nil
 }
 
+// ListSitemapPosts returns, newest first, at most limit live posts with the slug of their
+// category. published_at is a TIMESTAMP without time zone holding UTC, so it is compared to
+// now in UTC rather than to NOW(), whose conversion depends on the session time zone.
+func (r *blogPostRepository) ListSitemapPosts(ctx context.Context, now time.Time, limit int) ([]*domain.BlogSitemapPost, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("invalid sitemap limit: %d", limit)
+	}
+
+	workspaceID, ok := ctx.Value(domain.WorkspaceIDKey).(string)
+	if !ok {
+		return nil, fmt.Errorf("workspace_id not found in context")
+	}
+
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	// The join drops posts without a category or in a deleted one: their address answers 404.
+	query := `
+		SELECT c.slug, p.slug, p.published_at, GREATEST(p.published_at, p.updated_at)
+		FROM blog_posts p
+		JOIN blog_categories c ON c.id = p.category_id AND c.deleted_at IS NULL
+		WHERE p.deleted_at IS NULL
+		  AND p.published_at IS NOT NULL
+		  AND p.published_at <= $1
+		ORDER BY p.published_at DESC, p.id DESC
+		LIMIT $2
+	`
+
+	rows, err := workspaceDB.QueryContext(ctx, query, now.UTC(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list sitemap posts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var posts []*domain.BlogSitemapPost
+	for rows.Next() {
+		var post domain.BlogSitemapPost
+		if err := rows.Scan(&post.CategorySlug, &post.PostSlug, &post.PublishedAt, &post.LastModified); err != nil {
+			return nil, fmt.Errorf("failed to scan sitemap post: %w", err)
+		}
+		posts = append(posts, &post)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating sitemap posts: %w", err)
+	}
+	return posts, nil
+}
+
+// NextScheduledPublishAt returns the earliest publication after now of a post that is not
+// deleted, or nil when none is scheduled. published_at holds UTC, as in ListSitemapPosts.
+func (r *blogPostRepository) NextScheduledPublishAt(ctx context.Context, now time.Time) (*time.Time, error) {
+	workspaceID, ok := ctx.Value(domain.WorkspaceIDKey).(string)
+	if !ok {
+		return nil, fmt.Errorf("workspace_id not found in context")
+	}
+
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	var next sql.NullTime
+	err = workspaceDB.QueryRowContext(ctx, `
+		SELECT MIN(published_at)
+		FROM blog_posts
+		WHERE deleted_at IS NULL
+		  AND published_at > $1
+	`, now.UTC()).Scan(&next)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the next scheduled publication: %w", err)
+	}
+	if !next.Valid {
+		return nil, nil
+	}
+	at := next.Time.UTC()
+	return &at, nil
+}
+
 // GetFeedFingerprint returns (maxUpdatedAt, idsHash) over the same slice of
 // posts ListFeedPosts would return.
 //
-// maxUpdatedAt = MAX(GREATEST(p.updated_at, c.updated_at)) so a category
-// rename invalidates the ETag even if no post was touched. idsHash = MD5 of
+// maxUpdatedAt = MAX(GREATEST(p.published_at, p.updated_at, c.updated_at)) so a category
+// rename invalidates the ETag even if no post was touched, and a scheduled post going live
+// (its updated_at older than its published_at) moves Last-Modified. idsHash = MD5 of
 // the comma-joined, sorted post IDs so a same-second delete-and-publish that
 // leaves the timestamp unchanged still invalidates.
 func (r *blogPostRepository) GetFeedFingerprint(ctx context.Context, categorySlug *string, limit int) (time.Time, string, error) {
@@ -912,6 +1099,10 @@ func (r *blogPostRepository) GetFeedFingerprint(ctx context.Context, categorySlu
 		categoryFilter = " AND c.slug = $1"
 		args = append(args, *categorySlug)
 	}
+	// published_at is a TIMESTAMP without time zone holding UTC: compare it to
+	// the current UTC time rather than NOW(), which follows the session's zone.
+	args = append(args, time.Now().UTC())
+	nowPlaceholder := fmt.Sprintf("$%d", len(args))
 	args = append(args, limit)
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
@@ -923,12 +1114,12 @@ func (r *blogPostRepository) GetFeedFingerprint(ctx context.Context, categorySlu
 	// emitting 1970-01-01 which some CDNs treat as uncacheable.
 	query := fmt.Sprintf(`
 		WITH top_posts AS (
-			SELECT p.id, p.updated_at AS post_updated, c.updated_at AS cat_updated
+			SELECT p.id, GREATEST(p.published_at, p.updated_at) AS post_updated, c.updated_at AS cat_updated
 			FROM blog_posts p
 			JOIN blog_categories c ON c.id = p.category_id AND c.deleted_at IS NULL
 			WHERE p.deleted_at IS NULL
 			  AND p.published_at IS NOT NULL
-			  AND p.published_at <= NOW()
+			  AND p.published_at <= %s
 			  %s
 			ORDER BY p.published_at DESC
 			LIMIT %s
@@ -937,7 +1128,7 @@ func (r *blogPostRepository) GetFeedFingerprint(ctx context.Context, categorySlu
 			MAX(GREATEST(post_updated, cat_updated)) AS max_updated_at,
 			COALESCE(MD5(STRING_AGG(id::text, ',' ORDER BY id)), '') AS ids_hash
 		FROM top_posts
-	`, categoryFilter, limitPlaceholder)
+	`, nowPlaceholder, categoryFilter, limitPlaceholder)
 
 	var maxUpdatedAt sql.NullTime
 	var idsHash string
@@ -989,7 +1180,7 @@ func (r *blogPostRepository) PublishPostTx(ctx context.Context, tx *sql.Tx, id s
 	}
 
 	if rowsAffected == 0 {
-		return fmt.Errorf("blog post not found or already published")
+		return blogPostStateError(ctx, tx, id, "publish")
 	}
 
 	return nil
@@ -1027,10 +1218,62 @@ func (r *blogPostRepository) UnpublishPostTx(ctx context.Context, tx *sql.Tx, id
 	}
 
 	if rowsAffected == 0 {
-		return fmt.Errorf("blog post not found or not published")
+		return blogPostStateError(ctx, tx, id, "unpublish")
 	}
 
 	return nil
+}
+
+// blogPostStateError says why a publish or an unpublish changed no row: the post is not there
+// (or was deleted), or its state refuses the action. It reads the post in the same transaction,
+// after the conditional write that matched nothing.
+func blogPostStateError(ctx context.Context, tx *sql.Tx, id, action string) error {
+	var publishedAt sql.NullTime
+	err := tx.QueryRowContext(ctx, `SELECT published_at FROM blog_posts WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&publishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &domain.ErrNotFound{Entity: blogPostEntity, ID: id}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read blog post after %s matched no row: %w", action, err)
+	}
+	status := domain.BlogPostStatusDraft
+	if publishedAt.Valid {
+		status = domain.BlogPostStatusPublished
+		if publishedAt.Time.After(time.Now().UTC()) {
+			status = domain.BlogPostStatusScheduled
+		}
+	}
+	return domain.NewInvalidStateError(blogPostEntity, id, action, string(status))
+}
+
+// blogSlugTaken turns a unique violation of a post write into an AlreadyExistsError for its
+// slug, the only unique column besides the generated ID. Deleted is left for
+// refineBlogSlugTaken, which can read outside the failed transaction.
+func blogSlugTaken(err error, slug string) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+		return domain.NewAlreadyExistsError(blogPostEntity, slug, false)
+	}
+	return nil
+}
+
+// refineBlogSlugTaken sets Deleted on a taken slug once its transaction has rolled back: the
+// slug column is unique across deleted posts too, so a deleted post keeps its slug for good. A
+// lookup error leaves Deleted false: the caller still learns the slug is taken.
+func (r *blogPostRepository) refineBlogSlugTaken(ctx context.Context, workspaceID string, err error) error {
+	var exists *domain.AlreadyExistsError
+	if !errors.As(err, &exists) || exists.Entity != blogPostEntity {
+		return err
+	}
+	db, connErr := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if connErr != nil {
+		return err
+	}
+	var live bool
+	if db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM blog_posts WHERE slug = $1 AND deleted_at IS NULL)`, exists.ID).Scan(&live) == nil {
+		exists.Deleted = !live
+	}
+	return err
 }
 
 // DeletePostsByCategoryIDTx soft deletes all posts belonging to a category within a transaction

@@ -1,21 +1,68 @@
-import { useState, useEffect } from 'react'
-import { useParams, useNavigate } from '@tanstack/react-router'
-import { Layout } from 'antd'
+import { useState, useEffect, useRef } from 'react'
+import { useParams, useNavigate, useSearch } from '@tanstack/react-router'
 import { useLingui } from '@lingui/react/macro'
 import { workspaceService } from '../services/api/workspace'
 import { Workspace, WorkspaceMember } from '../services/api/types'
 import { WorkspaceMembers } from '../components/settings/WorkspaceMembers'
 import { GeneralSettings } from '../components/settings/GeneralSettings'
 import { SMTPBridgeSettings } from '../components/settings/SMTPBridgeSettings'
-import { Integrations } from '../components/settings/Integrations'
+import { AppsSettings } from '../components/settings/AppsSettings'
+import { AIAssistantSettings } from '../components/settings/AIAssistantSettings'
+import { SignupProtectionSettings } from '../components/settings/SignupProtectionSettings'
+import { MCPSettings } from '../components/settings/MCPSettings'
 import { CustomFieldsConfiguration } from '../components/settings/CustomFieldsConfiguration'
 import { BlogSettings } from '../components/settings/BlogSettings'
+import { WebAnalyticsSettings } from '../components/settings/WebAnalyticsSettings'
 import { WebhooksSettings } from '../components/settings/WebhooksSettings'
+import { EmailSendingSettings } from '../components/settings/EmailSendingSettings'
 import { useAuth } from '../contexts/AuthContext'
+import { isRootUser } from '../services/api/auth'
+import { AuditLogsSettings } from '../components/settings/audit_logs/AuditLogsSettings'
+import { DataRetentionSettings } from '../components/settings/data_retention/DataRetentionSettings'
+import { LicenseSettings } from '../components/settings/LicenseSettings'
 import { DeleteWorkspaceSection } from '../components/settings/DeleteWorkspace'
-import { SettingsSidebar, SettingsSection } from '../components/settings/SettingsSidebar'
+import { Skeleton } from 'antd'
+import { Panel, RailLayout } from '../components/layout'
+import {
+  SettingsSidebar,
+  SETTINGS_SECTIONS,
+  DEFAULT_SETTINGS_SECTION,
+  LEGACY_SETTINGS_SECTIONS,
+  SettingsSection
+} from '../components/settings/SettingsSidebar'
 
-const { Sider, Content } = Layout
+/** A panel-shaped placeholder, while what decides the section's view is not known yet. */
+function SettingsSkeleton() {
+  return (
+    <div data-testid="settings-skeleton" className="flex flex-col gap-3">
+      <Panel>
+        <Skeleton active paragraph={{ rows: 4 }} />
+      </Panel>
+      <Panel>
+        <Skeleton active paragraph={{ rows: 3 }} />
+      </Panel>
+    </div>
+  )
+}
+
+// Sections whose view depends on who the member is: their read-only view must not show before
+// the members answer and then switch to the form.
+const DEPENDS_ON_ROLE: ReadonlySet<SettingsSection> = new Set<SettingsSection>([
+  'general',
+  'email-sending',
+  'apps',
+  'custom-fields',
+  'webhooks',
+  'blog',
+  'web-analytics',
+  'ai-assistant',
+  'mcp',
+  'signup-protection',
+  'audit-logs',
+  'data-retention',
+  'danger-zone'
+])
+
 
 export function WorkspaceSettingsPage() {
   const { t } = useLingui()
@@ -24,41 +71,53 @@ export function WorkspaceSettingsPage() {
   })
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
   const [members, setMembers] = useState<WorkspaceMember[]>([])
-  const [loadingMembers, setLoadingMembers] = useState(false)
+  // The workspace whose members have answered once. A refetch (a General save refreshes the
+  // workspaces, which refetches the members) keeps the sections mounted: only another workspace
+  // brings the skeletons back.
+  const [membersLoadedFor, setMembersLoadedFor] = useState<string | null>(null)
+  const membersLoaded = membersLoadedFor === workspaceId
+  const currentWorkspaceId = useRef(workspaceId)
+  currentWorkspaceId.current = workspaceId
+  const [membersError, setMembersError] = useState(false)
   const [isOwner, setIsOwner] = useState(false)
+  const [canManageWebhooks, setCanManageWebhooks] = useState(false)
   const [canManageCustomFields, setCanManageCustomFields] = useState(false)
   const [canManageBlog, setCanManageBlog] = useState(false)
+  const [canManageWebAnalytics, setCanManageWebAnalytics] = useState(false)
   const { refreshWorkspaces, user, workspaces } = useAuth()
   const navigate = useNavigate()
+  const search = useSearch({ from: '/console/workspace/$workspaceId/settings/$section' })
 
-  // Valid settings sections
-  const validSections: SettingsSection[] = [
-    'team',
-    'integrations',
-    'webhooks',
-    'custom-fields',
-    'smtp-bridge',
-    'general',
-    'blog',
-    'danger-zone'
-  ]
+  // The panel of a webhook lives in the URL; opening and closing it replaces the entry.
+  const openWebhook = (id?: string) =>
+    navigate({
+      to: '/console/workspace/$workspaceId/settings/$section',
+      params: { workspaceId, section: 'webhooks' },
+      search: id ? { webhook: id } : {},
+      replace: true
+    })
 
-  // Get active section from URL or default to 'team'
-  const activeSection: SettingsSection = validSections.includes(section as SettingsSection)
+  // A section that moved (an old bookmark, the docs of an earlier version) leads to its new place.
+  const moved =
+    !SETTINGS_SECTIONS.includes(section as SettingsSection) && Object.prototype.hasOwnProperty.call(LEGACY_SETTINGS_SECTIONS, section)
+      ? LEGACY_SETTINGS_SECTIONS[section]
+      : undefined
+
+  // The section of the URL, General when it names none. A moved section shows its new place at once,
+  // rather than General until the redirect lands.
+  const activeSection: SettingsSection = SETTINGS_SECTIONS.includes(section as SettingsSection)
     ? (section as SettingsSection)
-    : 'team'
+    : (moved?.section ?? DEFAULT_SETTINGS_SECTION)
 
   useEffect(() => {
-    // Redirect to team section if invalid section is provided
-    if (!validSections.includes(section as SettingsSection)) {
-      navigate({
-        to: '/console/workspace/$workspaceId/settings/$section',
-        params: { workspaceId, section: 'team' },
-        replace: true
-      })
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- validSections is static
-  }, [section, workspaceId, navigate])
+    if (SETTINGS_SECTIONS.includes(section as SettingsSection)) return
+    navigate({
+      to: '/console/workspace/$workspaceId/settings/$section',
+      params: { workspaceId, section: moved?.section ?? DEFAULT_SETTINGS_SECTION },
+      hash: moved?.hash,
+      replace: true
+    })
+  }, [section, moved, workspaceId, navigate])
 
   useEffect(() => {
     // Find the workspace from the auth context
@@ -70,10 +129,13 @@ export function WorkspaceSettingsPage() {
   }, [workspaceId, workspaces])
 
   const fetchMembers = async () => {
-    setLoadingMembers(true)
+    const requested = workspaceId
     try {
-      const response = await workspaceService.getMembers(workspaceId)
+      const response = await workspaceService.getMembers(requested)
+      // An answer for a workspace the page has left would apply its rights here.
+      if (currentWorkspaceId.current !== requested) return
       setMembers(response.members)
+      setMembersError(false)
 
       // Check if current user is an owner
       if (user) {
@@ -91,11 +153,29 @@ export function WorkspaceSettingsPage() {
           currentUserMember?.role === 'owner' ||
             currentUserMember?.permissions?.blog?.write === true
         )
+        // Web analytics settings can be managed by owners or members with
+        // web_analytics:write permission (mirrors the backend
+        // HasPermission(web_analytics, write) check).
+        setCanManageWebAnalytics(
+          currentUserMember?.role === 'owner' ||
+            currentUserMember?.permissions?.web_analytics?.write === true
+        )
+        // Webhook subscriptions can be managed by owners or members with
+        // webhook_subscriptions:write (the server's check on every write endpoint).
+        setCanManageWebhooks(
+          currentUserMember?.role === 'owner' ||
+            currentUserMember?.permissions?.webhook_subscriptions?.write === true
+        )
       }
     } catch (error) {
+      if (currentWorkspaceId.current !== requested) return
+      // The other sections still show, with the rights of a member who may not write.
+      setMembersError(true)
       console.error(t`Failed to fetch workspace members`, error)
     } finally {
-      setLoadingMembers(false)
+      if (currentWorkspaceId.current === requested) {
+        setMembersLoadedFor(requested)
+      }
     }
   }
 
@@ -118,28 +198,49 @@ export function WorkspaceSettingsPage() {
   }
 
   const renderSection = () => {
+    if (activeSection !== 'licence' && activeSection !== 'smtp-bridge' && !workspace) return <SettingsSkeleton />
+    if (!membersLoaded && DEPENDS_ON_ROLE.has(activeSection)) return <SettingsSkeleton />
     switch (activeSection) {
       case 'team':
         return (
           <WorkspaceMembers
             workspaceId={workspaceId}
             members={members}
-            loading={loadingMembers}
+            loading={!membersLoaded}
+            error={membersError}
             onMembersChange={fetchMembers}
             isOwner={isOwner}
+            currentUserId={user?.id}
           />
         )
-      case 'integrations':
+      case 'email-sending':
+        return workspace ? (
+          <EmailSendingSettings workspace={workspace} onWorkspaceUpdate={handleWorkspaceUpdate} isOwner={isOwner} />
+        ) : null
+      case 'apps':
+        return workspace ? (
+          <AppsSettings workspace={workspace} loading={false} onSave={handleWorkspaceUpdate} isOwner={isOwner} />
+        ) : null
+      case 'ai-assistant':
+        return <AIAssistantSettings workspace={workspace} onSave={handleWorkspaceUpdate} isOwner={isOwner} />
+      case 'mcp':
         return (
-          <Integrations
+          <MCPSettings
             workspace={workspace}
-            loading={false}
-            onSave={handleWorkspaceUpdate}
+            members={members}
             isOwner={isOwner}
+            onWorkspaceUpdate={handleWorkspaceUpdate}
           />
         )
       case 'webhooks':
-        return workspace ? <WebhooksSettings workspaceId={workspace.id} /> : null
+        return workspace ? (
+          <WebhooksSettings
+            workspaceId={workspace.id}
+            canManage={canManageWebhooks}
+            openWebhookId={search.webhook}
+            onOpenWebhook={openWebhook}
+          />
+        ) : null
       case 'custom-fields':
         return (
           <CustomFieldsConfiguration
@@ -166,6 +267,30 @@ export function WorkspaceSettingsPage() {
             canManage={canManageBlog}
           />
         )
+      case 'web-analytics':
+        return (
+          <WebAnalyticsSettings
+            workspace={workspace}
+            onWorkspaceUpdate={handleWorkspaceUpdate}
+            canManage={canManageWebAnalytics}
+          />
+        )
+      case 'signup-protection':
+        // An owner's decision: a wrong key refuses every public sign-up.
+        return workspace && isOwner ? (
+          <SignupProtectionSettings workspace={workspace} onSave={handleWorkspaceUpdate} />
+        ) : null
+      case 'audit-logs':
+        return workspace && isOwner ? (
+          <AuditLogsSettings workspace={workspace} isOwner={isOwner} onWorkspaceUpdate={handleWorkspaceUpdate} />
+        ) : null
+      case 'data-retention':
+        // An owner's decision, like the audit log retention: the section is theirs.
+        return workspace && isOwner ? <DataRetentionSettings workspaceId={workspace.id} isOwner={isOwner} /> : null
+      case 'licence':
+        // LicenseSettings renders its own non-root notice rather than nothing: a member who
+        // followed the banner here needs to be told who can act, not shown a blank panel.
+        return <LicenseSettings />
       case 'danger-zone':
         return workspace && isOwner ? (
           <DeleteWorkspaceSection workspace={workspace} onDeleteSuccess={handleWorkspaceDelete} />
@@ -176,25 +301,18 @@ export function WorkspaceSettingsPage() {
   }
 
   return (
-    <Layout style={{ minHeight: 'calc(100vh - 48px)' }}>
-      <Sider
-        width={250}
-        style={{
-          borderRight: '1px solid #f0f0f0',
-          overflow: 'auto'
-        }}
-      >
+    <RailLayout
+      title={t`Settings`}
+      rail={
         <SettingsSidebar
           activeSection={activeSection}
           onSectionChange={handleSectionChange}
           isOwner={isOwner}
+          isRoot={isRootUser(user?.email)}
         />
-      </Sider>
-      <Layout>
-        <Content>
-          <div style={{ maxWidth: '700px', padding: '24px' }}>{renderSection()}</div>
-        </Content>
-      </Layout>
-    </Layout>
+      }
+    >
+      <div className="flex max-w-[900px] flex-col gap-3">{renderSection()}</div>
+    </RailLayout>
   )
 }

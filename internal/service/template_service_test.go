@@ -2,8 +2,10 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -13,11 +15,38 @@ import (
 	"github.com/Notifuse/notifuse/pkg/logger"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks" // Corrected import path
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
+	"github.com/Notifuse/notifuse/pkg/trackingtoken"
 	"github.com/golang/mock/gomock" // Added gomock import
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	// Keep testify/assert
 )
+
+// licensedForTranslations is what the tests that predate G5 are handed.
+//
+// A licensed provider rather than nil, for the reason entitlements_wiring_test.go states for
+// its own equivalent: nil is the fail-open branch, so twenty tests constructed with nil would
+// all quietly exercise the inert path and a gate added next year would be invisible to every
+// one of them. Enterprise, because that is what these tests used to run under — before the
+// gates existed every capability was ungated, and a provider granting everything is the only
+// substitution that leaves their expectations unchanged.
+func licensedForTranslations(ctrl *gomock.Controller) domain.EntitlementProvider {
+	provider := domainmocks.NewMockEntitlementProvider(ctrl)
+	provider.EXPECT().Entitlements().Return(domain.Entitlements{
+		Tier:          "enterprise",
+		MaxWorkspaces: domain.UnlimitedWorkspaces,
+		Features: []domain.Feature{
+			domain.FeatureRBAC,
+			domain.FeatureSESTenant,
+			domain.FeatureSSO,
+			domain.FeatureAuditLogs,
+			domain.FeatureTemplateI18n,
+		},
+		State:     domain.LicenseStateActive,
+		ExpiresAt: time.Now().UTC().Add(24 * time.Hour),
+	}).AnyTimes()
+	return provider
+}
 
 // Updated setup function to use gomock controller
 func setupTemplateServiceTest(ctrl *gomock.Controller) (*service.TemplateService, *domainmocks.MockTemplateRepository, *domainmocks.MockWorkspaceRepository, *domainmocks.MockAuthService, *pkgmocks.MockLogger) {
@@ -26,7 +55,7 @@ func setupTemplateServiceTest(ctrl *gomock.Controller) (*service.TemplateService
 	mockAuthService := domainmocks.NewMockAuthService(ctrl)
 	mockLogger := pkgmocks.NewMockLogger(ctrl)
 
-	templateService := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	templateService := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 	return templateService, mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger
 }
 
@@ -899,6 +928,35 @@ func TestTemplateService_UpdateTemplate(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to update template")
 		assert.ErrorIs(t, err, repoErr)
 	})
+
+	// GetTemplateByID returns soft-deleted templates too. Saving a version on top of one
+	// would write it with deleted_at NULL and bring the template back into every list.
+	t.Run("Deleted template is not found and never written", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		templateService, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+		templateToUpdate := *updatedTemplateData // Use a copy
+
+		deletedAt := time.Now().Add(-10 * time.Minute).UTC()
+		deletedTemplate := *existingTemplate
+		deletedTemplate.DeletedAt = &deletedAt
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, &domain.UserWorkspace{
+			UserID:      userID,
+			WorkspaceID: workspaceID,
+			Role:        "member",
+			Permissions: domain.UserPermissions{
+				domain.PermissionResourceTemplates: {Read: true, Write: true},
+			},
+		}, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(&deletedTemplate, nil)
+		// No UpdateTemplate expectation: gomock fails the test if the service writes.
+
+		err := templateService.UpdateTemplate(ctx, workspaceID, &templateToUpdate)
+
+		var notFound *domain.ErrTemplateNotFound
+		require.ErrorAs(t, err, &notFound)
+	})
 }
 
 func TestTemplateService_DeleteTemplate(t *testing.T) {
@@ -987,6 +1045,9 @@ func TestTemplateService_DeleteTemplate(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "cannot delete integration-managed template")
 		assert.Contains(t, err.Error(), integrationID)
+		// A ValidationError, so the API answers 400 with the reason rather than 500.
+		var validationErr domain.ValidationError
+		assert.True(t, errors.As(err, &validationErr), "want a ValidationError, got %T", err)
 	})
 
 	t.Run("Get Template Not Found Before Delete", func(t *testing.T) {
@@ -1133,7 +1194,7 @@ func TestCompileTemplate_Success(t *testing.T) {
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
 
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1194,7 +1255,7 @@ func TestCompileTemplate_TreeToMjmlError(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1250,7 +1311,7 @@ func TestCompileTemplate_AuthError(t *testing.T) {
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
 
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1284,7 +1345,7 @@ func TestCompileTemplate_SystemCallBypassesAuth(t *testing.T) {
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
 
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	// Create a system context that should bypass authentication
 	ctx := context.WithValue(context.Background(), domain.SystemCallKey, true)
@@ -1322,7 +1383,7 @@ func TestCompileTemplate_InvalidTreeData(t *testing.T) {
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
 
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1356,10 +1417,12 @@ func TestCompileTemplate_InvalidTreeData(t *testing.T) {
 	// --- Assert ---
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	// gomjml succeeds with minimal/empty MJML structures and produces valid HTML
-	assert.True(t, resp.Success, "gomjml should succeed with empty MJML block")
-	require.NotNil(t, resp.HTML, "Response HTML should not be nil")
-	assert.NotEmpty(t, *resp.HTML, "HTML output should not be empty")
+	// An mjml block without mj-body is refused, as MJML refuses it, instead of
+	// rendering an empty email (gomjml v0.14.1 rendered one).
+	assert.False(t, resp.Success, "an MJML document without mj-body must not compile")
+	assert.Nil(t, resp.HTML, "no HTML for a document that does not compile")
+	require.NotNil(t, resp.Error)
+	assert.Contains(t, resp.Error.Message, "mj-body")
 }
 
 func TestTemplateService_CreateTemplate_CodeMode(t *testing.T) {
@@ -1508,8 +1571,11 @@ func TestTemplateService_UpdateTemplate_CodeMode(t *testing.T) {
 		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(existingVisualTemplate, nil)
 
 		err := templateService.UpdateTemplate(ctx, workspaceID, templateToUpdate)
-		assert.Error(t, err)
+		var modeErr *domain.ErrEditorModeChange
+		require.ErrorAs(t, err, &modeErr)
 		assert.Contains(t, err.Error(), "cannot change editor mode")
+		// The API caller is told how to get the other mode, not just that it is refused.
+		assert.Contains(t, err.Error(), "create a new template in 'code' mode")
 	})
 
 	t.Run("Fails - switch from code to visual", func(t *testing.T) {
@@ -1549,6 +1615,7 @@ func TestTemplateService_UpdateTemplate_CodeMode(t *testing.T) {
 		err := templateService.UpdateTemplate(ctx, workspaceID, templateToUpdate)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "cannot change editor mode")
+		assert.Contains(t, err.Error(), "create a new template in 'visual' mode")
 	})
 }
 
@@ -1561,7 +1628,7 @@ func TestCompileTemplate_WithMjmlSource(t *testing.T) {
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
 
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws-123"
@@ -1596,6 +1663,63 @@ func TestCompileTemplate_WithMjmlSource(t *testing.T) {
 	assert.Contains(t, *resp.HTML, "Hello World")
 }
 
+// TestCompileTemplate_TrackedLinksUseAuthorisedWorkspace pins that a compile request
+// whose tracking settings name another workspace still mints its tracked links for the
+// workspace the caller was authorised for: the settings come from the request body, so
+// a caller could otherwise record clicks against a workspace they cannot access.
+func TestCompileTemplate_TrackedLinksUseAuthorisedWorkspace(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockAuthService := domainmocks.NewMockAuthService(ctrl)
+	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
+	mockLogger := &MockLogger{}
+	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
+
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
+
+	ctx := context.Background()
+	workspaceID := "ws_123"
+	userID := "user_abc"
+	endpoint := "https://track.example.com"
+
+	mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), workspaceID).Return(ctx, &domain.User{ID: userID}, &domain.UserWorkspace{
+		UserID:      userID,
+		WorkspaceID: workspaceID,
+		Role:        "member",
+		Permissions: domain.UserPermissions{
+			domain.PermissionResourceTemplates: {Read: true, Write: true},
+		},
+	}, nil)
+	mockWorkspaceRepo.EXPECT().GetByID(gomock.Any(), workspaceID).Return(&domain.Workspace{
+		ID:       workspaceID,
+		Settings: domain.WorkspaceSettings{WebsiteURL: "https://example.com"},
+	}, nil).AnyTimes()
+
+	resp, err := svc.CompileTemplate(ctx, domain.CompileTemplateRequest{
+		WorkspaceID:      workspaceID,
+		MessageID:        "msg-1",
+		VisualEditorTree: createValidTestTree(createTestTextBlock("txt1", `Visit <a href="https://example.com/promo">our shop</a>`)),
+		TrackingSettings: notifuse_mjml.TrackingSettings{
+			EnableTracking: true,
+			Endpoint:       endpoint,
+			WorkspaceID:    "other-ws",
+			MessageID:      "msg-1",
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.True(t, resp.Success)
+	require.NotNil(t, resp.HTML)
+
+	m := regexp.MustCompile(regexp.QuoteMeta(endpoint) + `/r/([A-Za-z0-9_-]+)`).FindStringSubmatch(*resp.HTML)
+	require.NotNil(t, m, "expected a /r/{token} tracking link, got: %s", *resp.HTML)
+	tok, err := trackingtoken.Parse(m[1], trackingtoken.PurposeClick)
+	require.NoError(t, err)
+	assert.Equal(t, workspaceID, tok.WorkspaceID, "the tracked link must record against the authorised workspace")
+	assert.Equal(t, "https://example.com/promo", tok.URL)
+}
+
 // TestCompileTemplate_InjectsWorkspaceData verifies the preview exposes
 // workspace.base_url / workspace.website_url (resolving the custom endpoint and
 // trimming trailing slashes), renders them via Liquid, and echoes the effective
@@ -1608,7 +1732,7 @@ func TestCompileTemplate_InjectsWorkspaceData(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1664,7 +1788,7 @@ func TestCompileTemplate_WorkspaceBaseURLFallsBackToAPIEndpoint(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1714,7 +1838,7 @@ func TestCompileTemplate_PreservesProvidedWorkspaceData(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1766,7 +1890,7 @@ func TestCompileTemplate_FillsMissingWorkspaceKeys(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1821,7 +1945,7 @@ func TestCompileTemplate_WorkspaceLoadFailureUsesFallback(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1865,7 +1989,7 @@ func TestCompileTemplate_FillsMissingWorkspaceKeys_MapOfAny(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -1919,7 +2043,7 @@ func TestCompileTemplate_InjectsOverNonMapWorkspace(t *testing.T) {
 	mockRepo := domainmocks.NewMockTemplateRepository(ctrl)
 	mockLogger := &MockLogger{}
 	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
-	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com")
+	svc := service.NewTemplateService(mockRepo, mockWorkspaceRepo, mockAuthService, mockLogger, "https://api.example.com", licensedForTranslations(ctrl))
 
 	ctx := context.Background()
 	workspaceID := "ws_123"
@@ -2351,4 +2475,422 @@ func TestTemplateService_UpdateEmailMetadataBlocks_Translations(t *testing.T) {
 		err := svc.CreateTemplate(ctx, workspaceID, tmpl)
 		require.NoError(t, err)
 	})
+}
+
+// TestTemplateService_UpdateTemplate_AbsentFields covers the two fields an ordinary
+// templates.update cannot express. integration_id has no place in UpdateTemplateRequest at all —
+// a struct literal here cannot even name it — and translations are absent from the published
+// schema, so both reach the service as the zero value on a perfectly normal save. Writing that
+// zero through is destructive, and for integration_id it is unrecoverable: no endpoint puts it
+// back, and losing it disarms the delete guard and orphans the template on integration teardown.
+func TestTemplateService_UpdateTemplate_AbsentFields(t *testing.T) {
+	ctx := context.Background()
+	const workspaceID = "ws-123"
+	const userID = "user-456"
+	const templateID = "tmpl-abc"
+	storedCreatedAt := time.Now().Add(-time.Hour).UTC()
+
+	writePerms := &domain.UserWorkspace{
+		UserID:      userID,
+		WorkspaceID: workspaceID,
+		Role:        "member",
+		Permissions: domain.UserPermissions{
+			domain.PermissionResourceTemplates: {Read: true, Write: true},
+		},
+	}
+
+	// Builds an mjml tree whose head carries an mj-title, so a restamp of the template name is
+	// observable in the rendered MJML.
+	treeWithTitle := func(title string) notifuse_mjml.EmailBlock {
+		titleBase := notifuse_mjml.NewBaseBlock("title", notifuse_mjml.MJMLComponentMjTitle)
+		titleBase.Content = &title
+		titleBlock := &notifuse_mjml.MJTitleBlock{BaseBlock: titleBase}
+		headBase := notifuse_mjml.NewBaseBlock("head", notifuse_mjml.MJMLComponentMjHead)
+		headBase.Children = []notifuse_mjml.EmailBlock{titleBlock}
+		headBlock := &notifuse_mjml.MJHeadBlock{BaseBlock: headBase}
+		bodyBase := notifuse_mjml.NewBaseBlock("body", notifuse_mjml.MJMLComponentMjBody)
+		bodyBlock := &notifuse_mjml.MJBodyBlock{BaseBlock: bodyBase}
+		rootBase := notifuse_mjml.NewBaseBlock("root", notifuse_mjml.MJMLComponentMjml)
+		rootBase.Children = []notifuse_mjml.EmailBlock{headBlock, bodyBlock}
+		return &notifuse_mjml.MJMLBlock{BaseBlock: rootBase}
+	}
+
+	newTranslation := func(subject string) domain.TemplateTranslation {
+		return domain.TemplateTranslation{Email: &domain.EmailTemplate{
+			SenderID:         "sender-123",
+			Subject:          subject,
+			CompiledPreview:  "<p>" + subject + "</p>",
+			VisualEditorTree: treeWithTitle("Old Name"),
+		}}
+	}
+
+	// Every subtest gets its own stored template: UpdateTemplate stamps metadata into the email
+	// pointers it preserves, so a shared literal would carry one subtest's mutation into the next
+	// and leave the assertions comparing a value to itself.
+	newStored := func(integrationID *string, langs ...string) *domain.Template {
+		var translations map[string]domain.TemplateTranslation
+		if len(langs) > 0 {
+			translations = make(map[string]domain.TemplateTranslation, len(langs))
+			for _, lang := range langs {
+				translations[lang] = newTranslation("Stored " + lang + " subject")
+			}
+		}
+		return &domain.Template{
+			ID:            templateID,
+			Name:          "Old Name",
+			Version:       3,
+			Channel:       "email",
+			Category:      "transactional",
+			CreatedAt:     storedCreatedAt,
+			IntegrationID: integrationID,
+			Translations:  translations,
+			Email: &domain.EmailTemplate{
+				SenderID:         "sender-123",
+				Subject:          "Old Subject",
+				CompiledPreview:  "<p>Old</p>",
+				VisualEditorTree: treeWithTitle("Old Name"),
+			},
+		}
+	}
+
+	// What UpdateTemplateRequest.Validate hands the service for a routine "rename the template"
+	// save: a brand new entity with no integration_id and no translations.
+	newIncoming := func() *domain.Template {
+		return &domain.Template{
+			ID:       templateID,
+			Name:     "New Name",
+			Channel:  "email",
+			Category: "transactional",
+			Email: &domain.EmailTemplate{
+				SenderID:         "sender-123",
+				Subject:          "New Subject",
+				CompiledPreview:  "<h1>New</h1>",
+				VisualEditorTree: treeWithTitle("Old Name"),
+			},
+		}
+	}
+
+	t.Run("integration_id is preserved from the stored template", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		// Captured before the call: the service mutates the template it is handed, and the mock
+		// returns the very pointer it reads the stored value from.
+		const wantIntegrationID = "supabase-int-1"
+		integrationID := wantIntegrationID
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(&integrationID), nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				require.NotNil(t, tmpl.IntegrationID, "an update that cannot carry integration_id must not clear it")
+				assert.Equal(t, wantIntegrationID, *tmpl.IntegrationID)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, newIncoming()))
+	})
+
+	t.Run("a template with no integration keeps none", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil), nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				assert.Nil(t, tmpl.IntegrationID)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, newIncoming()))
+	})
+
+	t.Run("omitted translations are preserved and restamped with the new name", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr", "es"), nil)
+		// The workspace is never fetched: language checking applies to what the client asked for,
+		// and this client asked for nothing.
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				require.Len(t, tmpl.Translations, 2)
+				fr, ok := tmpl.Translations["fr"]
+				require.True(t, ok, "expected the stored fr translation to survive")
+				require.NotNil(t, fr.Email)
+				assert.Equal(t, "Stored fr subject", fr.Email.Subject)
+				_, ok = tmpl.Translations["es"]
+				assert.True(t, ok, "expected the stored es translation to survive")
+				// Preserved variants still travel through the metadata stamping, so a rename
+				// reaches every language rather than only the default one.
+				assert.Contains(t, notifuse_mjml.ConvertJSONToMJML(fr.Email.VisualEditorTree), "<mj-title>New Name</mj-title>")
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, newIncoming()))
+	})
+
+	// A stored translation that a later rule refuses (here, a text version whose Liquid does
+	// not parse) is carried over by an edit that does not send translations.
+	t.Run("a stored translation is not validated again when the edit does not send it", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+		stored := newStored(nil, "fr")
+		fr := stored.Translations["fr"]
+		broken := "{% if vip %}VIP"
+		fr.Email.Text = &broken
+		stored.Translations["fr"] = fr
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(stored, nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				require.Contains(t, tmpl.Translations, "fr", "the stored translation is kept")
+				assert.Equal(t, &broken, tmpl.Translations["fr"].Email.Text)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, newIncoming()))
+	})
+
+	t.Run("a change of channel checks the translations it carries over", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+		incoming := newIncoming()
+		incoming.Channel = "web"
+		incoming.Email = nil
+		incoming.Web = &domain.WebTemplate{Content: domain.MapOfAny{"type": "doc"}, HTML: "<p>New</p>"}
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr"), nil)
+		// No UpdateTemplate: a web template carrying email translations is not saved.
+
+		err := svc.UpdateTemplate(ctx, workspaceID, incoming)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "email content not allowed for web channel")
+	})
+
+	t.Run("a translation the edit sends is validated, and its refusal names it", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+		incoming := newIncoming()
+		fr := newTranslation("Nouveau sujet")
+		broken := "{% if vip %}VIP"
+		fr.Email.Text = &broken
+		incoming.Translations = map[string]domain.TemplateTranslation{"fr": fr}
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr"), nil)
+		// No UpdateTemplate: the strict mock refuses it.
+
+		err := svc.UpdateTemplate(ctx, workspaceID, incoming)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "translation 'fr'")
+	})
+
+	t.Run("preserved translations are not re-checked against workspace languages", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		// The workspace has since dropped "de" from its languages. Refusing the save would lock
+		// the user out of editing the template at all, so a translation nobody touched rides
+		// along untouched; clearing it stays an explicit act.
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "de"), nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				_, ok := tmpl.Translations["de"]
+				assert.True(t, ok)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, newIncoming()))
+	})
+
+	t.Run("an explicit empty object clears the stored translations", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, _, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		incoming := newIncoming()
+		// {"translations": {}} on the wire: a non-nil empty map, the deliberate clear.
+		incoming.Translations = map[string]domain.TemplateTranslation{}
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr"), nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				assert.Empty(t, tmpl.Translations)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, incoming))
+	})
+
+	t.Run("supplied translations replace the stored ones and are still language-checked", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, mockWorkspaceRepo, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		incoming := newIncoming()
+		incoming.Translations = map[string]domain.TemplateTranslation{"fr": newTranslation("Sujet FR")}
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr", "es"), nil)
+		mockWorkspaceRepo.EXPECT().GetByID(ctx, workspaceID).Return(&domain.Workspace{
+			ID:       workspaceID,
+			Settings: domain.WorkspaceSettings{DefaultLanguage: "en", Languages: []string{"en", "fr"}},
+		}, nil)
+		mockRepo.EXPECT().UpdateTemplate(ctx, workspaceID, gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, tmpl *domain.Template, _ int64) error {
+				require.Len(t, tmpl.Translations, 1)
+				assert.Equal(t, "Sujet FR", tmpl.Translations["fr"].Email.Subject)
+				return nil
+			},
+		)
+
+		require.NoError(t, svc.UpdateTemplate(ctx, workspaceID, incoming))
+	})
+
+	t.Run("a supplied translation in an unconfigured language is still rejected", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		svc, mockRepo, mockWorkspaceRepo, mockAuthService, _ := setupTemplateServiceTest(ctrl)
+
+		incoming := newIncoming()
+		incoming.Translations = map[string]domain.TemplateTranslation{"de": newTranslation("Betreff DE")}
+
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(ctx, workspaceID).Return(ctx, &domain.User{ID: userID}, writePerms, nil)
+		mockRepo.EXPECT().GetTemplateByID(ctx, workspaceID, templateID, int64(0)).Return(newStored(nil, "fr"), nil)
+		mockWorkspaceRepo.EXPECT().GetByID(ctx, workspaceID).Return(&domain.Workspace{
+			ID:       workspaceID,
+			Settings: domain.WorkspaceSettings{DefaultLanguage: "en", Languages: []string{"en", "fr"}},
+		}, nil)
+
+		err := svc.UpdateTemplate(ctx, workspaceID, incoming)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "translation language 'de' is not in workspace's configured languages")
+	})
+}
+
+// A message really sent whose signature happens to start like the preview placeholder
+// ("abc123…") keeps its links, and its data, which carries the workspace object, costs no
+// workspace read.
+func TestCompileTemplate_RealSignatureStartingLikeThePreviewOne(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAuthService := domainmocks.NewMockAuthService(ctrl)
+	// No GetByID expectation: reading the workspace fails the test.
+	mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
+	svc := service.NewTemplateService(domainmocks.NewMockTemplateRepository(ctrl), mockWorkspaceRepo, mockAuthService, &MockLogger{}, "https://api.example.com", licensedForTranslations(ctrl))
+	ctx := context.Background()
+	mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws_1").Return(ctx, &domain.User{ID: "u"}, &domain.UserWorkspace{
+		UserID: "u", WorkspaceID: "ws_1", Role: "member",
+		Permissions: domain.UserPermissions{domain.PermissionResourceTemplates: {Read: true}},
+	}, nil)
+
+	sent := "https://track.example.com/notification-center?email=john.doe@example.com&email_hmac=" + domain.PreviewEmailHMAC + "9f86d081884c7d65&wid=ws_1"
+	var data notifuse_mjml.MapOfAny
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"contact": {"email": "emma.clarke@example.com"},
+		"workspace": {"base_url": "https://track.example.com", "website_url": "https://example.com"},
+		"notification_center_url": "`+sent+`"
+	}`), &data))
+
+	resp, err := svc.CompileTemplate(ctx, domain.CompileTemplateRequest{
+		WorkspaceID:      "ws_1",
+		MessageID:        "m_1",
+		VisualEditorTree: createValidTestTree(createTestTextBlock("txt1", `<a href="{{ notification_center_url }}">Preferences</a>`)),
+		TemplateData:     data,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Success)
+	assert.Equal(t, sent, resp.TemplateData["notification_center_url"])
+}
+
+// TestCompileTemplate_PreviewLinksFollowTheTestContact: the console seeds a template's test data
+// with links made for john.doe@example.com. A test contact changed since (emma.clarke) kept them,
+// so the preview's unsubscribe and notification center links named someone else. The links are
+// rebuilt for the test contact, as a send builds them; those of a message really sent are not.
+func TestCompileTemplate_PreviewLinksFollowTheTestContact(t *testing.T) {
+	const endpoint = "https://track.example.com"
+	consoleLink := func(query string) string { return endpoint + "/notification-center?" + query }
+	cases := []struct {
+		name        string
+		hmac        string
+		wantRebuilt bool
+	}{
+		{name: "preview links of the editor's test data", hmac: domain.PreviewEmailHMAC, wantRebuilt: true},
+		{name: "links of a message really sent", hmac: "f00dfeed", wantRebuilt: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			mockAuthService := domainmocks.NewMockAuthService(ctrl)
+			mockWorkspaceRepo := domainmocks.NewMockWorkspaceRepository(ctrl)
+			svc := service.NewTemplateService(domainmocks.NewMockTemplateRepository(ctrl), mockWorkspaceRepo, mockAuthService, &MockLogger{}, "https://api.example.com", licensedForTranslations(ctrl))
+			ctx := context.Background()
+			customEndpoint := endpoint
+			mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws_1").Return(ctx, &domain.User{ID: "u"}, &domain.UserWorkspace{
+				UserID: "u", WorkspaceID: "ws_1", Role: "member",
+				Permissions: domain.UserPermissions{domain.PermissionResourceTemplates: {Read: true}},
+			}, nil)
+			mockWorkspaceRepo.EXPECT().GetByID(gomock.Any(), "ws_1").Return(&domain.Workspace{
+				ID: "ws_1", Settings: domain.WorkspaceSettings{CustomEndpointURL: &customEndpoint},
+			}, nil).AnyTimes()
+
+			// The test data as the console sends it: JSON, decoded into plain maps.
+			var data notifuse_mjml.MapOfAny
+			require.NoError(t, json.Unmarshal([]byte(`{
+				"contact": {"first_name": "Emma", "email": "emma.clarke@example.com"},
+				"list": {"id": "newsletter", "name": "Newsletter"},
+				"unsubscribe_url": "`+consoleLink("action=unsubscribe&email=john.doe@example.com&lid=newsletter&lname=Newsletter&wid=ws_1&mid=preview&email_hmac="+tc.hmac)+`",
+				"notification_center_url": "`+consoleLink("email=john.doe@example.com&email_hmac="+tc.hmac+"&wid=ws_1")+`"
+			}`), &data))
+
+			resp, err := svc.CompileTemplate(ctx, domain.CompileTemplateRequest{
+				WorkspaceID:      "ws_1",
+				MessageID:        "preview",
+				VisualEditorTree: createValidTestTree(createTestTextBlock("txt1", `<a href="{{ unsubscribe_url }}">Unsubscribe</a> <a href="{{ notification_center_url }}">Preferences</a>`)),
+				TemplateData:     data,
+			})
+			require.NoError(t, err)
+			require.True(t, resp.Success)
+
+			unsubscribe := resp.TemplateData["unsubscribe_url"].(string)
+			center := resp.TemplateData["notification_center_url"].(string)
+			if !tc.wantRebuilt {
+				assert.Contains(t, unsubscribe, "email=john.doe@example.com", "a sent message keeps the links it went out with")
+				assert.Contains(t, center, "email=john.doe@example.com")
+				return
+			}
+			// Built as a send builds them: same parameters, for the test contact, still preview-signed.
+			links := domain.ContactLinks{Endpoint: endpoint, WorkspaceID: "ws_1", MessageID: "preview", Email: "emma.clarke@example.com", EmailHMAC: domain.PreviewEmailHMAC, ListID: "newsletter", ListName: "Newsletter"}
+			assert.Equal(t, links.ListURLs()["unsubscribe_url"], unsubscribe)
+			assert.Equal(t, links.ContactURLs()["notification_center_url"], center)
+			assert.NotContains(t, *resp.HTML, "john.doe")
+			assert.Contains(t, *resp.HTML, "emma.clarke%40example.com")
+			// A link the data does not hold is not added.
+			assert.NotContains(t, resp.TemplateData, "confirm_subscription_url")
+		})
+	}
 }

@@ -2,12 +2,16 @@ package domain
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestList_Validate(t *testing.T) {
@@ -209,6 +213,102 @@ func (m *listMockScanner) Scan(dest ...interface{}) error {
 func TestErrListNotFound_Error(t *testing.T) {
 	err := &ErrListNotFound{Message: "test error message"}
 	assert.Equal(t, "test error message", err.Error())
+}
+
+func TestErrListExists_Error(t *testing.T) {
+	err := &ErrListExists{Message: "list id already exists", Deleted: true}
+	assert.Equal(t, "list id already exists", err.Error())
+}
+
+func listInUseAutomations(names ...string) []AutomationRef {
+	refs := make([]AutomationRef, len(names))
+	for i, name := range names {
+		refs[i] = AutomationRef{ID: "id-" + name, Name: name}
+	}
+	return refs
+}
+
+// The API answers with this message, so it has to name the automations holding the list and
+// stay one readable line however many there are — or, for a caller who may not read
+// automations, count them and name none.
+func TestErrListInUse_Error(t *testing.T) {
+	automations := listInUseAutomations
+
+	tests := []struct {
+		name string
+		err  *ErrListInUse
+		want string
+	}{
+		{
+			name: "one automation",
+			err:  NewErrListInUse("news", "Newsletter", automations("Welcome series")),
+			want: `cannot delete list "Newsletter" while the live automation "Welcome series" uses it: pause the automation first, or change it to stop using the list`,
+		},
+		{
+			name: "a few automations, each named",
+			err:  NewErrListInUse("news", "Newsletter", automations("A", "B", "C")),
+			want: `cannot delete list "Newsletter" while the live automations "A", "B" and "C" use it: pause the automations first, or change them to stop using the list`,
+		},
+		{
+			name: "many automations, the rest counted",
+			err:  NewErrListInUse("news", "Newsletter", automations("A", "B", "C", "D", "E")),
+			want: `cannot delete list "Newsletter" while the live automations "A", "B", "C" and 2 more use it: pause the automations first, or change them to stop using the list`,
+		},
+		{
+			name: "a list with no name, by its id",
+			err:  NewErrListInUse("news", "", automations("A", "B")),
+			want: `cannot delete list "news" while the live automations "A" and "B" use it: pause the automations first, or change them to stop using the list`,
+		},
+		{
+			name: "one automation, counted but not named",
+			err:  NewErrListInUse("news", "Newsletter", automations("Welcome series")).WithoutAutomations(),
+			want: `cannot delete list "Newsletter" while 1 live automation uses it: ask someone with access to automations to pause it`,
+		},
+		{
+			name: "several automations, counted but not named",
+			err:  NewErrListInUse("news", "Newsletter", automations("A", "B", "C", "D", "E")).WithoutAutomations(),
+			want: `cannot delete list "Newsletter" while 5 live automations use it: ask someone with access to automations to pause them`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.err.Error())
+		})
+	}
+}
+
+// A caller who may not read automations is told how many hold the list, and nothing that
+// identifies one: neither a name nor an id.
+func TestErrListInUse_WithoutAutomations(t *testing.T) {
+	named := NewErrListInUse("news", "Newsletter", listInUseAutomations("Welcome series", "Win-back"))
+	require.Equal(t, 2, named.AutomationCount)
+
+	counted := named.WithoutAutomations()
+	assert.Equal(t, "news", counted.ListID)
+	assert.Equal(t, "Newsletter", counted.ListName)
+	assert.Empty(t, counted.Automations)
+	assert.Equal(t, 2, counted.AutomationCount)
+	for _, automation := range named.Automations {
+		assert.NotContains(t, counted.Error(), automation.Name)
+		assert.NotContains(t, counted.Error(), automation.ID)
+	}
+
+	// The refusal it was made from keeps its names.
+	assert.Len(t, named.Automations, 2)
+}
+
+// The handler answers 409 by finding this type with errors.As after the service has wrapped it.
+func TestErrListInUse_As(t *testing.T) {
+	original := NewErrListInUse("news", "Newsletter", []AutomationRef{{ID: "a1", Name: "A"}})
+	wrapped := fmt.Errorf("failed to delete list: %w", original)
+
+	var target *ErrListInUse
+	require.True(t, errors.As(wrapped, &target))
+	assert.Same(t, original, target)
+
+	var notFound *ErrListNotFound
+	assert.False(t, errors.As(wrapped, &notFound), "a list in use must not read as a missing list")
 }
 
 func TestUnsubscribeFromListsRequest_FromURLParams_ExistingFile(t *testing.T) {
@@ -955,4 +1055,165 @@ func TestDeleteListRequest_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lists.update rewrites every column of the row, so a flag the body left out is
+// stored as false. These cases go through json.Unmarshal rather than a struct
+// literal on purpose: a Go literal cannot express a missing key, which is exactly
+// how the field's absence became a silent "off".
+func TestUpdateListRequest_OmittedFlagsAreRefusedNotStoredAsFalse(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "is_double_optin omitted",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List","is_public":true}`,
+			wantErr: "is_double_optin is required",
+		},
+		{
+			name:    "is_public omitted",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List","is_double_optin":false}`,
+			wantErr: "is_public is required",
+		},
+		{
+			name:    "both flags omitted",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List"}`,
+			wantErr: "is_double_optin is required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req UpdateListRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &req))
+
+			list, workspaceID, err := req.Validate()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Nil(t, list)
+			assert.Empty(t, workspaceID)
+		})
+	}
+}
+
+// A null is a serializer writing an absent optional out, not a caller asking for false:
+// there is no bool a null could have meant. Reading it as present let a client that
+// serializes absent fields as null drop a list from the public subscription pages, or
+// activate subscribers without a confirmation email, without ever being told — the very
+// silence the refusal below exists to break. Every other decoder in this package folds
+// null into "omitted"; this one now does too.
+func TestUpdateListRequest_NullFlagsAreReadAsOmitted(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "is_double_optin null",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List","is_double_optin":null,"is_public":true}`,
+			wantErr: "is_double_optin is required",
+		},
+		{
+			name:    "is_public null",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List","is_double_optin":false,"is_public":null}`,
+			wantErr: "is_public is required",
+		},
+		{
+			name:    "both flags null",
+			body:    `{"workspace_id":"workspace123","id":"list123","name":"My List","is_double_optin":null,"is_public":null}`,
+			wantErr: "is_double_optin is required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req UpdateListRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &req))
+
+			list, workspaceID, err := req.Validate()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Nil(t, list)
+			assert.Empty(t, workspaceID)
+		})
+	}
+}
+
+// Refusing an omitted flag must not cost the caller the ability to turn one off:
+// an explicit false is a legitimate instruction and still lands.
+func TestUpdateListRequest_ExplicitFalseFlagsStillApply(t *testing.T) {
+	body := `{"workspace_id":"workspace123","id":"list123","name":"My List","is_double_optin":false,"is_public":false}`
+
+	var req UpdateListRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &req))
+
+	list, workspaceID, err := req.Validate()
+
+	require.NoError(t, err)
+	assert.Equal(t, "workspace123", workspaceID)
+	assert.False(t, list.IsDoubleOptin)
+	assert.False(t, list.IsPublic)
+}
+
+// The presence record is written by the decoder, so its zero value has to mean
+// "present": a request assembled in Go has no body to read presence from, and a
+// caller filling every field in by hand has stated all of them.
+func TestUpdateListRequest_StructLiteralNeedsNoPresenceRecord(t *testing.T) {
+	req := UpdateListRequest{
+		WorkspaceID: "workspace123",
+		ID:          "list123",
+		Name:        "My List",
+	}
+
+	list, _, err := req.Validate()
+
+	require.NoError(t, err)
+	assert.False(t, list.IsDoubleOptin)
+	assert.False(t, list.IsPublic)
+}
+
+func TestGetListsRequest_FromURLParams_WithCounts(t *testing.T) {
+	parse := func(params url.Values) (GetListsRequest, error) {
+		params.Set("workspace_id", "ws1")
+		var req GetListsRequest
+		err := req.FromURLParams(params)
+		return req, err
+	}
+
+	req, err := parse(url.Values{"with_counts": {"true"}})
+	require.NoError(t, err)
+	assert.True(t, req.WithCounts)
+
+	req, err = parse(url.Values{"with_counts": {"false"}})
+	require.NoError(t, err)
+	assert.False(t, req.WithCounts)
+
+	req, err = parse(url.Values{})
+	require.NoError(t, err)
+	assert.False(t, req.WithCounts)
+
+	// strconv.ParseBool, as for with_contact_lists and with_templates.
+	req, err = parse(url.Values{"with_counts": {"1"}})
+	require.NoError(t, err)
+	assert.True(t, req.WithCounts)
+
+	_, err = parse(url.Values{"with_counts": {"yes please"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "with_counts")
+	assert.Contains(t, err.Error(), "must be a boolean")
+}
+
+func TestList_ActiveCountJSON(t *testing.T) {
+	data, err := json.Marshal(&List{ID: "l1", Name: "News"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "active_count")
+
+	zero := 0
+	data, err = json.Marshal(&List{ID: "l1", Name: "News", ActiveCount: &zero})
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"active_count":0`)
 }

@@ -1,4 +1,4 @@
-.PHONY: build test-unit run clean keygen test-service test-repo test-http test-migrations test-database test-pkg dev coverage coverage-report docker-build docker-run docker-stop docker-clean docker-logs docker-buildx-setup docker-publish docker-compose-up docker-compose-down docker-compose-build openapi-bundle openapi-lint openapi-preview demo-hmac
+.PHONY: build test-unit run clean keygen test-service test-repo test-http test-migrations test-database test-pkg test-licence-dev integration-durations test-telemetry dev coverage coverage-report docker-build docker-run docker-stop docker-clean docker-logs docker-buildx-setup docker-publish docker-compose-up docker-compose-down docker-compose-build docker-compose-watch openapi-bundle openapi-lint openapi-preview demo-hmac
 
 build:
 	@echo "Building with CGO enabled (required for V8)..."
@@ -17,8 +17,25 @@ e2e-test-within-cursor-agent:
 	@./run-integration-tests.sh "Test" 2>&1 | grep -E "PASS|FAIL|^ok|===|^---" || true
 	@echo "\n✅ All integration tests completed"
 
+# Both tags are required. Without `integration` the scheduler/dispatch tests are
+# silently excluded, which is exactly the machinery most likely to regress. Without
+# `licdev` the binary trusts only the release signing key, so the enterprise licence
+# the harness mints (tests/testutil/license.go) is refused, the server degrades to the
+# free tier, and every suite that creates a fourth workspace or signs in through SSO
+# fails on a 402. The harness detects that build and refuses to start.
 test-integration:
-	INTEGRATION_TESTS=true go test -race -timeout 20m ./tests/integration/ -v
+	INTEGRATION_TESTS=true go test -race -tags integration,licdev -timeout 20m ./tests/integration/ -v
+
+# Rebuilds the durations CI uses to split the integration suite into shards
+# (tests/shard). Needs the test environment up (tests/compose.test.yaml). Stale
+# durations only unbalance the shards, never drop a test, so rerun it when shard
+# times drift apart rather than on every change. The file is replaced only after a
+# run in which every test passed, so a crash cannot leave it partial or empty.
+integration-durations:
+	INTEGRATION_TESTS=true go test -race -tags integration,licdev -count=1 -timeout 45m ./tests/integration/ -json > integration-run.json \
+		&& go run ./tests/shard durations < integration-run.json > integration-durations.tmp \
+		&& mv integration-durations.tmp tests/integration/testdata/durations.json \
+		&& rm integration-run.json
 
 test-domain:
 	go test -race -v ./internal/domain
@@ -40,6 +57,42 @@ test-database:
 
 test-pkg:
 	go test -race -v ./pkg/...
+
+# The licence tests under the dev signing key.
+#
+# pkg/license/pubkey_dev.go is compiled ONLY under this tag, so without a target that
+# sets it the file is never built by anything: it could carry a malformed key, or stop
+# compiling, and the first person to notice would be whoever tried to mint locally. The
+# same run also flips the end-to-end licence tests from their fail-safe branch ("this
+# build does not trust the dev key, so fall back") to the real one ("this build trusts
+# it, so verify the grant"), which is the branch that actually exercises minting.
+test-licence-dev:
+	go test -race -tags licdev -v ./pkg/license/...
+	go test -race -tags licdev -v ./internal/service -run 'Licence|License'
+
+# The telemetry receiver is its own Go module, so `go test ./...` from the repository
+# root does not reach it — it has its own go.mod and lives outside the root module's
+# package graph. Its tests are the only thing standing between a schema drift and a
+# column of silently wrong values, so they need a target of their own and a CI step.
+test-telemetry:
+	cd telemetry && go test -race -v ./...
+
+# Build on Node 24 — matching .github/workflows/web-analytics-sdk.yml, NOT package.json
+# engines (>=18) and not the Dockerfile's node:22. CI diffs the minified output
+# byte-for-byte, so a different major produces a red build on an unrelated diff.
+# Commit all of dist/ plus package.json. A VERSION bump in config/config.go alone
+# makes the bundle stale: VERSION is injected at build time.
+sdk-build:
+	cd web_analytics_sdk && npm run build
+
+sdk-test:
+	cd web_analytics_sdk && npm test
+
+# Browser suite: drives the built bundle in Chromium against an in-memory
+# collector. Needs the bundle (sdk-build) and, once per machine, the browser
+# (cd web_analytics_sdk && npm run test:e2e:install).
+sdk-test-e2e: sdk-build
+	cd web_analytics_sdk && npm run test:e2e
 
 # Comprehensive test coverage command
 coverage:
@@ -105,10 +158,10 @@ docker-publish:
 	@echo "Building and publishing multi-platform Docker image to Docker Hub..."
 	@if [ -z "$(word 2,$(MAKECMDGOALS))" ]; then \
 		echo "Building with tag: latest for amd64 and arm64"; \
-		docker buildx build --platform linux/amd64,linux/arm64 -t notifuse/notifuse:latest --push .; \
+		docker buildx build --platform linux/amd64,linux/arm64 --sbom=true -t notifuse/notifuse:latest --push .; \
 	else \
 		echo "Building with tag: $(word 2,$(MAKECMDGOALS)) for amd64 and arm64"; \
-		docker buildx build --platform linux/amd64,linux/arm64 -t notifuse/notifuse:$(word 2,$(MAKECMDGOALS)) --push .; \
+		docker buildx build --platform linux/amd64,linux/arm64 --sbom=true -t notifuse/notifuse:$(word 2,$(MAKECMDGOALS)) --push .; \
 	fi
 
 # This prevents make from trying to run the tag as a target
@@ -116,17 +169,27 @@ docker-publish:
 	@:
 
 # Docker compose commands
-docker-compose-up:
+# The compose files ship no default SECRET_KEY: one committed to a public
+# repository is one every installation shares. Generate a local one on first use.
+.env:
+	@echo "No .env found, creating one with a generated SECRET_KEY..."
+	@printf 'SECRET_KEY=%s\n' "$$(openssl rand -base64 32)" > .env
+
+docker-compose-up: .env
 	@echo "Starting services with Docker Compose..."
 	docker compose up -d
 
-docker-compose-down:
+docker-compose-down: .env
 	@echo "Stopping services with Docker Compose..."
 	docker compose down
 
-docker-compose-build:
+docker-compose-build: .env
 	@echo "Building services with Docker Compose..."
 	docker compose build
+
+docker-compose-watch: .env
+	@echo "Starting services and rebuilding on source changes..."
+	docker compose watch
 
 # OpenAPI commands
 openapi-bundle:

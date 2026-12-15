@@ -125,29 +125,56 @@ func TestInboundWebhookEventHandler_handleIncomingWebhook_BodyReadError(t *testi
 	assert.Equal(t, "Failed to read request body", response["error"])
 }
 
+// The status tells the provider whether to send the event again: 404 and 400 for a request
+// that will never succeed, logged at Warn; 500 for a failure on our side, logged at Error, which
+// the provider retries.
 func TestInboundWebhookEventHandler_handleIncomingWebhook_ProcessError(t *testing.T) {
-	handler, mockService, _ := setupInboundWebhookEventHandlerTest(t)
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantError  string
+		wantLevel  string
+	}{
+		{"an unknown workspace", fmt.Errorf("failed to get workspace: %w", &domain.ErrWorkspaceNotFound{WorkspaceID: "ws123"}),
+			http.StatusNotFound, "Workspace or integration not found", "warn"},
+		{"an unknown integration", fmt.Errorf("integration int123: %w", domain.ErrInboundIntegrationNotFound),
+			http.StatusNotFound, "Workspace or integration not found", "warn"},
+		{"an integration that is not an email provider", fmt.Errorf("unsupported email provider kind \"\": %w", domain.ErrWebhookProviderUnsupported),
+			http.StatusBadRequest, "The integration is not an email provider", "warn"},
+		{"a payload the parser refuses", fmt.Errorf("failed to process webhook: %w: %w", domain.ErrWebhookPayloadInvalid, errors.New("unexpected end of JSON input")),
+			http.StatusBadRequest, "Invalid webhook payload", "warn"},
+		{"a failure on our side", fmt.Errorf("failed to store inbound webhook events: %w", errors.New("pq: connection refused")),
+			http.StatusInternalServerError, "Failed to process webhook", "error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockService := mocks.NewMockInboundWebhookEventServiceInterface(ctrl)
+			mockLogger := pkgmocks.NewMockLogger(ctrl)
+			mockLogger.EXPECT().WithField(gomock.Any(), gomock.Any()).Return(mockLogger).AnyTimes()
+			mockLogger.EXPECT().Info(gomock.Any()).AnyTimes()
+			if tc.wantLevel == "warn" {
+				mockLogger.EXPECT().Warn(gomock.Any()).Times(1)
+			} else {
+				mockLogger.EXPECT().Error("Failed to process webhook").Times(1)
+			}
+			handler := NewInboundWebhookEventHandler(mockService,
+				func() ([]byte, error) { return []byte("test-jwt-secret-key-for-testing-32bytes"), nil }, nil, mockLogger)
 
-	// Create a valid request
-	payload := []byte(`{"event": "test"}`)
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/email?provider=ses&workspace_id=ws123&integration_id=int123", bytes.NewReader(payload))
-	w := httptest.NewRecorder()
+			payload := []byte(`{"event": "test"}`)
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/email?provider=ses&workspace_id=ws123&integration_id=int123", bytes.NewReader(payload))
+			w := httptest.NewRecorder()
+			mockService.EXPECT().ProcessWebhook(gomock.Any(), "ws123", "int123", payload).Return(tc.err)
 
-	// Mock service to return an error
-	mockService.EXPECT().
-		ProcessWebhook(gomock.Any(), "ws123", "int123", payload).
-		Return(errors.New("processing error"))
+			handler.handleIncomingWebhook(w, req)
 
-	// Call the handler
-	handler.handleIncomingWebhook(w, req)
-
-	// Check response
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-
-	var response map[string]string
-	err := json.NewDecoder(w.Body).Decode(&response)
-	require.NoError(t, err)
-	assert.Equal(t, "Failed to process webhook", response["error"])
+			assert.Equal(t, tc.wantStatus, w.Code)
+			var response map[string]string
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+			assert.Equal(t, tc.wantError, response["error"])
+		})
+	}
 }
 
 func TestInboundWebhookEventHandler_handleIncomingWebhook_Success(t *testing.T) {
@@ -173,6 +200,110 @@ func TestInboundWebhookEventHandler_handleIncomingWebhook_Success(t *testing.T) 
 	err := json.NewDecoder(w.Body).Decode(&response)
 	require.NoError(t, err)
 	assert.Equal(t, true, response["success"])
+}
+
+func TestInboundWebhookEventHandler_handleIncomingWebhook_BodyOfTenMiBIsProcessed(t *testing.T) {
+	handler, mockService, _ := setupInboundWebhookEventHandlerTest(t)
+
+	payload := bytes.Repeat([]byte(" "), 10<<20)
+	copy(payload, `[{"event":"delivered"}]`)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/email?provider=sendgrid&workspace_id=ws123&integration_id=int123", bytes.NewReader(payload))
+	w := httptest.NewRecorder()
+
+	mockService.EXPECT().
+		ProcessWebhook(gomock.Any(), "ws123", "int123", payload).
+		Return(nil)
+
+	handler.handleIncomingWebhook(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestInboundWebhookEventHandler_handleIncomingWebhook_BodyOverTenMiBIsRefused(t *testing.T) {
+	for name, declared := range map[string]bool{"with Content-Length": true, "chunked": false} {
+		t.Run(name, func(t *testing.T) {
+			// No ProcessWebhook expectation: the mock fails the test if it is called.
+			handler, _, _ := setupInboundWebhookEventHandlerTest(t)
+
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/email?provider=sendgrid&workspace_id=ws123&integration_id=int123",
+				bytes.NewReader(bytes.Repeat([]byte(" "), (10<<20)+1)))
+			if !declared {
+				req.ContentLength = -1
+			}
+			w := httptest.NewRecorder()
+
+			handler.handleIncomingWebhook(w, req)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			var response map[string]string
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+			assert.Equal(t, "Request body too large", response["error"])
+		})
+	}
+}
+
+func TestInboundWebhookEventHandler_handleIncomingWebhook_StalledBodyIsRefused(t *testing.T) {
+	// No ProcessWebhook expectation: the mock fails the test if it is called.
+	handler, _, _ := setupInboundWebhookEventHandlerTest(t)
+	assert.Equal(t, 30*time.Second, handler.bodyReadTimeout)
+	handler.bodyReadTimeout = 200 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(handler.handleIncomingWebhook))
+	t.Cleanup(srv.Close)
+
+	resp, _, closeErr := rawRequest(t, srv,
+		"POST /webhooks/email?provider=sendgrid&workspace_id=ws123&integration_id=int123 HTTP/1.1\r\nHost: test\r\nContent-Length: 1024\r\n\r\n[{\"event\"", nil)
+
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.ErrorIs(t, closeErr, io.EOF)
+}
+
+func TestInboundWebhookEventHandler_handleIncomingWebhook_RefusedRequestWithAStalledBodyIsClosed(t *testing.T) {
+	// The request is refused before its body is read; net/http drains the body
+	// before answering, within the deadline set when the handler starts.
+	handler, _, _ := setupInboundWebhookEventHandlerTest(t)
+	handler.bodyReadTimeout = 200 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(handler.handleIncomingWebhook))
+	t.Cleanup(srv.Close)
+
+	cases := map[string]struct {
+		requestLine string
+		status      int
+	}{
+		"wrong method":     {"PUT /webhooks/email?provider=sendgrid&workspace_id=ws123&integration_id=int123 HTTP/1.1", http.StatusMethodNotAllowed},
+		"missing provider": {"POST /webhooks/email?workspace_id=ws123&integration_id=int123 HTTP/1.1", http.StatusBadRequest},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			resp, _, closeErr := rawRequest(t, srv, tc.requestLine+"\r\nHost: test\r\nContent-Length: 1024\r\n\r\n[{\"event\"", nil)
+
+			assert.Equal(t, tc.status, resp.StatusCode)
+			assert.ErrorIs(t, closeErr, io.EOF)
+			assert.Less(t, time.Since(start), 2*time.Second)
+		})
+	}
+}
+
+func TestInboundWebhookEventHandler_handleIncomingWebhook_ProcessingMayOutlastTheBodyDeadline(t *testing.T) {
+	handler, mockService, _ := setupInboundWebhookEventHandlerTest(t)
+	handler.bodyReadTimeout = 100 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(handler.handleIncomingWebhook))
+	t.Cleanup(srv.Close)
+
+	payload := []byte(`[{"event":"delivered"}]`)
+	mockService.EXPECT().
+		ProcessWebhook(gomock.Any(), "ws123", "int123", payload).
+		DoAndReturn(func(ctx context.Context, _, _ string, _ []byte) error {
+			time.Sleep(400 * time.Millisecond)
+			return ctx.Err()
+		})
+
+	resp, err := srv.Client().Post(srv.URL+"/webhooks/email?provider=sendgrid&workspace_id=ws123&integration_id=int123",
+		"application/json", bytes.NewReader(payload))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 // Tests for handleList
@@ -440,4 +571,30 @@ func TestInboundWebhookEventHandler_handleIncomingReply_RateLimited(t *testing.T
 	}
 	assert.Equal(t, http.StatusOK, doReq())
 	assert.Equal(t, http.StatusTooManyRequests, doReq(), "second request from the same IP must be rate-limited")
+}
+
+// A missing webhook_events grant is the caller's problem, so it answers 403 with
+// the resource and verb it wanted rather than an opaque 500.
+func TestInboundWebhookEventHandler_handleList_PermissionDenied(t *testing.T) {
+	handler, mockService, _ := setupInboundWebhookEventHandlerTest(t)
+
+	mockService.EXPECT().
+		ListEvents(gomock.Any(), "ws123", gomock.Any()).
+		Return(nil, domain.NewPermissionError(
+			domain.PermissionResourceWebhookEvents,
+			domain.PermissionTypeRead,
+			"Insufficient permissions: read access to webhook events required",
+		))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/inboundWebhookEvents.list?workspace_id=ws123", nil)
+	w := httptest.NewRecorder()
+
+	handler.handleList(w, req)
+
+	assert.Equal(t, http.StatusForbidden, w.Code)
+
+	var response map[string]interface{}
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+	assert.Equal(t, string(domain.PermissionResourceWebhookEvents), response["resource"])
+	assert.Equal(t, string(domain.PermissionTypeRead), response["permission"])
 }

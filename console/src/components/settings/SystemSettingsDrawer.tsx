@@ -11,7 +11,6 @@ import {
   Typography,
   Divider,
   App,
-  Modal,
   Tooltip,
   Space,
   Spin,
@@ -23,22 +22,54 @@ import {
   InfoCircleOutlined
 } from '@ant-design/icons'
 import { useLingui } from '@lingui/react/macro'
+import { useBrandName } from '../../hooks/useBrandName'
 import { settingsApi } from '../../services/api/settings'
+import { SsoLicenceNotice } from '../license/SsoLicenceNotice'
+import { RetentionDefaultsSection } from './data_retention/RetentionDefaultsSection'
 import { parseRootEmails } from '../../services/api/auth'
-import type { SystemSettingsData } from '../../types/settings'
+import {
+  AUDIT_LOG_DEFAULT_RETENTION_DAYS,
+  AUDIT_LOG_MAX_RETENTION_DAYS,
+  AUDIT_LOG_MIN_RETENTION_DAYS
+} from '../../services/api/audit_log'
+import type { SystemSettingsData, SystemTwoFactorSettings } from '../../types/settings'
+import { SystemSecuritySettings } from './SystemSecuritySettings'
+import { RootSessionRefused } from '../two_factor/RootSessionRefused'
+import { twoFactorErrorCode } from '../../services/api/twoFactor'
+import { useTwoFactorErrorMessage } from '../two_factor/useTwoFactorErrorMessage'
+import { BrandingSettings, type StoredBranding } from './BrandingSettings'
+import { licenseRefusal } from '../../services/api/licenseErrors'
+import { useLicense } from '../../hooks/useLicense'
+import { waitForRestart } from './waitForRestart'
 
 const { Text, Title } = Typography
 
 export function SystemSettingsDrawer() {
   const { t } = useLingui()
-  const { message } = App.useApp()
+  const brand = useBrandName()
+  const { message, modal } = App.useApp()
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testingSmtp, setTestingSmtp] = useState(false)
   const [envOverrides, setEnvOverrides] = useState<Record<string, boolean>>({})
   const [originalApiEndpoint, setOriginalApiEndpoint] = useState('')
+  const [twoFactorSettings, setTwoFactorSettings] = useState<SystemTwoFactorSettings | undefined>()
+  // The root user has two-factor authentication and this session was opened without it.
+  const [sessionRefused, setSessionRefused] = useState(false)
+  const twoFactorErrorMessage = useTwoFactorErrorMessage()
   const [form] = Form.useForm<SystemSettingsData>()
+  const { refresh: refreshLicense } = useLicense()
+  const [storedBranding, setStoredBranding] = useState<StoredBranding>({
+    name: '',
+    logoUrl: '',
+    iconUrl: '',
+    hideHelpMenu: false,
+    backgroundUrl: ''
+  })
+  const [brandingError, setBrandingError] = useState<string | undefined>()
+  // Set when Clear or Reset branding is used: setting a field from code does not mark it touched.
+  const [brandingEdited, setBrandingEdited] = useState(false)
 
   const fetchSettings = useCallback(async () => {
     setLoading(true)
@@ -47,13 +78,35 @@ export function SystemSettingsDrawer() {
       // Convert 0 port values to undefined so optional port fields appear empty
       const settings = {
         ...response.settings,
-        smtp_bridge_port: response.settings.smtp_bridge_port || undefined
+        smtp_bridge_port: response.settings.smtp_bridge_port || undefined,
+        // Always registered, so a save always carries the five keys, even to a server that
+        // has never stored a brand.
+        branding_name: response.settings.branding_name ?? '',
+        branding_logo_url: response.settings.branding_logo_url ?? '',
+        branding_icon_url: response.settings.branding_icon_url ?? '',
+        branding_hide_help_menu: response.settings.branding_hide_help_menu ?? false,
+        branding_background_url: response.settings.branding_background_url ?? ''
       }
       form.setFieldsValue(settings)
+      setStoredBranding({
+        name: settings.branding_name,
+        logoUrl: settings.branding_logo_url,
+        iconUrl: settings.branding_icon_url,
+        hideHelpMenu: settings.branding_hide_help_menu,
+        backgroundUrl: settings.branding_background_url
+      })
+      setBrandingError(response.branding_error || undefined)
+      setBrandingEdited(false)
       setEnvOverrides(response.env_overrides || {})
       setOriginalApiEndpoint(response.settings.api_endpoint || '')
+      setTwoFactorSettings(response.two_factor)
+      setSessionRefused(false)
     } catch (err) {
-      message.error(err instanceof Error ? err.message : t`Failed to load settings`)
+      if (twoFactorErrorCode(err) === 'two_factor_required') {
+        setSessionRefused(true)
+      } else {
+        message.error(err instanceof Error ? err.message : t`Failed to load settings`)
+      }
     } finally {
       setLoading(false)
     }
@@ -118,102 +171,108 @@ export function SystemSettingsDrawer() {
     }
   }
 
-  const waitForServerRestart = async (endpoint: string): Promise<void> => {
-    const maxAttempts = 60
-    const delayMs = 1000
-
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-
-    for (let i = 0; i < maxAttempts; i++) {
-      try {
-        const response = await fetch(`${endpoint}/api/setup.status?t=${Date.now()}`, {
-          method: 'GET'
-        })
-        if (response.ok) {
-          return
-        }
-      } catch {
-        // Expected during restart
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs))
-    }
-
-    throw new Error('Server restart timeout')
-  }
 
   const handleSave = () => {
-    form.validateFields().then((values) => {
-      const newApiEndpoint = values.api_endpoint || ''
-      const apiEndpointChanged =
-        newApiEndpoint !== originalApiEndpoint && newApiEndpoint !== ''
+    form
+      .validateFields()
+      .then((validated) => {
+        // An unreadable stored brand is left as it is unless the administrator acted on the
+        // branding fields: the server keeps the row only when the body carries no branding key.
+        const values = { ...validated }
+        const brandingKeys = [
+          'branding_name',
+          'branding_logo_url',
+          'branding_icon_url',
+          'branding_hide_help_menu',
+          'branding_background_url'
+        ] as const
+        if (brandingError && !brandingEdited && !form.isFieldsTouched([...brandingKeys])) {
+          for (const key of brandingKeys) delete values[key]
+        }
+        const newApiEndpoint = values.api_endpoint || ''
+        const apiEndpointChanged =
+          newApiEndpoint !== originalApiEndpoint && newApiEndpoint !== ''
 
-      const modalContent: string[] = []
-      modalContent.push(t`Saving settings will restart the server. You will need to sign in again.`)
+        const modalContent: string[] = []
+        modalContent.push(t`Saving settings will restart the server. You will need to sign in again.`)
 
-      if (apiEndpointChanged) {
-        modalContent.push(
-          t`The API endpoint has changed. After restart, the console will be available at:` +
-            ` ${newApiEndpoint}/console/`
-        )
-      }
+        if (apiEndpointChanged) {
+          modalContent.push(
+            t`The API endpoint has changed. After restart, the console will be available at:` +
+              ` ${newApiEndpoint}/console/`
+          )
+        }
 
-      Modal.confirm({
-        title: t`Restart Server?`,
-        content: (
-          <div>
-            {modalContent.map((line, i) => (
-              <p key={i}>{line}</p>
-            ))}
-          </div>
-        ),
-        okText: t`Save & Restart`,
-        cancelText: t`Cancel`,
-        onOk: async () => {
-          setSaving(true)
-          try {
-            await settingsApi.update(values)
-
-            const hideMsg = message.loading({
-              content: t`Server is restarting...`,
-              duration: 0,
-              key: 'server-restart'
-            })
-
-            const endpointToCheck = apiEndpointChanged
-              ? newApiEndpoint
-              : originalApiEndpoint || window.location.origin
-
+        modal.confirm({
+          title: t`Restart Server?`,
+          content: (
+            <div>
+              {modalContent.map((line, i) => (
+                <p key={i}>{line}</p>
+              ))}
+            </div>
+          ),
+          okText: t`Save & Restart`,
+          cancelText: t`Cancel`,
+          onOk: async () => {
+            setSaving(true)
             try {
-              await waitForServerRestart(endpointToCheck)
-              message.success({
-                content: t`Server restarted successfully!`,
-                key: 'server-restart',
-                duration: 3
+              const saved = await settingsApi.update(values)
+
+              const hideMsg = message.loading({
+                content: t`Server is restarting...`,
+                duration: 0,
+                key: 'server-restart'
               })
 
-              if (apiEndpointChanged) {
-                window.location.href = `${newApiEndpoint}/console/signin`
-              } else {
-                window.location.href = '/console/signin'
+              const endpointToCheck = apiEndpointChanged
+                ? newApiEndpoint
+                : originalApiEndpoint || window.location.origin
+
+              try {
+                await waitForRestart({
+                  endpoint: endpointToCheck,
+                  bootId: saved?.boot_id,
+                  brandingRevision: saved?.branding_revision
+                })
+                message.success({
+                  content: t`Server restarted successfully!`,
+                  key: 'server-restart',
+                  duration: 3
+                })
+
+                if (apiEndpointChanged) {
+                  window.location.href = `${newApiEndpoint}/console/signin`
+                } else {
+                  window.location.href = '/console/signin'
+                }
+              } catch {
+                hideMsg()
+                message.error({
+                  content: t`Server restart timeout. Please refresh the page manually.`,
+                  key: 'server-restart',
+                  duration: 0
+                })
+                setSaving(false)
               }
-            } catch {
-              hideMsg()
-              message.error({
-                content: t`Server restart timeout. Please refresh the page manually.`,
-                key: 'server-restart',
-                duration: 0
-              })
+            } catch (err) {
+              // A licence refusal means the console's view of the licence is out of date (a key
+              // that lapsed after the page loaded): read it again, so the branding section shows
+              // its licence notice and locks what cannot be saved.
+              const refusal = licenseRefusal(err)
+              if (refusal) {
+                void refreshLicense()
+                message.error(refusal.message)
+              } else {
+                message.error(twoFactorErrorMessage(err, t`Failed to save settings`))
+              }
               setSaving(false)
             }
-          } catch (err) {
-            message.error(
-              err instanceof Error ? err.message : t`Failed to save settings`
-            )
-            setSaving(false)
           }
-        }
+        })
       })
-    })
+      // Field errors are shown under the fields: not an unhandled rejection.
+      .catch(() => undefined)
   }
 
   return (
@@ -231,16 +290,20 @@ export function SystemSettingsDrawer() {
       <Drawer
         title={t`System Settings`}
         placement="right"
-        width={900}
+        size={900}
         onClose={() => setOpen(false)}
         open={open}
         extra={
-          <Button type="primary" onClick={handleSave} loading={saving}>
-            {t`Save`}
-          </Button>
+          sessionRefused ? null : (
+            <Button type="primary" onClick={handleSave} loading={saving}>
+              {t`Save`}
+            </Button>
+          )
         }
       >
-        {loading ? (
+        {sessionRefused ? (
+          <RootSessionRefused title={t`Sign in again to change system settings`} />
+        ) : loading ? (
           <div style={{ textAlign: 'center', padding: '60px 0' }}>
             <Spin size="large" />
           </div>
@@ -261,7 +324,7 @@ export function SystemSettingsDrawer() {
                     Array.isArray(value) ? value.join(',') : value ?? ''
                   }
                   rules={[{ validator: validateRootEmails }]}
-                  help={renderEnvHint('root_email')}
+                  extra={renderEnvHint('root_email')}
                 >
                   <Select
                     mode="tags"
@@ -277,7 +340,7 @@ export function SystemSettingsDrawer() {
                   label={t`API Endpoint`}
                   name="api_endpoint"
                   rules={[{ required: true, message: t`Required` }]}
-                  help={renderEnvHint('api_endpoint')}
+                  extra={renderEnvHint('api_endpoint')}
                 >
                   <Input
                     disabled={isOverridden('api_endpoint')}
@@ -286,6 +349,19 @@ export function SystemSettingsDrawer() {
                 </Form.Item>
               </Col>
             </Row>
+
+            <Divider />
+
+            <BrandingSettings
+              form={form}
+              stored={storedBranding}
+              brandingError={brandingError}
+              onBrandingEdited={() => setBrandingEdited(true)}
+            />
+
+            <Divider />
+
+            <SystemSecuritySettings twoFactor={twoFactorSettings} />
 
             <Divider />
 
@@ -316,7 +392,7 @@ export function SystemSettingsDrawer() {
                   label={t`SMTP Host`}
                   name="smtp_host"
                   rules={[{ required: true, message: t`Required` }]}
-                  help={renderEnvHint('smtp_host')}
+                  extra={renderEnvHint('smtp_host')}
                 >
                   <Input
                     disabled={isOverridden('smtp_host')}
@@ -337,7 +413,7 @@ export function SystemSettingsDrawer() {
                       message: t`Port must be 1-65535`
                     }
                   ]}
-                  help={renderEnvHint('smtp_port')}
+                  extra={renderEnvHint('smtp_port')}
                   tooltip={t`Common ports: 587 (TLS), 465 (SSL), 25 (unencrypted)`}
                 >
                   <InputNumber
@@ -359,7 +435,7 @@ export function SystemSettingsDrawer() {
                   }
                   name="smtp_use_tls"
                   valuePropName="checked"
-                  help={renderEnvHint('smtp_use_tls')}
+                  extra={renderEnvHint('smtp_use_tls')}
                 >
                   <Switch disabled={isOverridden('smtp_use_tls')} />
                 </Form.Item>
@@ -370,7 +446,7 @@ export function SystemSettingsDrawer() {
                 <Form.Item
                   label={t`SMTP Username`}
                   name="smtp_username"
-                  help={renderEnvHint('smtp_username')}
+                  extra={renderEnvHint('smtp_username')}
                 >
                   <Input
                     disabled={isOverridden('smtp_username')}
@@ -383,7 +459,7 @@ export function SystemSettingsDrawer() {
                 <Form.Item
                   label={t`SMTP Password`}
                   name="smtp_password"
-                  help={renderEnvHint('smtp_password')}
+                  extra={renderEnvHint('smtp_password')}
                 >
                   <Input.Password
                     disabled={isOverridden('smtp_password')}
@@ -402,7 +478,7 @@ export function SystemSettingsDrawer() {
                     { required: true, message: t`Required` },
                     { type: 'email', message: t`Invalid email` }
                   ]}
-                  help={renderEnvHint('smtp_from_email')}
+                  extra={renderEnvHint('smtp_from_email')}
                 >
                   <Input
                     disabled={isOverridden('smtp_from_email')}
@@ -414,11 +490,11 @@ export function SystemSettingsDrawer() {
                 <Form.Item
                   label={t`From Name`}
                   name="smtp_from_name"
-                  help={renderEnvHint('smtp_from_name')}
+                  extra={renderEnvHint('smtp_from_name')}
                 >
                   <Input
                     disabled={isOverridden('smtp_from_name')}
-                    placeholder="Notifuse"
+                    placeholder={brand}
                     allowClear
                   />
                 </Form.Item>
@@ -438,7 +514,7 @@ export function SystemSettingsDrawer() {
                     </Space>
                   }
                   name="smtp_ehlo_hostname"
-                  help={renderEnvHint('smtp_ehlo_hostname')}
+                  extra={renderEnvHint('smtp_ehlo_hostname')}
                 >
                   <Input
                     disabled={isOverridden('smtp_ehlo_hostname')}
@@ -459,7 +535,7 @@ export function SystemSettingsDrawer() {
                   label={t`Enabled`}
                   name="smtp_bridge_enabled"
                   valuePropName="checked"
-                  help={renderEnvHint('smtp_bridge_enabled')}
+                  extra={renderEnvHint('smtp_bridge_enabled')}
                 >
                   <Switch disabled={isOverridden('smtp_bridge_enabled')} />
                 </Form.Item>
@@ -469,7 +545,7 @@ export function SystemSettingsDrawer() {
                   label={t`Bridge Domain`}
                   name="smtp_bridge_domain"
                   rules={[{ required: bridgeEnabled, message: t`Required when bridge is enabled` }]}
-                  help={renderEnvHint('smtp_bridge_domain')}
+                  extra={renderEnvHint('smtp_bridge_domain')}
                 >
                   <Input
                     disabled={isOverridden('smtp_bridge_domain')}
@@ -490,7 +566,7 @@ export function SystemSettingsDrawer() {
                       message: t`Port must be 1-65535`
                     }
                   ]}
-                  help={renderEnvHint('smtp_bridge_port')}
+                  extra={renderEnvHint('smtp_bridge_port')}
                 >
                   <InputNumber
                     disabled={isOverridden('smtp_bridge_port')}
@@ -506,7 +582,7 @@ export function SystemSettingsDrawer() {
                   label={t`TLS Certificate (Base64)`}
                   name="smtp_bridge_tls_cert_base64"
                   rules={[{ required: bridgeEnabled, message: t`Required when bridge is enabled` }]}
-                  help={renderEnvHint('smtp_bridge_tls_cert_base64')}
+                  extra={renderEnvHint('smtp_bridge_tls_cert_base64')}
                 >
                   <Input.TextArea
                     disabled={isOverridden('smtp_bridge_tls_cert_base64')}
@@ -521,7 +597,7 @@ export function SystemSettingsDrawer() {
                   label={t`TLS Key (Base64)`}
                   name="smtp_bridge_tls_key_base64"
                   rules={[{ required: bridgeEnabled, message: t`Required when bridge is enabled` }]}
-                  help={renderEnvHint('smtp_bridge_tls_key_base64')}
+                  extra={renderEnvHint('smtp_bridge_tls_key_base64')}
                 >
                   <Input.TextArea
                     disabled={isOverridden('smtp_bridge_tls_key_base64')}
@@ -537,13 +613,14 @@ export function SystemSettingsDrawer() {
 
             {/* SSO (OIDC) */}
             <Title level={5}>{t`SSO (OpenID Connect)`}</Title>
+            <SsoLicenceNotice oidcEnabled={!!oidcEnabled} />
             <Row gutter={16}>
               <Col span={6}>
                 <Form.Item
                   label={t`Enabled`}
                   name="oidc_enabled"
                   valuePropName="checked"
-                  help={renderEnvHint('oidc_enabled')}
+                  extra={renderEnvHint('oidc_enabled')}
                 >
                   <Switch disabled={isOverridden('oidc_enabled')} />
                 </Form.Item>
@@ -556,7 +633,7 @@ export function SystemSettingsDrawer() {
                     { required: !!oidcEnabled, message: t`Required when SSO is enabled` },
                     { type: 'url', message: t`Must be a valid https URL` }
                   ]}
-                  help={renderEnvHint('oidc_issuer_url')}
+                  extra={renderEnvHint('oidc_issuer_url')}
                 >
                   <Input
                     disabled={isOverridden('oidc_issuer_url')}
@@ -572,7 +649,7 @@ export function SystemSettingsDrawer() {
                   label={t`Client ID`}
                   name="oidc_client_id"
                   rules={[{ required: !!oidcEnabled, message: t`Required when SSO is enabled` }]}
-                  help={renderEnvHint('oidc_client_id')}
+                  extra={renderEnvHint('oidc_client_id')}
                 >
                   <Input disabled={isOverridden('oidc_client_id')} allowClear />
                 </Form.Item>
@@ -582,7 +659,7 @@ export function SystemSettingsDrawer() {
                   label={t`Client Secret`}
                   name="oidc_client_secret"
                   rules={[{ required: !!oidcEnabled, message: t`Required when SSO is enabled` }]}
-                  help={renderEnvHint('oidc_client_secret')}
+                  extra={renderEnvHint('oidc_client_secret')}
                 >
                   <Input.Password
                     disabled={isOverridden('oidc_client_secret')}
@@ -592,11 +669,33 @@ export function SystemSettingsDrawer() {
               </Col>
             </Row>
             <Row gutter={16}>
+              <Col span={24}>
+                <Form.Item
+                  label={t`Redirect URI`}
+                  name="oidc_redirect_uri"
+                  rules={[{ type: 'url', message: t`Must be a valid https URL` }]}
+                  extra={
+                    renderEnvHint('oidc_redirect_uri') || (
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        {t`Leave empty to derive it from the API endpoint. Set it when the callback is reached through a proxy or a vanity domain.`}
+                      </Text>
+                    )
+                  }
+                >
+                  <Input
+                    disabled={isOverridden('oidc_redirect_uri')}
+                    placeholder="https://your-domain.com/api/user.oidc.callback"
+                    allowClear
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+            <Row gutter={16}>
               <Col span={12}>
                 <Form.Item
                   label={t`Button Label`}
                   name="oidc_button_label"
-                  help={renderEnvHint('oidc_button_label')}
+                  extra={renderEnvHint('oidc_button_label')}
                 >
                   <Input
                     disabled={isOverridden('oidc_button_label')}
@@ -609,7 +708,7 @@ export function SystemSettingsDrawer() {
                 <Form.Item
                   label={t`Scopes`}
                   name="oidc_scopes"
-                  help={renderEnvHint('oidc_scopes')}
+                  extra={renderEnvHint('oidc_scopes')}
                 >
                   <Input
                     disabled={isOverridden('oidc_scopes')}
@@ -625,7 +724,7 @@ export function SystemSettingsDrawer() {
                   label={t`Auto-create users`}
                   name="oidc_auto_create_users"
                   valuePropName="checked"
-                  help={renderEnvHint('oidc_auto_create_users')}
+                  extra={renderEnvHint('oidc_auto_create_users')}
                 >
                   <Switch disabled={isOverridden('oidc_auto_create_users')} />
                 </Form.Item>
@@ -640,7 +739,7 @@ export function SystemSettingsDrawer() {
                       message: t`Required when auto-create is enabled`
                     }
                   ]}
-                  help={
+                  extra={
                     renderEnvHint('oidc_allowed_domains') || (
                       <Text type="secondary" style={{ fontSize: 11 }}>
                         {t`Comma-separated. Only these domains may auto-create accounts.`}
@@ -681,6 +780,46 @@ export function SystemSettingsDrawer() {
                 </Form.Item>
               </Col>
             </Row>
+
+            <Divider />
+
+            {/* Audit log */}
+            <Title level={5}>{t`Audit log`}</Title>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  label={t`Default retention (days)`}
+                  name="audit_logs_retention_days"
+                  tooltip={t`Applies to every workspace that has not set its own retention, and to deployment-level entries such as sign-ins. 0 keeps every entry forever.`}
+                  rules={[
+                    {
+                      validator: (_, value: number | null | undefined) => {
+                        if (value === null || value === undefined || value === 0) return Promise.resolve()
+                        if (value < AUDIT_LOG_MIN_RETENTION_DAYS || value > AUDIT_LOG_MAX_RETENTION_DAYS) {
+                          return Promise.reject(
+                            new Error(
+                              t`Use 0 to keep forever, or a value between ${AUDIT_LOG_MIN_RETENTION_DAYS} and ${AUDIT_LOG_MAX_RETENTION_DAYS}`
+                            )
+                          )
+                        }
+                        return Promise.resolve()
+                      }
+                    }
+                  ]}
+                >
+                  <InputNumber
+                    min={0}
+                    max={AUDIT_LOG_MAX_RETENTION_DAYS}
+                    style={{ width: '100%' }}
+                    placeholder={String(AUDIT_LOG_DEFAULT_RETENTION_DAYS)}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+
+            {/* Data retention defaults: saved on their own route, without a restart */}
+            <Divider />
+            <RetentionDefaultsSection />
           </Form>
         )}
       </Drawer>

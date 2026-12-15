@@ -28,11 +28,15 @@ export const UPDATE_BLOCK_TOOL: LLMTool = {
           attributes: {
             type: 'object',
             description:
-              'Styling attributes like backgroundColor, color, fontSize, align, paddingTop, paddingRight, paddingBottom, paddingLeft, borderRadius, width, href, src, alt, etc.'
+              'Styling attributes like backgroundColor, color, fontSize, align, paddingTop, paddingRight, paddingBottom, paddingLeft, borderRadius, width, href, src, alt, gutter (space between the columns of an mj-section), border (of social icons), etc.'
           },
           content: {
             type: 'string',
             description: 'Text or HTML content for blocks like mj-text, mj-button, mj-title, mj-preview'
+          },
+          display_condition: {
+            description:
+              'Show the block only when this condition on the template data holds (see Display Conditions); null removes it'
           }
         }
       }
@@ -149,7 +153,7 @@ export const SELECT_BLOCK_TOOL: LLMTool = {
 export const SET_EMAIL_TREE_TOOL: LLMTool = {
   name: 'setEmailTree',
   description:
-    'Replace the entire email structure with a new tree. Use this when building emails from scratch or making major structural changes. The tree must follow MJML hierarchy (mjml > mj-body > mj-section > mj-column > content).',
+    'Replace the entire email structure with a new tree. Use this when building emails from scratch or making major structural changes. The tree must follow MJML hierarchy (mjml > mj-body > mj-section > mj-column > content). For a marketing template the new tree must keep, or add, the compliance footer section with the {{ unsubscribe_url }} and {{ notification_center_url }} links.',
   input_schema: {
     type: 'object',
     properties: {
@@ -243,6 +247,15 @@ export interface EmailAIAgentCallbacks {
 }
 
 /**
+ * Render a single attribute value for the serialized tree summary.
+ * Returns undefined for falsy values so they are omitted, mirroring the
+ * truthiness check used when the summary is built.
+ */
+function displayAttribute(value: unknown): string | undefined {
+  return value ? String(value) : undefined
+}
+
+/**
  * Serialize the email tree for AI context
  * Simplifies the tree structure to reduce token usage while keeping essential info
  */
@@ -260,16 +273,35 @@ export function serializeEmailTree(tree: EmailBlock): string {
     }
 
     // Add key attributes
-    if (block.attributes) {
+    const attributes = block.attributes
+    if (attributes) {
       const keyAttrs: string[] = []
-      if (block.attributes.backgroundColor) keyAttrs.push(`bg: ${block.attributes.backgroundColor}`)
-      if (block.attributes.color) keyAttrs.push(`color: ${block.attributes.color}`)
-      if (block.attributes.width) keyAttrs.push(`width: ${block.attributes.width}`)
-      if (block.attributes.href) keyAttrs.push(`href: ${block.attributes.href}`)
-      if (block.attributes.src) keyAttrs.push(`src: ...`)
+      // Each MJML component has its own attribute shape, so a key is only read
+      // once `in` has proven it exists on the narrowed attribute bag.
+      if ('backgroundColor' in attributes) {
+        const backgroundColor = displayAttribute(attributes.backgroundColor)
+        if (backgroundColor) keyAttrs.push(`bg: ${backgroundColor}`)
+      }
+      if ('color' in attributes) {
+        const color = displayAttribute(attributes.color)
+        if (color) keyAttrs.push(`color: ${color}`)
+      }
+      if ('width' in attributes) {
+        const width = displayAttribute(attributes.width)
+        if (width) keyAttrs.push(`width: ${width}`)
+      }
+      if ('href' in attributes) {
+        const href = displayAttribute(attributes.href)
+        if (href) keyAttrs.push(`href: ${href}`)
+      }
+      if ('src' in attributes && attributes.src) keyAttrs.push(`src: ...`)
       if (keyAttrs.length > 0) {
         result += ` [${keyAttrs.join(', ')}]`
       }
+    }
+
+    if (block.display_condition) {
+      result += ` display_condition: ${JSON.stringify(block.display_condition)}`
     }
 
     // Recursively add children

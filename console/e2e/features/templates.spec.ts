@@ -1,9 +1,54 @@
+import type { Locator, Page } from '@playwright/test'
 import { test, expect, requestCapture } from '../fixtures/auth'
-import { waitForDrawer, waitForLoading } from '../fixtures/test-utils'
+import { waitForLoading } from '../fixtures/test-utils'
+import { API_PATTERNS } from '../fixtures/request-capture'
 import { testTemplateData } from '../fixtures/form-data'
 import { logCapturedRequests } from '../fixtures/payload-assertions'
 
 const WORKSPACE_ID = 'test-workspace'
+
+// The template drawer is a full-screen drawer: its dialog holds the 40px bar, whose title says
+// which template is open ("New template", or the name and its version).
+const templateDrawer = (page: Page, title: string | RegExp) =>
+  page
+    .getByRole('dialog')
+    .filter({ has: page.locator('[data-drawer-bar]') })
+    .filter({ has: page.getByTestId('template-bar-name').filter({ hasText: title }) })
+
+// A step of the bar's switch; the selected one carries antd's selected class.
+const step = (drawer: Locator, name: string) =>
+  drawer.locator('.ant-segmented-item').filter({ hasText: new RegExp(`^${name}`) })
+
+// The header's button; the empty state repeats it below the table.
+const newTemplateButton = (page: Page): Locator =>
+  page.getByRole('button', { name: 'New template', exact: true }).first()
+
+// The open drawer, whatever its bar's title says once a name is typed.
+const openDrawer = (page: Page) => page.getByRole('dialog').filter({ has: page.locator('[data-drawer-bar]') })
+
+// New template asks where to start first: Blank, here.
+const openCreateDrawer = async (page: Page) => {
+  await newTemplateButton(page).click()
+  await page.locator('[data-model="blank"]').click()
+  await expect(templateDrawer(page, 'New template')).toBeVisible()
+  return openDrawer(page)
+}
+
+// The row actions sit in the row's "More actions" menu.
+const rowAction = async (page: Page, action: string) => {
+  await page
+    .locator('.ant-table-row')
+    .first()
+    .getByRole('button', { name: 'More actions', exact: true })
+    .click()
+  await page.getByRole('menuitem', { name: action, exact: true }).click()
+}
+
+const openEditDrawer = async (page: Page) => {
+  await rowAction(page, 'Edit')
+  await expect(templateDrawer(page, /v\d+$/)).toBeVisible()
+  return openDrawer(page)
+}
 
 test.describe('Templates Feature', () => {
   test.describe('Page Load & Empty State', () => {
@@ -13,8 +58,10 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Page should load
-      await expect(page.locator('body')).toBeVisible()
+      const content = page.locator('main')
+      await expect(content.getByText('No templates found')).toBeVisible()
+      await expect(content.getByText('Create your first template to get started')).toBeVisible()
+      await expect(newTemplateButton(page)).toBeVisible()
     })
 
     test('loads templates page with data', async ({ authenticatedPageWithData }) => {
@@ -23,12 +70,25 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Should show templates in table or cards
-      const hasTable = (await page.locator('.ant-table').count()) > 0
-      const hasCards = (await page.locator('.ant-card').count()) > 0
-      const hasContent = (await page.locator('[class*="template"]').count()) > 0
+      // The mocked workspace owns three templates, all listed in the table
+      const rows = page.locator('.ant-table-row')
+      await expect(rows).toHaveCount(3)
+      for (const name of ['Welcome Email', 'Monthly Newsletter', 'Unsubscribe Confirmation']) {
+        await expect(page.locator('.ant-table').getByText(name, { exact: true })).toBeVisible()
+      }
 
-      expect(hasTable || hasCards || hasContent).toBe(true)
+      // Under the name: template.email.subject, then the subject preview
+      const welcomeRow = rows.filter({ hasText: 'Welcome Email' })
+      await expect(
+        welcomeRow.getByText('Welcome to {{workspace.name}}! · Your account is ready', {
+          exact: true
+        })
+      ).toBeVisible()
+
+      // Used in: what templates.usage counts for each template
+      const newsletterRow = rows.filter({ hasText: 'Monthly Newsletter' })
+      await expect(newsletterRow.getByText('1 broadcast', { exact: true })).toBeVisible()
+      await expect(welcomeRow.getByText('Not in use', { exact: true })).toBeVisible()
     })
   })
 
@@ -39,19 +99,12 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Click add/create button
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer, modal, or navigation
-      await page.waitForTimeout(500)
-
-      // Should show form or navigate to editor
-      const hasDrawer = (await page.locator('.ant-drawer-content').count()) > 0
-      const hasModal = (await page.locator('.ant-modal-content').count()) > 0
-      const urlChanged = page.url().includes('new') || page.url().includes('create')
-
-      expect(hasDrawer || hasModal || urlChanged).toBe(true)
+      // The drawer opens on its Settings step; every step can be opened from the bar
+      await expect(step(drawer, 'Settings')).toHaveClass(/ant-segmented-item-selected/)
+      await expect(step(drawer, 'Content')).toBeVisible()
+      await expect(drawer.getByRole('button', { name: 'Create template' })).toBeVisible()
     })
 
     test('fills template form fields', async ({ authenticatedPage }) => {
@@ -60,36 +113,24 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Click add button
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
-
-      // Step 1: Settings tab - fill required fields
-      // Fill template name (required) - find visible text input
-      const nameInput = page.locator('.ant-drawer-content input:visible').first()
+      // Naming a new template derives its API id
+      const nameInput = drawer.getByLabel('Template name')
       await nameInput.fill('Test Email Template')
-
-      // Verify name input has the value
       await expect(nameInput).toHaveValue('Test Email Template')
+      await expect(drawer.getByLabel('Template ID (utm_content)')).toHaveValue(
+        'test-email-template'
+      )
 
-      // Select category (required) - find the category select
-      const categorySelect = page.locator('.ant-drawer-content .ant-select').first()
-      await categorySelect.click()
-      await page.waitForTimeout(300)
+      // Category is a required choice, and picking one shows it back
+      await drawer.getByLabel('Category').click()
+      await page.locator('.ant-select-item-option').filter({ hasText: 'Marketing' }).click()
+      await expect(
+        drawer.locator('.ant-form-item').filter({ hasText: 'Category' }).locator('.ant-select-content')
+      ).toHaveText('Marketing')
 
-      // Check if category options are visible
-      const categoryOptions = page.locator('.ant-select-item-option')
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _optionCount = await categoryOptions.count()
-
-      // Verify drawer is still open and form is interactive
-      await expect(page.locator('.ant-drawer-content')).toBeVisible()
-
-      // Verify Next button is visible
-      await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
+      await expect(drawer.getByRole('button', { name: 'Create template' })).toBeVisible()
     })
 
     test('views template details', async ({ authenticatedPageWithData }) => {
@@ -98,15 +139,25 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Click on a template
-      const templateItem = page.locator('.ant-table-row, .ant-card').first()
-      if ((await templateItem.count()) > 0) {
-        await templateItem.click()
+      // The row's Preview button opens the template's own drawer, titled after it
+      await page
+        .locator('.ant-table-row')
+        .filter({ hasText: 'Welcome Email' })
+        .getByRole('button', { name: 'Preview', exact: true })
+        .click()
 
-        // Should show template details or editor
-        await page.waitForTimeout(500)
-        await expect(page.locator('body')).toBeVisible()
-      }
+      // Its title also names the version and category after the name: « Welcome Email v1 · … »
+      const preview = page.getByRole('dialog', { name: /^Welcome Email/ })
+      await expect(preview).toBeVisible()
+      await expect(preview.getByText('From', { exact: true })).toBeVisible()
+      // The compile mock returns no rendered subject, so the drawer falls back to the
+      // template's own email payload for both the subject and its preview line
+      await expect(preview.getByText('Subject', { exact: true })).toBeVisible()
+      await expect(
+        preview.getByText('Welcome to {{workspace.name}}!', { exact: true })
+      ).toBeVisible()
+      await expect(preview.getByText('Subject preview', { exact: true })).toBeVisible()
+      await expect(preview.getByText('Your account is ready', { exact: true })).toBeVisible()
     })
   })
 
@@ -117,18 +168,12 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      await page.waitForTimeout(500)
-
-      // Form/editor should be visible
-      const hasDrawer = (await page.locator('.ant-drawer-content').count()) > 0
-      const hasModal = (await page.locator('.ant-modal-content').count()) > 0
-      const urlChanged = page.url().includes('new') || page.url().includes('create')
-
-      expect(hasDrawer || hasModal || urlChanged).toBe(true)
+      const nameInput = drawer.getByLabel('Template name')
+      await expect(nameInput).toBeVisible()
+      await expect(nameInput).toHaveValue('')
+      await expect(nameInput).toHaveAttribute('placeholder', 'i.e: Welcome Email')
     })
 
     test('shows subject field', async ({ authenticatedPage }) => {
@@ -137,17 +182,11 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      await page.waitForTimeout(500)
-
-      // Subject field might be visible - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _subjectInput = page.locator('input[name="subject"], input[placeholder*="subject" i]')
-      // Either subject exists or we're on a simpler form
-      await expect(page.locator('body')).toBeVisible()
+      // Both lines the inbox shows are in the Envelope card of the Settings step
+      await expect(drawer.getByLabel('Subject', { exact: true })).toBeVisible()
+      await expect(drawer.getByLabel('Preview text', { exact: true })).toBeVisible()
     })
   })
 
@@ -158,53 +197,42 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      await page.waitForTimeout(500)
+      await drawer.getByLabel('Category').click()
 
-      // Category select might be visible - locator created for potential future assertions
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const _categorySelect = page.locator('.ant-select').filter({
-        has: page.locator('text=category, text=Category, text=Type')
-      })
-
-      // Form should be visible regardless
-      await expect(page.locator('.ant-drawer-content, .ant-modal-content, form').first()).toBeVisible()
+      // The full list of template categories is offered
+      const options = page.locator('.ant-select-item-option')
+      await expect(options).toHaveCount(7)
+      for (const category of [
+        'Marketing',
+        'Transactional',
+        'Welcome',
+        'Opt-in',
+        'Unsubscribe',
+        'Bounce',
+        'Blocklist'
+      ]) {
+        await expect(options.filter({ hasText: category })).toBeVisible()
+      }
     })
   })
 
   test.describe('Edit Form Prefill', () => {
-    test('edit template drawer shows existing template name', async ({ authenticatedPageWithData }) => {
+    test('edit template drawer shows existing template name', async ({
+      authenticatedPageWithData
+    }) => {
       const page = authenticatedPageWithData
 
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Templates page has action buttons in each row
-      // Find the first row and click the edit (pencil) button - it's typically the second button
-      const templateRow = page.locator('.ant-table-row').first()
-      if ((await templateRow.count()) > 0) {
-        // Look for action buttons in the row - usually icons for preview, edit, duplicate, delete
-        const actionButtons = templateRow.locator('button')
-        const buttonCount = await actionButtons.count()
+      const drawer = await openEditDrawer(page)
 
-        if (buttonCount >= 2) {
-          // The edit button is typically the second one (after preview)
-          await actionButtons.nth(1).click()
-
-          // Wait for drawer to open
-          await waitForDrawer(page)
-
-          // Verify the name input is prefilled with the existing template name
-          const nameInput = page.locator('.ant-drawer-content input:visible').first()
-          const inputValue = await nameInput.inputValue()
-
-          // Name should not be empty - should be prefilled (e.g., "Welcome Email")
-          expect(inputValue.length).toBeGreaterThan(0)
-        }
-      }
+      await expect(drawer.getByLabel('Template name')).toHaveValue('Welcome Email')
+      // An existing template keeps its id, which is why the field is locked
+      await expect(drawer.getByLabel('Template ID (utm_content)')).toHaveValue('tpl-1')
+      await expect(drawer.getByLabel('Template ID (utm_content)')).toBeDisabled()
     })
 
     test('edit template preserves category selection', async ({ authenticatedPageWithData }) => {
@@ -213,25 +241,11 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      const templateRow = page.locator('.ant-table-row').first()
-      if ((await templateRow.count()) > 0) {
-        const actionButtons = templateRow.locator('button')
-        const buttonCount = await actionButtons.count()
+      const drawer = await openEditDrawer(page)
 
-        if (buttonCount >= 2) {
-          await actionButtons.nth(1).click()
-          await waitForDrawer(page)
-
-          // Category select should have a value selected
-          const categorySelect = page.locator('.ant-drawer-content .ant-select').first()
-          if ((await categorySelect.count()) > 0) {
-            await expect(categorySelect).toBeVisible()
-            // The select should show a selected value (not empty placeholder)
-            const selectText = await categorySelect.textContent()
-            expect(selectText?.length).toBeGreaterThan(0)
-          }
-        }
-      }
+      await expect(
+        drawer.locator('.ant-form-item').filter({ hasText: 'Category' }).locator('.ant-select-content')
+      ).toHaveText('Welcome')
     })
 
     test('edit template preserves subject line', async ({ authenticatedPageWithData }) => {
@@ -240,23 +254,12 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      const templateRow = page.locator('.ant-table-row').first()
-      if ((await templateRow.count()) > 0) {
-        const actionButtons = templateRow.locator('button')
-        const buttonCount = await actionButtons.count()
+      const drawer = await openEditDrawer(page)
 
-        if (buttonCount >= 2) {
-          await actionButtons.nth(1).click()
-          await waitForDrawer(page)
-
-          // Look for subject input - may need to navigate to second step or be on first page
-          const subjectInput = page.locator('.ant-drawer-content input[placeholder*="subject" i], .ant-drawer-content input[name="subject"]')
-          if ((await subjectInput.count()) > 0) {
-            // Subject might be empty for some templates, but field should be accessible
-            await expect(subjectInput).toBeVisible()
-          }
-        }
-      }
+      // The drawer seeds the subject from template.email.subject
+      await expect(drawer.getByLabel('Subject', { exact: true })).toHaveValue(
+        'Welcome to {{workspace.name}}!'
+      )
     })
 
     test('edit template preserves from email', async ({ authenticatedPageWithData }) => {
@@ -265,22 +268,14 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      const templateRow = page.locator('.ant-table-row').first()
-      if ((await templateRow.count()) > 0) {
-        const actionButtons = templateRow.locator('button')
-        const buttonCount = await actionButtons.count()
+      const drawer = await openEditDrawer(page)
 
-        if (buttonCount >= 2) {
-          await actionButtons.nth(1).click()
-          await waitForDrawer(page)
-
-          // Look for from email input
-          const fromEmailInput = page.locator('.ant-drawer-content input[placeholder*="from" i], .ant-drawer-content input[name*="from"]')
-          if ((await fromEmailInput.count()) > 0) {
-            await expect(fromEmailInput.first()).toBeVisible()
-          }
-        }
-      }
+      // There is no from-address field: the sender comes from the workspace email provider, so
+      // the editable half of the sender is the reply-to and the provider's custom sender.
+      await expect(drawer.getByText('Envelope', { exact: true })).toBeVisible()
+      await expect(drawer.getByLabel('Reply to', { exact: true })).toBeVisible()
+      await expect(drawer.getByLabel('Sender', { exact: true })).toBeVisible()
+      await expect(drawer.getByText('Custom sender, from the transactional email provider')).toBeVisible()
     })
   })
 
@@ -291,20 +286,23 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
+      // Saving an untouched template from its Content step reports every required field of the
+      // Settings step, opens it and marks it in the bar, and nothing is sent.
+      await step(drawer, 'Content').click()
+      await drawer.getByRole('button', { name: 'Create template' }).click()
 
-      // Verify drawer is visible with form elements
-      await expect(page.locator('.ant-drawer-content')).toBeVisible()
-
-      // The form should have a Next button visible
-      await expect(page.getByRole('button', { name: 'Next' })).toBeVisible()
-
-      // Test passes - form is interactive and ready for validation testing
+      await expect(step(drawer, 'Settings')).toHaveClass(/ant-segmented-item-selected/)
+      await expect(step(drawer, 'Settings').locator('[data-step-error]')).toBeVisible()
+      await expect(drawer.locator('.ant-form-item-explain-error')).toHaveText([
+        'Please enter Template name',
+        'ID must contain only lowercase letters, numbers, underscores, and hyphens',
+        'Please enter Category',
+        'Please enter Subject',
+        'Please enter Preview text'
+      ])
+      expect(requestCapture.getRequestCount(API_PATTERNS.TEMPLATE_CREATE)).toBe(0)
     })
 
     test('shows form with required subject field', async ({ authenticatedPage }) => {
@@ -313,20 +311,11 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Click add button or "Create Template" button
-      const addButton = page.getByRole('button', { name: /add|create|new|template/i })
-      await addButton.first().click()
+      const drawer = await openCreateDrawer(page)
 
-      // Wait for drawer to open
-      await waitForDrawer(page)
-
-      // Verify drawer is visible with form elements
-      await expect(page.locator('.ant-drawer-content')).toBeVisible()
-
-      // The form should have fields visible
-      const visibleInputs = page.locator('.ant-drawer-content input:visible')
-      const inputCount = await visibleInputs.count()
-      expect(inputCount).toBeGreaterThan(0)
+      // The subject is marked required and starts empty
+      await expect(drawer.locator('label.ant-form-item-required[for="email_subject"]')).toBeVisible()
+      await expect(drawer.getByLabel('Subject', { exact: true })).toHaveValue('')
     })
   })
 
@@ -338,12 +327,13 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/`)
       await waitForLoading(page)
 
-      // Click templates link in sidebar
-      const templatesLink = page.locator('a[href*="templates"], [data-menu-id*="templates"]').first()
-      await templatesLink.click()
+      // Templates lives under the collapsed "Content" group of the sidebar
+      await page.getByRole('menuitem', { name: 'Content' }).click()
+      await page.getByRole('link', { name: 'Templates' }).click()
 
       // Should be on templates page
       await expect(page).toHaveURL(/templates/)
+      await expect(newTemplateButton(page)).toBeVisible()
     })
 
     test('can close create form', async ({ authenticatedPage }) => {
@@ -352,21 +342,12 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      await addButton.click()
+      const drawer = await openCreateDrawer(page)
 
-      await page.waitForTimeout(500)
-
-      // Close it
-      const closeButton = page.locator('.ant-drawer-close, .ant-modal-close')
-      if ((await closeButton.count()) > 0) {
-        await closeButton.first().click()
-      } else {
-        await page.keyboard.press('Escape')
-      }
-
-      await page.waitForTimeout(500)
+      // The drawer is deliberately not dismissible by mask or keyboard, only by its own controls;
+      // untouched, it closes without asking
+      await drawer.locator('[data-drawer-bar]').getByRole('button', { name: 'Close', exact: true }).click()
+      await expect(drawer).toBeHidden()
     })
   })
 
@@ -377,80 +358,48 @@ test.describe('Templates Feature', () => {
       await page.goto(`/console/workspace/${WORKSPACE_ID}/templates`)
       await waitForLoading(page)
 
-      // Open create form
-      const addButton = page.getByRole('button', { name: /add|create|new/i })
-      if ((await addButton.count()) === 0) return
+      const drawer = await openCreateDrawer(page)
 
-      await addButton.click()
+      // Step 1: settings
+      await drawer.getByLabel('Template name').fill(testTemplateData.name)
+      await drawer.getByLabel('Template ID (utm_content)').fill(testTemplateData.id)
+      await drawer.getByLabel('Category').click()
+      await page.locator('.ant-select-item-option').filter({ hasText: 'Marketing' }).click()
+      await drawer.getByLabel('Subject', { exact: true }).fill(testTemplateData.subject)
+      await drawer
+        .getByLabel('Preview text', { exact: true })
+        .fill(testTemplateData.subject_preview!)
 
-      // Wait for drawer/modal to open
-      await page.waitForTimeout(500)
-      const drawer = page.locator('.ant-drawer-content, .ant-modal-content').first()
-      if ((await drawer.count()) === 0) return
+      // Step 2: the email itself, which starts from the default blocks
+      await step(drawer, 'Content').click()
+      await expect(step(drawer, 'Content')).toHaveClass(/ant-segmented-item-selected/)
+      await drawer.getByRole('button', { name: 'Create template' }).click()
 
-      // Fill template name - use label to find the correct input
-      const nameInput = page.getByLabel('Template name', { exact: false })
-      if ((await nameInput.count()) > 0) {
-        await nameInput.fill(testTemplateData.name)
-      } else {
-        // Fallback: find the first text input in the drawer that's not readonly
-        const drawerInputs = page.locator('.ant-drawer-content input[type="text"]:not([readonly])')
-        if ((await drawerInputs.count()) > 0) {
-          await drawerInputs.first().fill(testTemplateData.name)
-        }
-      }
-
-      // Select category - find the category form item specifically
-      const categoryFormItem = page.locator('.ant-form-item').filter({ hasText: 'Category' }).first()
-      if ((await categoryFormItem.count()) > 0) {
-        const categorySelect = categoryFormItem.locator('.ant-select')
-        if ((await categorySelect.count()) > 0) {
-          await categorySelect.click()
-          await page.locator('.ant-select-dropdown').waitFor({ state: 'visible' })
-          const option = page.locator('.ant-select-item-option').filter({ hasText: /marketing|transactional/i }).first()
-          if ((await option.count()) > 0) {
-            await option.click()
-          } else {
-            await page.keyboard.press('Escape')
-          }
-        }
-      }
-
-      // Wait for validation to pass (ID check)
-      await page.waitForTimeout(500)
-
-      // Verify form data is filled correctly before proceeding
-      await expect(nameInput).toHaveValue(testTemplateData.name)
-
-      // The template drawer is a multi-step wizard
-      // Click Next to proceed to step 2 (this triggers validation)
-      const nextButton = page.getByRole('button', { name: 'Next' })
-      if ((await nextButton.count()) > 0 && (await nextButton.isEnabled())) {
-        await nextButton.click()
-        await page.waitForTimeout(500)
-
-        // If we're on step 2, the form is valid and we've verified the settings tab works
-        const step2 = page.locator('text=2. Template')
-        if ((await step2.count()) > 0) {
-          // Step 2 is the template editor - we can verify settings were accepted
-          // The actual template create API call happens when the full form is submitted
-          // For this test, we just verify the form data was accepted
-
-          // Go back to verify our data is preserved
-          const prevButton = page.locator('.ant-tabs-tab').filter({ hasText: '1. Settings' })
-          if ((await prevButton.count()) > 0) {
-            await prevButton.click()
-            await page.waitForTimeout(300)
-            await expect(nameInput).toHaveValue(testTemplateData.name)
-          }
-        }
-      }
-
-      // Log captured requests for debugging
+      await expect
+        .poll(() => requestCapture.getRequestCount(API_PATTERNS.TEMPLATE_CREATE))
+        .toBeGreaterThan(0)
       logCapturedRequests(requestCapture)
 
-      // Note: Template creation requires completing the multi-step wizard
-      // This test verifies the settings form is filled correctly
+      // Verify the create request carried what was typed in
+      const request = requestCapture.getLastRequest(API_PATTERNS.TEMPLATE_CREATE)
+      expect(request?.body, 'Template create body should not be empty').toBeTruthy()
+      const body = request!.body as {
+        name?: string
+        id?: string
+        category?: string
+        channel?: string
+        email?: { subject?: string; subject_preview?: string; editor_mode?: string }
+      }
+      expect(body.name).toBe(testTemplateData.name)
+      expect(body.id).toBe(testTemplateData.id)
+      expect(body.category).toBe(testTemplateData.category)
+      expect(body.channel).toBe('email')
+      expect(body.email?.subject).toBe(testTemplateData.subject)
+      expect(body.email?.subject_preview).toBe(testTemplateData.subject_preview)
+      expect(body.email?.editor_mode).toBe('visual')
+
+      // And the drawer closes on success
+      await expect(drawer).toBeHidden()
     })
   })
 })

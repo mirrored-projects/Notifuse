@@ -4,7 +4,7 @@
     description: |
       Retrieves a paginated list of contacts with optional filtering. All contact fields are always returned.
 
-      **Filtering**: Use filters to search for contacts. Text filters (email, external_id, first_name, last_name, full_name, phone, country, language) use case-insensitive partial matching (ILIKE).
+      **Filtering**: Use `search` to match email, names and external ID at once, or filters on single fields. Text filters (email, external_id, first_name, last_name, full_name, phone, country, language) use case-insensitive partial matching (ILIKE).
 
       **List filtering**: Use `list_id` and/or `contact_list_status` to filter contacts by list membership.
 
@@ -24,6 +24,17 @@
           type: string
         description: The ID of the workspace
         example: ws_1234567890
+      - name: search
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 100
+        description: |
+          Search across email, first name, last name, full name, first and last name together ("Jane Doe") and
+          external ID (case-insensitive partial match).
+          Leading and trailing spaces are ignored; `%` and `_` are matched literally. At most 100 characters.
+        example: john
       - name: email
         in: query
         required: false
@@ -100,6 +111,22 @@
             - complained
         description: Filter by subscription status within the list
         example: active
+      - name: tracking_opens_consent
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [granted, denied, unknown]
+        description: Filter by the contact's open tracking choice; `unknown` matches contacts with none recorded
+        example: denied
+      - name: tracking_clicks_consent
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [granted, denied, unknown]
+        description: Filter by the contact's click tracking choice; `unknown` matches contacts with none recorded
+        example: unknown
       - name: segments[]
         in: query
         required: false
@@ -460,7 +487,12 @@
 /api/contacts.delete:
   post:
     summary: Delete a contact
-    description: Deletes a contact from the workspace by email address. This action is permanent and cannot be undone.
+    description: |
+      Deletes a contact from the workspace by email address. This action is permanent and cannot be undone.
+
+      The contact, their list subscriptions, timeline, custom events, segment memberships and automation journeys are deleted. Their messages are kept for newsletter statistics, with the address, the message data, cc, bcc, subject and error texts removed. Attachment files that only this contact received are deleted.
+
+      The lists the contact unsubscribed from, bounced on or complained about are remembered for 3 years as a keyed hash of the address, with nothing else. If the address comes back (an import, an upsert, a form), those statuses are put back on the lists that still exist. Set `forget_opt_outs` to `true` to keep nothing.
     operationId: deleteContact
     security:
       - BearerAuth: []

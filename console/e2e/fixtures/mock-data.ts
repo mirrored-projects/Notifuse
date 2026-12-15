@@ -31,6 +31,9 @@ export const mockUserMeResponse = {
 // CONTACTS
 // ============================================
 
+// Shaped after the Contact interface in src/services/api/contacts.ts: `contact_lists`
+// is a required field there, and the contacts table reads `record.contact_lists.map`
+// unconditionally, so a contact without it crashes the whole table.
 export const mockContacts = [
   {
     id: 'contact-1',
@@ -50,7 +53,16 @@ export const mockContacts = [
     custom_string_1: 'Acme Corp',
     custom_string_2: 'Pro',
     created_at: '2024-01-15T10:30:00Z',
-    updated_at: '2024-01-20T14:00:00Z'
+    updated_at: '2024-01-20T14:00:00Z',
+    contact_lists: [
+      {
+        email: 'john@example.com',
+        list_id: 'list-1',
+        status: 'active',
+        created_at: '2024-01-15T10:30:00Z',
+        updated_at: '2024-01-15T10:30:00Z'
+      }
+    ]
   },
   {
     id: 'contact-2',
@@ -70,7 +82,23 @@ export const mockContacts = [
     custom_string_1: 'TechCo',
     custom_string_2: 'Enterprise',
     created_at: '2024-01-10T08:00:00Z',
-    updated_at: '2024-01-18T09:30:00Z'
+    updated_at: '2024-01-18T09:30:00Z',
+    contact_lists: [
+      {
+        email: 'jane@example.com',
+        list_id: 'list-1',
+        status: 'active',
+        created_at: '2024-01-10T08:00:00Z',
+        updated_at: '2024-01-10T08:00:00Z'
+      },
+      {
+        email: 'jane@example.com',
+        list_id: 'list-2',
+        status: 'unsubscribed',
+        created_at: '2024-01-10T08:00:00Z',
+        updated_at: '2024-01-18T09:30:00Z'
+      }
+    ]
   },
   {
     id: 'contact-3',
@@ -90,7 +118,8 @@ export const mockContacts = [
     custom_string_1: 'StartupInc',
     custom_string_2: 'Free',
     created_at: '2024-01-05T12:00:00Z',
-    updated_at: '2024-01-16T16:45:00Z'
+    updated_at: '2024-01-16T16:45:00Z',
+    contact_lists: []
   }
 ]
 
@@ -167,30 +196,98 @@ export const mockEmptyLists = {
   lists: []
 }
 
+// Per-list subscriber counts served by /api/lists.stats, which the list cards query
+// separately from /api/lists.list.
+export const mockListStats: Record<string, Record<string, number>> = {
+  'list-1': {
+    total_active: 150,
+    total_pending: 25,
+    total_unsubscribed: 10,
+    total_bounced: 3,
+    total_complained: 1
+  },
+  'list-2': {
+    total_active: 320,
+    total_pending: 0,
+    total_unsubscribed: 45,
+    total_bounced: 8,
+    total_complained: 2
+  },
+  'list-3': {
+    total_active: 50,
+    total_pending: 5,
+    total_unsubscribed: 2,
+    total_bounced: 0,
+    total_complained: 0
+  }
+}
+
+export const emptyListStats = {
+  total_active: 0,
+  total_pending: 0,
+  total_unsubscribed: 0,
+  total_bounced: 0,
+  total_complained: 0
+}
+
 // ============================================
 // TEMPLATES
 // ============================================
 
+// The smallest tree the email builder accepts: an mjml root wrapping a single text
+// block, mirroring the EmailBlock union in src/components/email_builder/types.ts.
+// EmailTemplate.visual_editor_tree is required, and the drawer reads it to seed the
+// editor, so every mocked email carries a real one instead of a placeholder.
+const mockEmailTree = (slug: string, text: string) => ({
+  id: `mjml-${slug}`,
+  type: 'mjml',
+  children: [
+    {
+      id: `body-${slug}`,
+      type: 'mj-body',
+      children: [
+        {
+          id: `section-${slug}`,
+          type: 'mj-section',
+          children: [
+            {
+              id: `column-${slug}`,
+              type: 'mj-column',
+              children: [
+                {
+                  id: `text-${slug}`,
+                  type: 'mj-text',
+                  content: text
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+})
+
+// Shaped after the Template interface in src/services/api/template.ts: the email payload
+// is nested under `email` (subject, subject_preview, reply_to, compiled_preview,
+// visual_editor_tree, editor_mode), which is what the templates table's Subject column and
+// CreateTemplateDrawer.showDrawer() read. A template carrying a top-level `subject` lists
+// with an empty Subject column and edits as if it had no email at all.
 export const mockTemplates = [
   {
     id: 'tpl-1',
     name: 'Welcome Email',
-    description: 'Sent when a new subscriber joins',
+    version: 1,
+    channel: 'email',
     category: 'welcome',
-    subject: 'Welcome to {{workspace.name}}!',
-    mjml: `<mjml>
-  <mj-body>
-    <mj-section>
-      <mj-column>
-        <mj-text>Welcome, {{contact.first_name}}!</mj-text>
-      </mj-column>
-    </mj-section>
-  </mj-body>
-</mjml>`,
-    html: '<html><body><p>Welcome!</p></body></html>',
-    from_email: 'hello@example.com',
-    from_name: 'Test Workspace',
-    reply_to: 'support@example.com',
+    email: {
+      editor_mode: 'visual',
+      subject: 'Welcome to {{workspace.name}}!',
+      subject_preview: 'Your account is ready',
+      reply_to: 'support@example.com',
+      compiled_preview: '<html><body><p>Welcome!</p></body></html>',
+      visual_editor_tree: mockEmailTree('welcome', 'Welcome, {{contact.first_name}}!')
+    },
     utm_source: 'email',
     utm_medium: 'newsletter',
     utm_campaign: 'welcome',
@@ -200,22 +297,19 @@ export const mockTemplates = [
   {
     id: 'tpl-2',
     name: 'Monthly Newsletter',
-    description: 'Monthly product updates',
+    version: 1,
+    channel: 'email',
     category: 'marketing',
-    subject: '{{workspace.name}} Newsletter - {{date}}',
-    mjml: `<mjml>
-  <mj-body>
-    <mj-section>
-      <mj-column>
-        <mj-text>Hello {{contact.first_name}}, here are our updates!</mj-text>
-      </mj-column>
-    </mj-section>
-  </mj-body>
-</mjml>`,
-    html: '<html><body><p>Newsletter</p></body></html>',
-    from_email: 'newsletter@example.com',
-    from_name: 'Test Workspace',
-    reply_to: null,
+    email: {
+      editor_mode: 'visual',
+      subject: '{{workspace.name}} Newsletter - {{date}}',
+      subject_preview: 'This month at a glance',
+      compiled_preview: '<html><body><p>Newsletter</p></body></html>',
+      visual_editor_tree: mockEmailTree(
+        'newsletter',
+        'Hello {{contact.first_name}}, here are our updates!'
+      )
+    },
     utm_source: 'email',
     utm_medium: 'newsletter',
     utm_campaign: 'monthly',
@@ -225,25 +319,16 @@ export const mockTemplates = [
   {
     id: 'tpl-3',
     name: 'Unsubscribe Confirmation',
-    description: 'Confirms unsubscription',
+    version: 1,
+    channel: 'email',
     category: 'transactional',
-    subject: "You've been unsubscribed",
-    mjml: `<mjml>
-  <mj-body>
-    <mj-section>
-      <mj-column>
-        <mj-text>We're sorry to see you go!</mj-text>
-      </mj-column>
-    </mj-section>
-  </mj-body>
-</mjml>`,
-    html: '<html><body><p>Unsubscribed</p></body></html>',
-    from_email: 'hello@example.com',
-    from_name: 'Test Workspace',
-    reply_to: null,
-    utm_source: null,
-    utm_medium: null,
-    utm_campaign: null,
+    email: {
+      editor_mode: 'visual',
+      subject: "You've been unsubscribed",
+      subject_preview: 'You will not hear from us again',
+      compiled_preview: '<html><body><p>Unsubscribed</p></body></html>',
+      visual_editor_tree: mockEmailTree('unsubscribe', "We're sorry to see you go!")
+    },
     created_at: '2024-01-08T00:00:00Z',
     updated_at: '2024-01-12T00:00:00Z'
   }
@@ -257,6 +342,15 @@ export const mockEmptyTemplates = {
   templates: []
 }
 
+// templates.usage: the monthly newsletter is the variation of one broadcast
+export const mockTemplatesUsage = {
+  usage: { 'tpl-2': { broadcasts: 1 } },
+  references: [{ type: 'broadcast', id: 'bc-1', name: 'November newsletter', status: 'draft' }],
+  hidden_types: []
+}
+
+export const mockEmptyTemplatesUsage = { usage: {}, references: [], hidden_types: [] }
+
 export const mockCompiledTemplate = {
   html: '<html><body><p>Welcome, John!</p></body></html>'
 }
@@ -265,92 +359,103 @@ export const mockCompiledTemplate = {
 // BROADCASTS
 // ============================================
 
+// Shaped after the Broadcast interface in src/services/api/broadcast.ts: the page
+// reads test_settings.variations unconditionally, so a broadcast without
+// test_settings crashes the whole list.
 export const mockBroadcasts = [
   {
     id: 'bc-1',
+    workspace_id: 'test-workspace',
     name: 'January Newsletter',
-    description: 'Monthly newsletter for January',
+    channel_type: 'email',
     status: 'draft',
-    template_id: 'tpl-2',
     audience: {
-      type: 'list',
-      list_ids: ['list-1']
+      list: 'list-1',
+      segments: [],
+      exclude_unsubscribed: true
     },
-    schedule: null,
-    ab_test: null,
-    stats: {
-      recipients: 0,
-      sent: 0,
-      delivered: 0,
-      opened: 0,
-      clicked: 0,
-      bounced: 0,
-      unsubscribed: 0
+    schedule: {
+      is_scheduled: false,
+      use_recipient_timezone: false
     },
+    test_settings: {
+      enabled: false,
+      sample_percentage: 0,
+      auto_send_winner: false,
+      variations: [{ variation_name: 'A', template_id: 'tpl-2' }]
+    },
+    utm_parameters: {
+      source: 'notifuse',
+      medium: 'email',
+      campaign: 'january-newsletter'
+    },
+    test_phase_recipient_count: 0,
+    winner_phase_recipient_count: 0,
     created_at: '2024-01-20T00:00:00Z',
     updated_at: '2024-01-20T00:00:00Z'
   },
   {
     id: 'bc-2',
+    workspace_id: 'test-workspace',
     name: 'Product Launch',
-    description: 'New feature announcement',
-    status: 'sent',
-    template_id: 'tpl-2',
+    channel_type: 'email',
+    status: 'processed',
     audience: {
-      type: 'segment',
-      segment_ids: ['seg-1']
+      list: 'list-2',
+      segments: ['seg-1'],
+      exclude_unsubscribed: true
     },
     schedule: {
-      scheduled_at: '2024-01-15T10:00:00Z',
-      timezone: 'UTC'
+      is_scheduled: true,
+      scheduled_date: '2024-01-15',
+      scheduled_time: '10:00',
+      timezone: 'UTC',
+      use_recipient_timezone: false
     },
-    ab_test: null,
-    stats: {
-      recipients: 500,
-      sent: 500,
-      delivered: 485,
-      opened: 250,
-      clicked: 75,
-      bounced: 15,
-      unsubscribed: 3
+    test_settings: {
+      enabled: false,
+      sample_percentage: 0,
+      auto_send_winner: false,
+      variations: [{ variation_name: 'A', template_id: 'tpl-2' }]
     },
-    sent_at: '2024-01-15T10:00:00Z',
+    test_phase_recipient_count: 0,
+    winner_phase_recipient_count: 500,
     created_at: '2024-01-10T00:00:00Z',
-    updated_at: '2024-01-15T10:30:00Z'
+    updated_at: '2024-01-15T10:30:00Z',
+    started_at: '2024-01-15T10:00:00Z',
+    completed_at: '2024-01-15T10:30:00Z'
   },
   {
     id: 'bc-3',
+    workspace_id: 'test-workspace',
     name: 'A/B Test Campaign',
-    description: 'Testing subject lines',
+    channel_type: 'email',
     status: 'scheduled',
-    template_id: 'tpl-2',
     audience: {
-      type: 'list',
-      list_ids: ['list-2']
+      list: 'list-2',
+      segments: [],
+      exclude_unsubscribed: true
     },
     schedule: {
-      scheduled_at: '2024-02-01T09:00:00Z',
-      timezone: 'UTC'
+      is_scheduled: true,
+      scheduled_date: '2024-02-01',
+      scheduled_time: '09:00',
+      timezone: 'UTC',
+      use_recipient_timezone: false
     },
-    ab_test: {
+    test_settings: {
       enabled: true,
-      test_percentage: 20,
+      sample_percentage: 20,
+      auto_send_winner: true,
+      auto_send_winner_metric: 'open_rate',
+      test_duration_hours: 4,
       variations: [
-        { id: 'var-a', subject: 'Check out our new features!', weight: 50 },
-        { id: 'var-b', subject: 'You wont believe what we just launched', weight: 50 }
-      ],
-      winner_criteria: 'open_rate',
-      winner_wait_hours: 4
+        { variation_name: 'A', template_id: 'tpl-1' },
+        { variation_name: 'B', template_id: 'tpl-2' }
+      ]
     },
-    stats: {
-      recipients: 0,
-      sent: 0,
-      delivered: 0,
-      opened: 0,
-      clicked: 0,
-      bounced: 0,
-      unsubscribed: 0
-    },
+    test_phase_recipient_count: 0,
+    winner_phase_recipient_count: 0,
     created_at: '2024-01-25T00:00:00Z',
     updated_at: '2024-01-25T00:00:00Z'
   }
@@ -358,31 +463,37 @@ export const mockBroadcasts = [
 
 export const mockBroadcastsResponse = {
   broadcasts: mockBroadcasts,
-  total: 3
+  total_count: 3
 }
 
 export const mockEmptyBroadcasts = {
   broadcasts: [],
-  total: 0
+  total_count: 0
 }
 
 // ============================================
 // TRANSACTIONAL NOTIFICATIONS
 // ============================================
 
+// Shaped after the TransactionalNotification interface in
+// src/services/api/transactional_notifications.ts: the template lives under
+// channels.email.template_id and the UTM/tracking fields under tracking_settings.
 export const mockTransactionalNotifications = [
   {
     id: 'transactional-1',
     name: 'Password Reset',
     description: 'Sent when user requests password reset',
-    template_id: 'tpl-1',
-    tracking: {
-      opens: true,
-      clicks: true
+    channels: {
+      email: { template_id: 'tpl-1' }
     },
-    utm_source: 'email',
-    utm_medium: 'transactional',
-    utm_campaign: 'password-reset',
+    tracking_settings: {
+      enable_tracking: true,
+      tracking_mode: 'inherit',
+      utm_source: 'notifuse',
+      utm_medium: 'email',
+      utm_campaign: 'transactional',
+      utm_content: 'password_reset'
+    },
     created_at: '2024-01-01T00:00:00Z',
     updated_at: '2024-01-01T00:00:00Z'
   },
@@ -390,14 +501,17 @@ export const mockTransactionalNotifications = [
     id: 'transactional-2',
     name: 'Order Confirmation',
     description: 'Sent after successful order',
-    template_id: 'tpl-2',
-    tracking: {
-      opens: true,
-      clicks: false
+    channels: {
+      email: { template_id: 'tpl-2' }
     },
-    utm_source: 'email',
-    utm_medium: 'transactional',
-    utm_campaign: 'order-confirmation',
+    tracking_settings: {
+      enable_tracking: true,
+      tracking_mode: 'inherit',
+      utm_source: 'notifuse',
+      utm_medium: 'email',
+      utm_campaign: 'transactional',
+      utm_content: 'order_confirmation'
+    },
     created_at: '2024-01-05T00:00:00Z',
     updated_at: '2024-01-10T00:00:00Z'
   },
@@ -405,14 +519,13 @@ export const mockTransactionalNotifications = [
     id: 'transactional-3',
     name: 'Account Verification',
     description: 'Email verification for new accounts',
-    template_id: 'tpl-1',
-    tracking: {
-      opens: false,
-      clicks: true
+    channels: {
+      email: { template_id: 'tpl-1' }
     },
-    utm_source: null,
-    utm_medium: null,
-    utm_campaign: null,
+    tracking_settings: {
+      enable_tracking: false,
+      tracking_mode: 'disabled'
+    },
     created_at: '2024-01-08T00:00:00Z',
     updated_at: '2024-01-08T00:00:00Z'
   }
@@ -433,10 +546,15 @@ export const mockEmptyTransactional = {
 export const mockSegments = [
   {
     id: 'seg-1',
+    color: 'blue',
+    timezone: 'UTC',
+    // The definition the console reads; `rules` is the legacy shape.
+    tree: { kind: 'branch', branch: { operator: 'and', leaves: [{ kind: 'leaf', leaf: { source: 'contact_timeline', contact_timeline: { kind: 'open_email', count_operator: 'at_least', count_value: 1, timeframe_operator: 'in_the_last_days', timeframe_values: ['30'] } } }] } },
     name: 'Active Users',
     description: 'Users who opened email in last 30 days',
     contact_count: 150,
-    status: 'ready',
+    users_count: 150,
+    status: 'active',
     rules: {
       operator: 'and',
       conditions: [
@@ -453,10 +571,15 @@ export const mockSegments = [
   },
   {
     id: 'seg-2',
+    color: 'green',
+    timezone: 'UTC',
+    // The definition the console reads; `rules` is the legacy shape.
+    tree: { kind: 'branch', branch: { operator: 'and', leaves: [{ kind: 'leaf', leaf: { source: 'contacts', contact: { filters: [{ field_name: 'country', field_type: 'string', operator: 'equals', string_values: ['US'] }] } } }] } },
     name: 'US Customers',
     description: 'Contacts located in the United States',
     contact_count: 250,
-    status: 'ready',
+    users_count: 250,
+    status: 'active',
     rules: {
       operator: 'and',
       conditions: [
@@ -473,9 +596,14 @@ export const mockSegments = [
   },
   {
     id: 'seg-3',
+    color: 'orange',
+    timezone: 'UTC',
+    // The definition the console reads; `rules` is the legacy shape.
+    tree: { kind: 'branch', branch: { operator: 'or', leaves: [{ kind: 'leaf', leaf: { source: 'contacts', contact: { filters: [{ field_name: 'custom_string_2', field_type: 'string', operator: 'equals', string_values: ['Enterprise'] }] } } }, { kind: 'leaf', leaf: { source: 'contacts', contact: { filters: [{ field_name: 'custom_string_2', field_type: 'string', operator: 'equals', string_values: ['Pro'] }] } } }] } },
     name: 'Enterprise Plans',
     description: 'Contacts on enterprise plans',
     contact_count: 45,
+    users_count: 45,
     status: 'building',
     rules: {
       operator: 'or',
@@ -641,12 +769,24 @@ export const mockBlogCategoriesResponse = {
 
 export const mockBlogPostsResponse = {
   posts: mockBlogPosts,
-  total: 4
+  // The blog list endpoint names its count `total_count` (internal/http/blog_handler.go);
+  // the posts table reads it to show Load more.
+  total_count: 4
+}
+
+// blogPosts.counts of the mocked posts; BlogPage reads all_total to choose the empty state.
+export const mockBlogPostCounts = {
+  all_total: 4,
+  total: 4,
+  published: 2,
+  scheduled: 0,
+  draft: 2,
+  by_category: { 'cat-1': 1, 'cat-2': 2, 'cat-3': 1 }
 }
 
 export const mockEmptyBlogPosts = {
   posts: [],
-  total: 0
+  total_count: 0
 }
 
 export const mockBlogThemes = [
@@ -673,16 +813,68 @@ export const mockBlogThemesResponse = {
 // ANALYTICS
 // ============================================
 
-export const mockAnalyticsData = {
-  data: [
-    { date: '2024-01-01', sent: 100, delivered: 95, opened: 50, clicked: 20 },
-    { date: '2024-01-02', sent: 150, delivered: 145, opened: 75, clicked: 30 },
-    { date: '2024-01-03', sent: 200, delivered: 190, opened: 100, clicked: 45 }
-  ],
-  total_sent: 450,
-  total_delivered: 430,
-  total_opened: 225,
-  total_clicked: 95
+/** The part of an analytics.query request the mocked answer reads. */
+export interface MockAnalyticsQuery {
+  measures?: string[]
+  dimensions?: string[]
+  timeDimensions?: { dimension: string; granularity?: string; dateRange?: string[] }[]
+}
+
+/** The values a mocked answer gives each dimension: every origin, two of anything else. */
+const MOCK_DIMENSION_VALUES: Record<string, string[]> = {
+  origin: ['broadcast', 'transactional', 'automation', 'other'],
+  channel: ['email'],
+  device: ['desktop', 'mobile'],
+  country: ['FR', 'US']
+}
+
+const MAX_MOCK_DAYS = 92
+
+/** Each day of a date range, oldest first; the last week without one. */
+function mockDays(range: string[] | undefined): string[] {
+  const end = new Date(`${range?.[1] ?? new Date().toISOString().slice(0, 10)}T00:00:00Z`)
+  const start = range?.[0] ? new Date(`${range[0]}T00:00:00Z`) : new Date(end.getTime() - 6 * 86_400_000)
+  const days: string[] = []
+  for (let day = start; day <= end && days.length < MAX_MOCK_DAYS; day = new Date(day.getTime() + 86_400_000)) {
+    days.push(day.toISOString().slice(0, 10))
+  }
+  return days
+}
+
+/** A plausible value for a measure: rates and shares in percent, durations in seconds, counts else. */
+function mockMeasure(measure: string, day: number, group: number): number {
+  if (/rate|percent|share|bounce|scroll/.test(measure)) return 12.5 + group
+  if (/duration|time|seconds/.test(measure)) return 90 + 10 * group
+  return 40 + 7 * day + 3 * group
+}
+
+/**
+ * The analytics.query answer for a request: one row per value of its dimensions and, for a time
+ * series, per day of its range, with a value for each measure, so the dashboard reads numbers
+ * rather than zeros. A time series names its bucket `<dimension>_<granularity>`, as the engine does.
+ */
+export function mockAnalyticsAnswer(query: MockAnalyticsQuery) {
+  const measures = query.measures ?? []
+  const series = query.timeDimensions?.find((time) => time.granularity)
+  const groups = (query.dimensions ?? []).reduce<Record<string, string>[]>(
+    (rows, dimension) =>
+      rows.flatMap((row) =>
+        (MOCK_DIMENSION_VALUES[dimension] ?? [`${dimension}-a`, `${dimension}-b`]).map((value) => ({
+          ...row,
+          [dimension]: value
+        }))
+      ),
+    [{}]
+  )
+  const days = series ? mockDays(series.dateRange) : [undefined]
+  const data = days.flatMap((day, dayIndex) =>
+    groups.map((group, groupIndex) => ({
+      ...group,
+      ...(series && day ? { [`${series.dimension}_${series.granularity}`]: `${day}T00:00:00Z` } : {}),
+      ...Object.fromEntries(measures.map((measure) => [measure, mockMeasure(measure, dayIndex, groupIndex)]))
+    }))
+  )
+  return { data, meta: { total: data.length, query: '', params: [] } }
 }
 
 // ============================================
@@ -723,7 +915,21 @@ export const mockLogsResponse = {
 
 export const mockEmptyLogs = {
   logs: [],
-  total: 0
+  total: 0,
+  // The messages.list shape (MessageListResult).
+  messages: [],
+  has_more: false
+}
+
+// The messages.count shape (MessageCounts) of an empty workspace.
+export const mockEmptyMessageCounts = {
+  total: 0,
+  delivered: 0,
+  opened: 0,
+  clicked: 0,
+  bounced: 0,
+  failed: 0,
+  complained: 0
 }
 
 // ============================================
@@ -834,4 +1040,160 @@ export const mockBlogCategoryCreateResponse = {
 export const mockTestEmailResponse = {
   sent: true,
   message_id: 'test-message-id-123'
+}
+
+// ============================================
+// AUTOMATIONS
+// ============================================
+const automationNode = (
+  automationId: string,
+  id: string,
+  type: string,
+  config: Record<string, unknown>,
+  y: number,
+  next?: string,
+  x = 400
+) => ({
+  id,
+  automation_id: automationId,
+  type,
+  config,
+  next_node_id: next,
+  position: { x, y },
+  created_at: '2026-09-01T09:00:00Z'
+})
+
+export const mockAutomations = [
+  {
+    id: 'auto-welcome',
+    workspace_id: 'test-workspace',
+    name: 'Welcome series',
+    status: 'live',
+    list_id: 'list-1',
+    exit_on_reply: false,
+    trigger: { event_kind: 'list.subscribed', list_id: 'list-1', frequency: 'once' },
+    root_node_id: 'w-trigger',
+    nodes: [
+      automationNode('auto-welcome', 'w-trigger', 'trigger', {}, 50, 'w-email'),
+      automationNode('auto-welcome', 'w-email', 'email', { template_id: 'tpl-1', description: 'Welcome email' }, 250, 'w-delay'),
+      automationNode('auto-welcome', 'w-delay', 'delay', { duration: 2, unit: 'days' }, 450, 'w-filter'),
+      automationNode(
+        'auto-welcome',
+        'w-filter',
+        'filter',
+        {
+          description: 'Opened the welcome email',
+          conditions: {
+            kind: 'leaf',
+            leaf: { source: 'contacts', contact: { filters: [{ field_name: 'email', field_type: 'string', operator: 'contains', string_values: ['@'] }] } }
+          },
+          continue_node_id: 'w-tour',
+          exit_node_id: 'w-remind'
+        },
+        650
+      ),
+      automationNode('auto-welcome', 'w-tour', 'email', { template_id: 'tpl-2', description: 'Product tour' }, 900, undefined, 230),
+      automationNode('auto-welcome', 'w-remind', 'email', { template_id: 'tpl-1', description: 'Reminder' }, 900, undefined, 570)
+    ],
+    created_at: '2026-09-01T09:00:00Z',
+    updated_at: '2026-11-10T14:00:00Z'
+  },
+  {
+    id: 'auto-tag',
+    workspace_id: 'test-workspace',
+    name: 'Tag trial users',
+    status: 'paused',
+    list_id: '',
+    exit_on_reply: false,
+    trigger: { event_kind: 'custom_event', custom_event_name: 'trial_started', frequency: 'every_time' },
+    root_node_id: 't-trigger',
+    nodes: [
+      automationNode('auto-tag', 't-trigger', 'trigger', {}, 50, 't-add'),
+      automationNode('auto-tag', 't-add', 'add_to_list', { list_id: 'list-2', status: 'active' }, 250)
+    ],
+    created_at: '2026-10-01T09:00:00Z',
+    updated_at: '2026-11-01T09:00:00Z'
+  }
+]
+
+export const mockAutomationsResponse = {
+  automations: mockAutomations,
+  total: mockAutomations.length,
+  journey_counts: {
+    'auto-welcome': { active: 214, completed: 2840, exited: 512, failed: 12, total: 3578 },
+    'auto-tag': { active: 0, completed: 940, exited: 0, failed: 3, total: 943 }
+  }
+}
+
+const stepStats = (over: Record<string, unknown>) => ({
+  visits: 0,
+  completed: 0,
+  failed_attempts: 0,
+  skipped: 0,
+  skip_reasons: {},
+  errors: 0,
+  failed_journeys: 0,
+  in_progress: 0,
+  waiting: 0,
+  retrying: 0,
+  branches: {},
+  ...over
+})
+
+const emailStats = (sent: number, opened: number, clicked: number) => ({
+  executions: sent,
+  queued: 0,
+  not_sent: 0,
+  sent,
+  delivered: Math.round(sent * 0.98),
+  opened,
+  opens_tracked: sent,
+  clicked,
+  clicks_tracked: sent,
+  failed: 2,
+  bounced: 9,
+  complained: 0,
+  unsubscribed: 6
+})
+
+export const mockAutomationNodeStats = {
+  automation_id: 'auto-welcome',
+  nodes: {
+    'w-trigger': stepStats({ node_type: 'trigger', visits: 1240, completed: 1240 }),
+    'w-email': stepStats({
+      node_type: 'email',
+      visits: 1238,
+      completed: 1236,
+      skipped: 2,
+      skip_reasons: { unsubscribed: 2 },
+      email: emailStats(1236, 642, 188)
+    }),
+    'w-delay': stepStats({ node_type: 'delay', visits: 1236, completed: 1102, waiting: 134, in_progress: 134 }),
+    'w-filter': stepStats({ node_type: 'filter', visits: 1102, completed: 1102, branches: { yes: 701, no: 401 } }),
+    'w-tour': stepStats({ node_type: 'email', visits: 701, completed: 699, failed_journeys: 2, email: emailStats(699, 380, 121) }),
+    'w-remind': stepStats({ node_type: 'email', visits: 401, completed: 401, email: emailStats(401, 143, 22) })
+  }
+}
+
+// messages.broadcastStats and messages.broadcastVariationStats of a broadcast with no message yet,
+// and an empty queue
+export const emptyBroadcastStats = {
+  total_sent: 0,
+  total_delivered: 0,
+  total_bounced: 0,
+  total_complained: 0,
+  total_failed: 0,
+  total_opened: 0,
+  total_clicked: 0,
+  total_unsubscribed: 0,
+  total_opens_tracked: 0,
+  total_clicks_tracked: 0
+}
+
+export const emptyBroadcastQueue = {
+  pending: 0,
+  processing: 0,
+  paused: 0,
+  failed_retrying: 0,
+  failed_terminal: 0
 }

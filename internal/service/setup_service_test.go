@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"github.com/Notifuse/notifuse/internal/domain"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -120,6 +121,9 @@ func TestSetupService_Initialize_OIDCScopes(t *testing.T) {
 
 		stored := make(map[string]string)
 		settingRepo := mocks.NewMockSettingRepository(ctrl)
+		// No brand is stored: the wizard reads it to carry it over.
+		settingRepo.EXPECT().Get(gomock.Any(), service.InstanceBrandingSettingKey).
+			Return(nil, &domain.ErrSettingNotFound{Key: service.InstanceBrandingSettingKey}).AnyTimes()
 		settingRepo.EXPECT().Set(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
 			DoAndReturn(func(_ context.Context, key, value string) error {
 				stored[key] = value
@@ -129,7 +133,7 @@ func TestSetupService_Initialize_OIDCScopes(t *testing.T) {
 		userRepo.EXPECT().CreateUser(gomock.Any(), gomock.Any()).Return(nil)
 
 		svc := service.NewSetupService(
-			service.NewSettingService(settingRepo),
+			service.NewSettingService(settingRepo, nil),
 			&service.UserService{},
 			userRepo,
 			&mockLogger{},
@@ -290,6 +294,55 @@ func TestSetupService_TestSMTPConnection(t *testing.T) {
 	// For coverage purposes, we test the validation logic
 }
 
+// The mailer and the connection test only authenticate when both credentials are set, so a
+// half-filled pair connects anonymously: the test passed and real sends were refused.
+func TestSetupService_SMTPCredentialPair(t *testing.T) {
+	newSvc := func(env *service.EnvironmentConfig) *service.SetupService {
+		return service.NewSetupService(&service.SettingService{}, &service.UserService{}, nil, &mockLogger{}, "k", nil, env)
+	}
+	const usernameOnly = "SMTP password is required when a username is set"
+	const passwordOnly = "SMTP username is required when a password is set"
+
+	t.Run("pair rule", func(t *testing.T) {
+		assert.NoError(t, service.ValidateSMTPCredentialPair("", ""), "both empty is a relay that needs no login")
+		assert.NoError(t, service.ValidateSMTPCredentialPair("user", "pass"))
+		assert.ErrorContains(t, service.ValidateSMTPCredentialPair("user", ""), usernameOnly)
+		assert.ErrorContains(t, service.ValidateSMTPCredentialPair("", "pass"), passwordOnly)
+	})
+
+	t.Run("env overrides are applied field by field before judging the pair", func(t *testing.T) {
+		assert.NoError(t, newSvc(&service.EnvironmentConfig{SMTPPassword: "env-pass"}).ValidateSMTPCredentials("user", ""))
+		assert.NoError(t, newSvc(&service.EnvironmentConfig{SMTPUsername: "env-user"}).ValidateSMTPCredentials("", "pass"))
+		assert.ErrorContains(t, newSvc(&service.EnvironmentConfig{SMTPUsername: "env-user"}).ValidateSMTPCredentials("", ""), usernameOnly)
+		assert.ErrorContains(t, newSvc(nil).ValidateSMTPCredentials("user", ""), usernameOnly)
+	})
+
+	t.Run("setup wizard validation refuses a half-filled pair", func(t *testing.T) {
+		base := func() *service.SetupConfig {
+			return &service.SetupConfig{RootEmail: "a@b.com", SMTPHost: "h", SMTPFromEmail: "f@b.com", SMTPUsername: "user"}
+		}
+		assert.ErrorContains(t, newSvc(&service.EnvironmentConfig{}).ValidateSetupConfig(base()), usernameOnly)
+		assert.NoError(t, newSvc(&service.EnvironmentConfig{SMTPPassword: "env-pass"}).ValidateSetupConfig(base()))
+	})
+
+	t.Run("connection test refuses a half-filled pair before dialing", func(t *testing.T) {
+		err := newSvc(nil).TestSMTPConnection(context.Background(), &service.SMTPTestConfig{
+			Host: "invalid-host.example.com", Port: 587, Username: "user", UseTLS: true,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), usernameOnly)
+		assert.NotContains(t, err.Error(), "failed to connect")
+	})
+
+	t.Run("connection test completes the pair from env and dials", func(t *testing.T) {
+		err := newSvc(&service.EnvironmentConfig{SMTPPassword: "env-pass"}).TestSMTPConnection(context.Background(), &service.SMTPTestConfig{
+			Host: "invalid-host.example.com", Port: 587, Username: "user", UseTLS: true,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to connect to SMTP server")
+	})
+}
+
 func TestSetupService_OIDC_StatusAndValidation(t *testing.T) {
 	newSvc := func(env *service.EnvironmentConfig) *service.SetupService {
 		return service.NewSetupService(&service.SettingService{}, &service.UserService{}, nil, &mockLogger{}, "k", nil, env)
@@ -394,7 +447,6 @@ func TestSetupService_GetEnvOverrides(t *testing.T) {
 				SMTPBridgePort:          587,
 				SMTPBridgeTLSCertBase64: "cert-data",
 				SMTPBridgeTLSKeyBase64:  "key-data",
-				SMTPBridgeTLSMode:       "starttls",
 			},
 			expected: map[string]bool{
 				"root_email":                  true,
@@ -412,16 +464,6 @@ func TestSetupService_GetEnvOverrides(t *testing.T) {
 				"smtp_bridge_port":            true,
 				"smtp_bridge_tls_cert_base64": true,
 				"smtp_bridge_tls_key_base64":  true,
-				"smtp_bridge_tls_mode":        true,
-			},
-		},
-		{
-			name: "smtp_bridge_tls_mode set alone",
-			envConfig: &service.EnvironmentConfig{
-				SMTPBridgeTLSMode: "off",
-			},
-			expected: map[string]bool{
-				"smtp_bridge_tls_mode": true,
 			},
 		},
 		{
@@ -478,4 +520,43 @@ func TestSetupService_GetEnvOverrides(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A fresh install must start on the documented retention, not on the zero
+// value: SetSystemConfig persists the field unconditionally, and a stored "0"
+// reads back as "keep forever".
+func TestSetupService_Initialize_StoresTheDefaultAuditRetention(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+	stored := make(map[string]string)
+	settingRepo := mocks.NewMockSettingRepository(ctrl)
+	// No brand is stored: the wizard reads it to carry it over.
+	settingRepo.EXPECT().Get(gomock.Any(), service.InstanceBrandingSettingKey).
+		Return(nil, &domain.ErrSettingNotFound{Key: service.InstanceBrandingSettingKey}).AnyTimes()
+	settingRepo.EXPECT().Set(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
+		DoAndReturn(func(_ context.Context, key, value string) error {
+			stored[key] = value
+			return nil
+		})
+	userRepo := mocks.NewMockUserRepository(ctrl)
+	userRepo.EXPECT().CreateUser(gomock.Any(), gomock.Any()).Return(nil)
+	svc := service.NewSetupService(
+		service.NewSettingService(settingRepo, nil),
+		&service.UserService{},
+		userRepo,
+		&mockLogger{},
+		"test-secret-key-32-bytes-long!!",
+		nil,
+		&service.EnvironmentConfig{},
+	)
+
+	err := svc.Initialize(context.Background(), &service.SetupConfig{
+		RootEmail:     "admin@example.com",
+		APIEndpoint:   "https://app.example.com",
+		SMTPHost:      "smtp.example.com",
+		SMTPPort:      587,
+		SMTPFromEmail: "noreply@example.com",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "365", stored[domain.AuditLogsRetentionSettingKey])
 }

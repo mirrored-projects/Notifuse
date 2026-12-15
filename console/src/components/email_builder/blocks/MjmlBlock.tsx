@@ -1,19 +1,14 @@
 import React from 'react'
-import { useLingui } from '@lingui/react/macro'
+import { i18n } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faEnvelope } from '@fortawesome/free-solid-svg-icons'
 import type { MJMLComponentType } from '../types'
 import { BaseEmailBlock, type PreviewProps } from './BaseEmailBlock'
 import { MJML_COMPONENT_DEFAULTS } from '../mjml-defaults'
 import { EmailBlockClass } from '../EmailBlockClass'
-import PanelLayout from '../panels/PanelLayout'
 
 // Functional component for settings panel with i18n support
-const MjmlSettingsPanel: React.FC = () => {
-  const { t } = useLingui()
-
-  return <PanelLayout title={t`Email Attributes`}>{t`TODO`}</PanelLayout>
-}
 
 /**
  * Implementation for mjml root blocks
@@ -24,7 +19,7 @@ export class MjmlBlock extends BaseEmailBlock {
   }
 
   getLabel(): string {
-    return 'Email'
+    return i18n._(msg({ message: 'Email', context: 'email block' }))
   }
 
   getDescription(): React.ReactNode {
@@ -50,8 +45,9 @@ export class MjmlBlock extends BaseEmailBlock {
   /**
    * Render the settings panel for the mjml block
    */
+  // The root has no settings: the panel shows its empty state for it
   renderSettingsPanel(): React.ReactNode {
-    return <MjmlSettingsPanel />
+    return null
   }
 
   getEdit(props: PreviewProps): React.ReactNode {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ var contactColumns = []string{
 	"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 	"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
 	"created_at", "updated_at", "db_created_at", "db_updated_at",
+	"tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 }
 
 // contactColumnsWithPrefix returns contact columns prefixed with a table alias
@@ -43,6 +45,123 @@ func contactColumnsWithPrefix(prefix string) []string {
 		cols[i] = prefix + "." + col
 	}
 	return cols
+}
+
+// contactInsertColumns is the column list every contacts INSERT writes, in the
+// order contactInsertArgs produces its values. db_created_at and db_updated_at
+// are absent on purpose: the schema defaults them.
+const contactInsertColumns = `email, external_id, timezone, language,
+		first_name, last_name, full_name, phone, address_line_1, address_line_2,
+		country, postcode, state, job_title,
+		custom_string_1, custom_string_2, custom_string_3, custom_string_4, custom_string_5,
+		custom_number_1, custom_number_2, custom_number_3, custom_number_4, custom_number_5,
+		custom_datetime_1, custom_datetime_2, custom_datetime_3, custom_datetime_4, custom_datetime_5,
+		custom_json_1, custom_json_2, custom_json_3, custom_json_4, custom_json_5,
+		created_at, updated_at,
+		tracking_opens_consent, tracking_clicks_consent, tracking_consent_updated_at, tracking_consent_source`
+
+// contactInsertFieldCount is how many placeholders one contact occupies.
+const contactInsertFieldCount = 40
+
+// contactInsertArgs flattens a contact into contactInsertColumns order,
+// defaulting the application-level timestamps to now when the caller left them
+// zero.
+//
+// Shared by BulkUpsertContacts and CreateContactIfAbsent. UpsertContact's INSERT
+// branch still hand-builds the same 40 columns and its own NullableX conversions
+// — behaviour-identical, but it means "add a column here and both paths get it"
+// holds for two of the three, so a new column still has to be added there by
+// hand. Folding it in is a worthwhile cleanup and a larger one than this change
+// should carry.
+func contactInsertArgs(contact *domain.Contact, now time.Time) []interface{} {
+	createdAt := now
+	if !contact.CreatedAt.IsZero() {
+		createdAt = contact.CreatedAt.UTC()
+	}
+	updatedAt := now
+	if !contact.UpdatedAt.IsZero() {
+		updatedAt = contact.UpdatedAt.UTC()
+	}
+	opensConsent, clicksConsent, consentUpdatedAt, consentSource := trackingConsentInsertValues(contact, now)
+
+	return []interface{}{
+		contact.Email,
+		contactToNullString(contact.ExternalID),
+		contactToNullString(contact.Timezone),
+		contactToNullString(contact.Language),
+		contactToNullString(contact.FirstName),
+		contactToNullString(contact.LastName),
+		contactToNullString(contact.FullName),
+		contactToNullString(contact.Phone),
+		contactToNullString(contact.AddressLine1),
+		contactToNullString(contact.AddressLine2),
+		contactToNullString(contact.Country),
+		contactToNullString(contact.Postcode),
+		contactToNullString(contact.State),
+		contactToNullString(contact.JobTitle),
+		contactToNullString(contact.CustomString1),
+		contactToNullString(contact.CustomString2),
+		contactToNullString(contact.CustomString3),
+		contactToNullString(contact.CustomString4),
+		contactToNullString(contact.CustomString5),
+		contactToNullFloat64(contact.CustomNumber1),
+		contactToNullFloat64(contact.CustomNumber2),
+		contactToNullFloat64(contact.CustomNumber3),
+		contactToNullFloat64(contact.CustomNumber4),
+		contactToNullFloat64(contact.CustomNumber5),
+		contactToNullTime(contact.CustomDatetime1),
+		contactToNullTime(contact.CustomDatetime2),
+		contactToNullTime(contact.CustomDatetime3),
+		contactToNullTime(contact.CustomDatetime4),
+		contactToNullTime(contact.CustomDatetime5),
+		contactToNullJSON(contact.CustomJSON1),
+		contactToNullJSON(contact.CustomJSON2),
+		contactToNullJSON(contact.CustomJSON3),
+		contactToNullJSON(contact.CustomJSON4),
+		contactToNullJSON(contact.CustomJSON5),
+		createdAt,
+		updatedAt,
+		opensConsent,
+		clicksConsent,
+		consentUpdatedAt,
+		consentSource,
+	}
+}
+
+// trackingConsentInsertValues returns the four consent columns of a new
+// contact. A recorded consent gets a date (the one provided, or now) and its
+// source; with no consent recorded, date and source stay NULL. The test is on
+// the SQL value: an explicit JSON null arrives as a non-nil pointer.
+func trackingConsentInsertValues(contact *domain.Contact, now time.Time) (opens, clicks sql.NullString, updatedAt sql.NullTime, source sql.NullString) {
+	opens = contactToNullString(contact.TrackingOpensConsent)
+	clicks = contactToNullString(contact.TrackingClicksConsent)
+	if !opens.Valid && !clicks.Valid {
+		return opens, clicks, sql.NullTime{}, sql.NullString{}
+	}
+	updatedAt = contactToNullTime(contact.TrackingConsentUpdatedAt)
+	if !updatedAt.Valid {
+		updatedAt = sql.NullTime{Time: now, Valid: true}
+	}
+	return opens, clicks, updatedAt, contactToNullString(contact.TrackingConsentSource)
+}
+
+// settleTrackingConsentUpdate fixes the date and source of a contact that
+// merged an update. before holds the consents as stored. A write that leaves
+// both consents as they were keeps the stored date and source, so resending a
+// value rewrites nothing. A write that changes one records when (the date
+// provided, or now) and where from (the source provided, or nothing: the
+// stored source described another change).
+func settleTrackingConsentUpdate(merged, before, update *domain.Contact, now time.Time) {
+	if !domain.TrackingConsentChanged(before, merged) {
+		merged.TrackingConsentUpdatedAt = before.TrackingConsentUpdatedAt
+		merged.TrackingConsentSource = before.TrackingConsentSource
+		return
+	}
+	merged.TrackingConsentUpdatedAt = &domain.NullableTime{Time: now}
+	if at := contactToNullTime(update.TrackingConsentUpdatedAt); at.Valid {
+		merged.TrackingConsentUpdatedAt = &domain.NullableTime{Time: at.Time}
+	}
+	merged.TrackingConsentSource = update.TrackingConsentSource
 }
 
 // NewContactRepository creates a new PostgreSQL contact repository
@@ -94,6 +213,8 @@ func (r *contactRepository) fetchContact(ctx context.Context, workspaceID string
 		Join("lists l ON cl.list_id = l.id").
 		Where(sq.Eq{"cl.email": contact.Email}).
 		Where(sq.Eq{"l.deleted_at": nil}).
+		// A contact removed from a list is no longer a member of it.
+		Where(sq.Eq{"cl.deleted_at": nil}).
 		ToSql()
 	if err != nil {
 		return nil, fmt.Errorf("failed to build contact lists query: %w", err)
@@ -209,6 +330,23 @@ func (r *contactRepository) GetContacts(ctx context.Context, req *domain.GetCont
 	if req.Language != "" {
 		sb = sb.Where(sq.ILike{"c.language": "%" + req.Language + "%"})
 	}
+	if req.Search != "" {
+		// Wildcards in the search are literal: "a_b" must not match "axb".
+		pattern := "%" + escapeLikePattern(req.Search) + "%"
+		sb = sb.Where(sq.Or{
+			sq.ILike{"c.email": pattern},
+			sq.ILike{"c.first_name": pattern},
+			sq.ILike{"c.last_name": pattern},
+			sq.ILike{"c.full_name": pattern},
+			// "Jane Doe" finds a contact with only a first and a last name; CONCAT_WS skips
+			// a missing one.
+			sq.Expr("CONCAT_WS(' ', c.first_name, c.last_name) ILIKE ?", pattern),
+			sq.ILike{"c.external_id": pattern},
+		})
+	}
+
+	sb = withTrackingConsentFilter(sb, "c.tracking_opens_consent", req.TrackingOpensConsent)
+	sb = withTrackingConsentFilter(sb, "c.tracking_clicks_consent", req.TrackingClicksConsent)
 
 	// Use EXISTS subquery for list_id and contact_list_status filters instead of JOIN
 	if req.ListID != "" || req.ContactListStatus != "" {
@@ -265,7 +403,7 @@ func (r *contactRepository) GetContacts(ctx context.Context, req *domain.GetCont
 
 		// Parse the compound cursor (timestamp~email)
 		cursorStr := string(decodedCursor)
-		cursorParts := strings.Split(cursorStr, "~")
+		cursorParts := strings.SplitN(cursorStr, "~", 2)
 		if len(cursorParts) != 2 {
 			return nil, fmt.Errorf("invalid cursor format: expected timestamp~email")
 		}
@@ -490,7 +628,22 @@ func (r *contactRepository) DeleteContact(ctx context.Context, workspaceID strin
 	return nil
 }
 
+// UpsertContact creates the contact, or updates it when its email is taken.
+//
+// The lookup locks the existing row FOR UPDATE, but a new address has no row to lock: two
+// calls that create the same contact at the same time both find nothing and both insert, and
+// the second insert fails on contacts_pkey once the first commits. That call then runs again
+// and finds the row, so it updates the contact the first one created instead of failing.
 func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID string, contact *domain.Contact) (isNew bool, err error) {
+	isNew, err = r.upsertContactOnce(ctx, workspaceID, contact)
+	var pqErr *pq.Error
+	if err != nil && errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "contacts_pkey" {
+		return r.upsertContactOnce(ctx, workspaceID, contact)
+	}
+	return isNew, err
+}
+
+func (r *contactRepository) upsertContactOnce(ctx context.Context, workspaceID string, contact *domain.Contact) (isNew bool, err error) {
 	// Get the workspace database connection
 	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
 	if err != nil {
@@ -528,6 +681,7 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 
 		// --- INSERT path ---
 		isNew = true
+		contactUpsertAfterLookup(ctx, contact.Email)
 
 		// Set DB timestamps
 		now := time.Now().UTC()
@@ -804,6 +958,8 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 			}
 		}
 
+		opensConsentSQL, clicksConsentSQL, consentUpdatedAtSQL, consentSourceSQL := trackingConsentInsertValues(contact, now)
+
 		// Build insert query using squirrel
 		// Note: We include all columns in one call to avoid misalignment issues
 		createdAtValue := contact.CreatedAt
@@ -825,6 +981,7 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 				"custom_datetime_1", "custom_datetime_2", "custom_datetime_3", "custom_datetime_4", "custom_datetime_5",
 				"custom_json_1", "custom_json_2", "custom_json_3", "custom_json_4", "custom_json_5",
 				"created_at", "updated_at", "db_created_at", "db_updated_at",
+				"tracking_opens_consent", "tracking_clicks_consent", "tracking_consent_updated_at", "tracking_consent_source",
 			).
 			Values(
 				contact.Email, externalIDSQL, timezoneSQL, languageSQL,
@@ -835,6 +992,7 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 				customDatetime1SQL, customDatetime2SQL, customDatetime3SQL, customDatetime4SQL, customDatetime5SQL,
 				customJSON1SQL, customJSON2SQL, customJSON3SQL, customJSON4SQL, customJSON5SQL,
 				createdAtValue.UTC(), updatedAtValue.UTC(), contact.DBCreatedAt, contact.DBUpdatedAt,
+				opensConsentSQL, clicksConsentSQL, consentUpdatedAtSQL, consentSourceSQL,
 			)
 
 		insertQuery, insertArgs, err := insertBuilder.ToSql()
@@ -845,7 +1003,7 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 		// Execute the insert query within the transaction
 		_, err = tx.ExecContext(ctx, insertQuery, insertArgs...)
 		if err != nil {
-			// Check if the error is a constraint violation or similar if needed
+			// UpsertContact runs again on a contacts_pkey violation: see there.
 			return false, fmt.Errorf("failed to insert contact: %w", err)
 		}
 
@@ -856,8 +1014,17 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 		// Update DB timestamps
 		existingContact.DBUpdatedAt = time.Now().UTC()
 
-		// Merge changes from the input 'contact' into the 'existingContact'
+		// Merge changes from the input 'contact' into the 'existingContact'.
+		// Merge replaces pointers in place, so the consents as stored are kept
+		// first.
+		storedConsent := &domain.Contact{
+			TrackingOpensConsent:     existingContact.TrackingOpensConsent,
+			TrackingClicksConsent:    existingContact.TrackingClicksConsent,
+			TrackingConsentUpdatedAt: existingContact.TrackingConsentUpdatedAt,
+			TrackingConsentSource:    existingContact.TrackingConsentSource,
+		}
 		existingContact.Merge(contact)
+		settleTrackingConsentUpdate(existingContact, storedConsent, contact, existingContact.DBUpdatedAt)
 
 		// Convert domain nullable types to SQL nullable types for the update
 		var externalIDSQL, timezoneSQL, languageSQL sql.NullString
@@ -1101,6 +1268,11 @@ func (r *contactRepository) UpsertContact(ctx context.Context, workspaceID strin
 			"custom_json_4":     customJSON4SQL,
 			"custom_json_5":     customJSON5SQL,
 			"db_updated_at":     existingContact.DBUpdatedAt,
+
+			"tracking_opens_consent":      contactToNullString(existingContact.TrackingOpensConsent),
+			"tracking_clicks_consent":     contactToNullString(existingContact.TrackingClicksConsent),
+			"tracking_consent_updated_at": contactToNullTime(existingContact.TrackingConsentUpdatedAt),
+			"tracking_consent_source":     contactToNullString(existingContact.TrackingConsentSource),
 		}
 
 		// Always update updated_at to current time for updates
@@ -1167,9 +1339,72 @@ func contactToNullJSON(n *domain.NullableJSON) sql.NullString {
 	return sql.NullString{Valid: false}
 }
 
+// withTrackingConsentFilter narrows sb to contacts whose consent in column is
+// value: granted, denied, or unknown (no value recorded). An empty value adds
+// nothing.
+func withTrackingConsentFilter(sb sq.SelectBuilder, column, value string) sq.SelectBuilder {
+	switch value {
+	case "":
+		return sb
+	case domain.TrackingConsentFilterUnknown:
+		return sb.Where(sq.Eq{column: nil})
+	default:
+		return sb.Where(sq.Eq{column: value})
+	}
+}
+
+// bulkTrackingConsentChanged is true when a bulk row changes a stored consent.
+// An empty cell is NULL and keeps the stored consent, as for every other
+// column, so it is no change.
+const bulkTrackingConsentChanged = `((EXCLUDED.tracking_opens_consent IS NOT NULL AND EXCLUDED.tracking_opens_consent IS DISTINCT FROM contacts.tracking_opens_consent)
+			OR (EXCLUDED.tracking_clicks_consent IS NOT NULL AND EXCLUDED.tracking_clicks_consent IS DISTINCT FROM contacts.tracking_clicks_consent))`
+
 // BulkUpsertContacts creates or updates multiple contacts in a single database operation
 // It uses PostgreSQL's INSERT ... ON CONFLICT to efficiently handle both inserts and updates
 // Returns per-contact results indicating whether each was inserted (IsNew=true) or updated (IsNew=false)
+// CreateContactIfAbsent inserts the contact and reports whether it landed,
+// leaving an existing row untouched.
+//
+// This is the write for callers that may only ever ADD a contact — today the web
+// analytics identify() path, which runs on a public endpoint. UpsertContact is
+// wrong there twice: it merges every non-null field over the stored contact, so
+// a geo-derived country would overwrite one a human had corrected, and it emits
+// a contact.updated timeline row and webhook for a contact nothing changed.
+//
+// DO NOTHING rather than a read followed by a write, because concurrent beats
+// for one new address race: both would see "absent", and the loser would take
+// the update path.
+func (r *contactRepository) CreateContactIfAbsent(ctx context.Context, workspaceID string, contact *domain.Contact) (bool, error) {
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	placeholders := make([]string, contactInsertFieldCount)
+	for i := range placeholders {
+		placeholders[i] = "$" + strconv.Itoa(i+1)
+	}
+
+	query := `INSERT INTO contacts (
+		` + contactInsertColumns + `
+	) VALUES (` + strings.Join(placeholders, ", ") + `)
+	ON CONFLICT (email) DO NOTHING`
+
+	result, err := workspaceDB.ExecContext(ctx, query, contactInsertArgs(contact, time.Now().UTC())...)
+	if err != nil {
+		return false, fmt.Errorf("failed to create contact: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		// Unreachable with lib/pq, which always reports a row count. Kept because
+		// the driver is an interface: a driver that cannot answer leaves the
+		// caller unable to tell a create from a conflict, and the honest report
+		// is the error rather than a guess in either direction.
+		return false, fmt.Errorf("failed to read contact insert result: %w", err)
+	}
+	return affected > 0, nil
+}
+
 func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID string, contacts []*domain.Contact) ([]domain.BulkUpsertResult, error) {
 	if len(contacts) == 0 {
 		return []domain.BulkUpsertResult{}, nil
@@ -1193,18 +1428,11 @@ func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID 
 	// Build the multi-row INSERT statement
 	// We'll use a raw SQL query because squirrel doesn't handle complex ON CONFLICT well
 	var queryBuilder strings.Builder
-	args := make([]interface{}, 0, len(contacts)*36) // 36 fields per contact (db_created_at and db_updated_at are managed by DB)
+	args := make([]interface{}, 0, len(contacts)*contactInsertFieldCount) // db_created_at and db_updated_at are managed by DB
 	argIndex := 1
 
 	queryBuilder.WriteString(`INSERT INTO contacts (
-		email, external_id, timezone, language,
-		first_name, last_name, full_name, phone, address_line_1, address_line_2,
-		country, postcode, state, job_title,
-		custom_string_1, custom_string_2, custom_string_3, custom_string_4, custom_string_5,
-		custom_number_1, custom_number_2, custom_number_3, custom_number_4, custom_number_5,
-		custom_datetime_1, custom_datetime_2, custom_datetime_3, custom_datetime_4, custom_datetime_5,
-		custom_json_1, custom_json_2, custom_json_3, custom_json_4, custom_json_5,
-		created_at, updated_at
+		` + contactInsertColumns + `
 	) VALUES `)
 
 	// Add value placeholders for each contact
@@ -1214,8 +1442,8 @@ func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID 
 		}
 		queryBuilder.WriteString("(")
 
-		// Add 36 placeholders for contact fields (excluding db_created_at and db_updated_at)
-		for j := 0; j < 36; j++ {
+		// Add the placeholders for contact fields (excluding db_created_at and db_updated_at)
+		for j := 0; j < contactInsertFieldCount; j++ {
 			if j > 0 {
 				queryBuilder.WriteString(", ")
 			}
@@ -1225,56 +1453,8 @@ func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID 
 		}
 		queryBuilder.WriteString(")")
 
-		// Determine timestamps - use provided or default to now
-		createdAt := now
-		if !contact.CreatedAt.IsZero() {
-			createdAt = contact.CreatedAt.UTC()
-		}
-		updatedAt := now
-		if !contact.UpdatedAt.IsZero() {
-			updatedAt = contact.UpdatedAt.UTC()
-		}
-
-		// Add all field values in the correct order
 		// Note: db_created_at and db_updated_at are NOT included - they have DEFAULT CURRENT_TIMESTAMP in the schema
-		args = append(args,
-			contact.Email,                        // 1
-			contactToNullString(contact.ExternalID),     // 2
-			contactToNullString(contact.Timezone),       // 3
-			contactToNullString(contact.Language),       // 4
-			contactToNullString(contact.FirstName),      // 5
-			contactToNullString(contact.LastName),       // 6
-			contactToNullString(contact.FullName),       // 7
-			contactToNullString(contact.Phone),          // 8
-			contactToNullString(contact.AddressLine1),   // 9
-			contactToNullString(contact.AddressLine2),   // 10
-			contactToNullString(contact.Country),        // 11
-			contactToNullString(contact.Postcode),       // 12
-			contactToNullString(contact.State),          // 13
-			contactToNullString(contact.JobTitle),       // 14
-			contactToNullString(contact.CustomString1),  // 15
-			contactToNullString(contact.CustomString2),  // 16
-			contactToNullString(contact.CustomString3),  // 17
-			contactToNullString(contact.CustomString4),  // 18
-			contactToNullString(contact.CustomString5),  // 19
-			contactToNullFloat64(contact.CustomNumber1), // 20
-			contactToNullFloat64(contact.CustomNumber2), // 21
-			contactToNullFloat64(contact.CustomNumber3), // 22
-			contactToNullFloat64(contact.CustomNumber4), // 23
-			contactToNullFloat64(contact.CustomNumber5), // 24
-			contactToNullTime(contact.CustomDatetime1),  // 25
-			contactToNullTime(contact.CustomDatetime2),  // 26
-			contactToNullTime(contact.CustomDatetime3),  // 27
-			contactToNullTime(contact.CustomDatetime4),  // 28
-			contactToNullTime(contact.CustomDatetime5),  // 29
-			contactToNullJSON(contact.CustomJSON1),      // 30
-			contactToNullJSON(contact.CustomJSON2),      // 31
-			contactToNullJSON(contact.CustomJSON3),      // 32
-			contactToNullJSON(contact.CustomJSON4),      // 33
-			contactToNullJSON(contact.CustomJSON5),      // 34
-			createdAt,                            // 35 - application-level timestamp
-			updatedAt,                            // 36 - application-level timestamp
-		)
+		args = append(args, contactInsertArgs(contact, now)...)
 	}
 
 	// Add ON CONFLICT clause with merge semantics
@@ -1315,6 +1495,10 @@ func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID 
 		custom_json_3 = CASE WHEN EXCLUDED.custom_json_3 IS NOT NULL THEN EXCLUDED.custom_json_3 ELSE contacts.custom_json_3 END,
 		custom_json_4 = CASE WHEN EXCLUDED.custom_json_4 IS NOT NULL THEN EXCLUDED.custom_json_4 ELSE contacts.custom_json_4 END,
 		custom_json_5 = CASE WHEN EXCLUDED.custom_json_5 IS NOT NULL THEN EXCLUDED.custom_json_5 ELSE contacts.custom_json_5 END,
+		tracking_opens_consent = CASE WHEN EXCLUDED.tracking_opens_consent IS NOT NULL THEN EXCLUDED.tracking_opens_consent ELSE contacts.tracking_opens_consent END,
+		tracking_clicks_consent = CASE WHEN EXCLUDED.tracking_clicks_consent IS NOT NULL THEN EXCLUDED.tracking_clicks_consent ELSE contacts.tracking_clicks_consent END,
+		tracking_consent_updated_at = CASE WHEN ` + bulkTrackingConsentChanged + ` THEN COALESCE(EXCLUDED.tracking_consent_updated_at, NOW()) ELSE contacts.tracking_consent_updated_at END,
+		tracking_consent_source = CASE WHEN ` + bulkTrackingConsentChanged + ` THEN EXCLUDED.tracking_consent_source ELSE contacts.tracking_consent_source END,
 		created_at = EXCLUDED.created_at,
 		updated_at = EXCLUDED.updated_at,
 		db_updated_at = NOW()
@@ -1351,8 +1535,63 @@ func (r *contactRepository) BulkUpsertContacts(ctx context.Context, workspaceID 
 	return results, nil
 }
 
-// GetContactsForBroadcast retrieves contacts based on broadcast audience settings
-// It supports filtering by lists, handling unsubscribed contacts, and deduplication
+// withBroadcastListFilter narrows q, which selects FROM contacts c, to the members a
+// broadcast to audience.List sends to: live rows on a live list, never bounced or
+// complained, unsubscribed only when the broadcast keeps them, and confirmed on a double
+// opt-in list. It adds joins and conditions only, so each caller keeps its own select list
+// and the count and the send cannot drift apart. contact_lists has one row per contact
+// and list, so it adds no duplicates.
+func withBroadcastListFilter(q sq.SelectBuilder, audience domain.AudienceSettings) sq.SelectBuilder {
+	q = q.Join("contact_lists cl ON c.email = cl.email").
+		Join("lists l ON cl.list_id = l.id"). // Its deletion, its double opt-in setting and the name the send selects
+		Where(sq.Eq{"cl.list_id": audience.List}).
+		Where(sq.Eq{"l.deleted_at": nil}). // Filter out deleted lists
+		Where(sq.Eq{"cl.deleted_at": nil}) // A contact removed from the list is not in the audience
+
+	// Bounced and complained addresses are never mailed. Unsubscribed contacts are
+	// mailed only when the broadcast explicitly asks for it, e.g. for a legal notice.
+	if audience.ExcludeUnsubscribed {
+		q = q.Where(sq.NotEq{"cl.status": domain.ContactListStatusUnsubscribed})
+	}
+	q = q.Where(sq.NotEq{"cl.status": domain.ContactListStatusBounced})
+	q = q.Where(sq.NotEq{"cl.status": domain.ContactListStatusComplained})
+
+	// Exclude contacts that have not completed double opt-in when the list requires it.
+	// When l.is_double_optin is true, a contact_list row with status='pending' means the
+	// subscriber clicked the sign-up form but never confirmed via the confirmation email.
+	// Sending to them violates the double opt-in contract (issue #344).
+	return q.Where(sq.Or{
+		sq.Eq{"l.is_double_optin": false},
+		sq.NotEq{"cl.status": domain.ContactListStatusPending},
+	})
+}
+
+// broadcastSegmentsFilter keeps the contacts in at least one of segments, which must not be
+// empty: an audience that names no segment takes no segment filter. It is an EXISTS
+// rather than a join: contact_segments has one row per contact and segment, and a join
+// returned a contact in two of the segments twice, so the broadcast emailed them twice.
+// A later page passes its cursor, which bounds contact_segments too, for the reason given
+// for cl.email in GetContactsForBroadcast. The placeholders are ?, numbered by the outer
+// Dollar builder.
+func broadcastSegmentsFilter(segments []string, afterEmail string) sq.Sqlizer {
+	placeholders := make([]string, len(segments))
+	args := make([]interface{}, 0, len(segments)+1)
+	for i, segment := range segments {
+		placeholders[i] = "?"
+		args = append(args, segment)
+	}
+	clause := "EXISTS (SELECT 1 FROM contact_segments cs WHERE cs.email = c.email AND cs.segment_id IN (" +
+		strings.Join(placeholders, ",") + ")"
+	if afterEmail != "" {
+		clause += " AND cs.email > ?"
+		args = append(args, afterEmail)
+	}
+	return sq.Expr(clause+")", args...)
+}
+
+// GetContactsForBroadcast retrieves a page of a broadcast's recipients: the members of
+// audience.List the broadcast sends to (see withBroadcastListFilter), narrowed to those in
+// at least one of audience.Segments when it names any, each contact once.
 // Uses cursor-based pagination with afterEmail for deterministic ordering (fixes Issue #157)
 func (r *contactRepository) GetContactsForBroadcast(
 	ctx context.Context,
@@ -1368,83 +1607,37 @@ func (r *contactRepository) GetContactsForBroadcast(
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-	// Start building the main query
-	var query sq.SelectBuilder
-	var includeListID bool
+	// If we're filtering by list, include list_id and list_name in the result. Only a
+	// broadcast stored before lists became required has no list.
+	includeListID := audience.List != ""
+	selectCols := contactColumnsWithPrefix("c")
+	if includeListID {
+		selectCols = append(selectCols, "cl.list_id", "l.name as list_name")
+	}
+	query := psql.Select(selectCols...).From("contacts c")
+	if includeListID {
+		query = withBroadcastListFilter(query, audience)
+	}
 
-	// If we're filtering by list, include list_id in the result
-	if audience.List != "" {
-		includeListID = true
-		// Build column list: all contact columns plus list_id and list_name
-		selectCols := append(contactColumnsWithPrefix("c"), "cl.list_id", "l.name as list_name")
-		query = psql.Select(selectCols...).
-			From("contacts c").
-			Join("contact_lists cl ON c.email = cl.email").
-			Join("lists l ON cl.list_id = l.id"). // Join with lists table to get the name
-			Where(sq.Eq{"cl.list_id": audience.List}).
-			Where(sq.Eq{"l.deleted_at": nil}). // Filter out deleted lists
-			Limit(uint64(limit)).
-			OrderBy("c.email ASC") // Sort by email only (unique, deterministic)
-
-		// Cursor-based pagination: fetch contacts with email > afterEmail
-		if afterEmail != "" {
-			query = query.Where(sq.Gt{"c.email": afterEmail})
-		}
-
-		// Exclude unsubscribed contacts if required
-		if audience.ExcludeUnsubscribed {
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusUnsubscribed})
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusBounced})
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusComplained})
-		}
-
-		// Exclude contacts that have not completed double opt-in when the list requires it.
-		// When l.is_double_optin is true, a contact_list row with status='pending' means the
-		// subscriber clicked the sign-up form but never confirmed via the confirmation email.
-		// Sending to them violates the double opt-in contract (issue #344).
-		query = query.Where(sq.Or{
-			sq.Eq{"l.is_double_optin": false},
-			sq.NotEq{"cl.status": domain.ContactListStatusPending},
-		})
-	} else {
-		// For non-list based audiences (e.g., segments in the future)
-		includeListID = false
-		query = psql.Select(contactColumnsWithPrefix("c")...).
-			From("contacts c").
-			Limit(uint64(limit)).
-			OrderBy("c.email ASC") // Sort by email only (unique, deterministic)
-
-		// Cursor-based pagination: fetch contacts with email > afterEmail
-		if afterEmail != "" {
-			query = query.Where(sq.Gt{"c.email": afterEmail})
+	// Cursor-based pagination: fetch contacts with email > afterEmail. The bound is
+	// repeated on cl.email, equal to c.email through the join, so the planner can
+	// start its contact_lists scan at the cursor. With c.email alone it read every row
+	// before the cursor on each page, and a broadcast to a large list slowed down as
+	// it went.
+	if afterEmail != "" {
+		query = query.Where(sq.Gt{"c.email": afterEmail})
+		if includeListID {
+			query = query.Where(sq.Gt{"cl.email": afterEmail})
 		}
 	}
 
-	// Handle segments filtering
 	if len(audience.Segments) > 0 {
-		// If we already have list filtering, we need to add segments as an additional filter
-		// This means contacts must be in BOTH the specified list AND segments
-		if audience.List != "" {
-			// Join with contact_segments table in addition to the existing list joins
-			query = query.Join("contact_segments cs ON c.email = cs.email")
-			query = query.Where(sq.Eq{"cs.segment_id": audience.Segments})
-		} else {
-			// No list filtering, so we're filtering by segments only
-			// We need to select from contacts and join with contact_segments
-			includeListID = false
-			query = psql.Select(contactColumnsWithPrefix("c")...).
-				From("contacts c").
-				Join("contact_segments cs ON c.email = cs.email").
-				Where(sq.Eq{"cs.segment_id": audience.Segments}).
-				Limit(uint64(limit)).
-				OrderBy("c.email ASC") // Sort by email only (unique, deterministic)
-
-			// Cursor-based pagination: fetch contacts with email > afterEmail
-			if afterEmail != "" {
-				query = query.Where(sq.Gt{"c.email": afterEmail})
-			}
-		}
+		query = query.Where(broadcastSegmentsFilter(audience.Segments, afterEmail))
 	}
+
+	query = query.
+		OrderBy("c.email ASC"). // Sort by email only (unique, deterministic)
+		Limit(uint64(limit))
 
 	// Build the final query
 	sqlQuery, args, err := query.ToSql()
@@ -1469,157 +1662,13 @@ func (r *contactRepository) GetContactsForBroadcast(
 		var scanErr error
 
 		if includeListID {
-			// We need to scan all columns at once since we selected c.*, cl.list_id, l.name
-			// Create all the scan destinations for contact fields plus list_id and list_name
-			var email, externalID, timezone, language sql.NullString
-			var firstName, lastName, fullName, phone, addressLine1, addressLine2 sql.NullString
-			var country, postcode, state, jobTitle sql.NullString
-			var customString1, customString2, customString3, customString4, customString5 sql.NullString
-			var customNumber1, customNumber2, customNumber3, customNumber4, customNumber5 sql.NullFloat64
-			var customDatetime1, customDatetime2, customDatetime3, customDatetime4, customDatetime5 sql.NullTime
-			var customJSON1, customJSON2, customJSON3, customJSON4, customJSON5 sql.NullString
-			var createdAt, updatedAt, dbCreatedAt, dbUpdatedAt time.Time
-
-			// Scan all columns including contact fields + list_id + list_name
-			scanErr = rows.Scan(
-				&email, &externalID, &timezone, &language,
-				&firstName, &lastName, &fullName, &phone, &addressLine1, &addressLine2,
-				&country, &postcode, &state, &jobTitle,
-				&customString1, &customString2, &customString3, &customString4, &customString5,
-				&customNumber1, &customNumber2, &customNumber3, &customNumber4, &customNumber5,
-				&customDatetime1, &customDatetime2, &customDatetime3, &customDatetime4, &customDatetime5,
-				&customJSON1, &customJSON2, &customJSON3, &customJSON4, &customJSON5,
-				&createdAt, &updatedAt, &dbCreatedAt, &dbUpdatedAt,
-				&listID, &listName, // Additional columns
-			)
+			// The contact columns are followed by list_id and list_name.
+			contact, scanErr = domain.ScanContact(trailingColumnScanner{
+				scanner: rows,
+				extra:   []interface{}{&listID, &listName},
+			})
 			if scanErr != nil {
 				return nil, fmt.Errorf("failed to scan contact with list: %w", scanErr)
-			}
-
-			// Convert scanned values to domain.Contact
-			contact = &domain.Contact{
-				Email:       email.String,
-				CreatedAt:   createdAt,
-				UpdatedAt:   updatedAt,
-				DBCreatedAt: dbCreatedAt,
-				DBUpdatedAt: dbUpdatedAt,
-			}
-
-			// Set nullable fields
-			if externalID.Valid {
-				contact.ExternalID = &domain.NullableString{String: externalID.String, IsNull: false}
-			}
-			if timezone.Valid {
-				contact.Timezone = &domain.NullableString{String: timezone.String, IsNull: false}
-			}
-			if language.Valid {
-				contact.Language = &domain.NullableString{String: language.String, IsNull: false}
-			}
-			if firstName.Valid {
-				contact.FirstName = &domain.NullableString{String: firstName.String, IsNull: false}
-			}
-			if lastName.Valid {
-				contact.LastName = &domain.NullableString{String: lastName.String, IsNull: false}
-			}
-			if fullName.Valid {
-				contact.FullName = &domain.NullableString{String: fullName.String, IsNull: false}
-			}
-			if phone.Valid {
-				contact.Phone = &domain.NullableString{String: phone.String, IsNull: false}
-			}
-			if addressLine1.Valid {
-				contact.AddressLine1 = &domain.NullableString{String: addressLine1.String, IsNull: false}
-			}
-			if addressLine2.Valid {
-				contact.AddressLine2 = &domain.NullableString{String: addressLine2.String, IsNull: false}
-			}
-			if country.Valid {
-				contact.Country = &domain.NullableString{String: country.String, IsNull: false}
-			}
-			if postcode.Valid {
-				contact.Postcode = &domain.NullableString{String: postcode.String, IsNull: false}
-			}
-			if state.Valid {
-				contact.State = &domain.NullableString{String: state.String, IsNull: false}
-			}
-			if jobTitle.Valid {
-				contact.JobTitle = &domain.NullableString{String: jobTitle.String, IsNull: false}
-			}
-			// Handle custom fields similarly...
-			if customString1.Valid {
-				contact.CustomString1 = &domain.NullableString{String: customString1.String, IsNull: false}
-			}
-			if customString2.Valid {
-				contact.CustomString2 = &domain.NullableString{String: customString2.String, IsNull: false}
-			}
-			if customString3.Valid {
-				contact.CustomString3 = &domain.NullableString{String: customString3.String, IsNull: false}
-			}
-			if customString4.Valid {
-				contact.CustomString4 = &domain.NullableString{String: customString4.String, IsNull: false}
-			}
-			if customString5.Valid {
-				contact.CustomString5 = &domain.NullableString{String: customString5.String, IsNull: false}
-			}
-			if customNumber1.Valid {
-				contact.CustomNumber1 = &domain.NullableFloat64{Float64: customNumber1.Float64, IsNull: false}
-			}
-			if customNumber2.Valid {
-				contact.CustomNumber2 = &domain.NullableFloat64{Float64: customNumber2.Float64, IsNull: false}
-			}
-			if customNumber3.Valid {
-				contact.CustomNumber3 = &domain.NullableFloat64{Float64: customNumber3.Float64, IsNull: false}
-			}
-			if customNumber4.Valid {
-				contact.CustomNumber4 = &domain.NullableFloat64{Float64: customNumber4.Float64, IsNull: false}
-			}
-			if customNumber5.Valid {
-				contact.CustomNumber5 = &domain.NullableFloat64{Float64: customNumber5.Float64, IsNull: false}
-			}
-			if customDatetime1.Valid {
-				contact.CustomDatetime1 = &domain.NullableTime{Time: customDatetime1.Time, IsNull: false}
-			}
-			if customDatetime2.Valid {
-				contact.CustomDatetime2 = &domain.NullableTime{Time: customDatetime2.Time, IsNull: false}
-			}
-			if customDatetime3.Valid {
-				contact.CustomDatetime3 = &domain.NullableTime{Time: customDatetime3.Time, IsNull: false}
-			}
-			if customDatetime4.Valid {
-				contact.CustomDatetime4 = &domain.NullableTime{Time: customDatetime4.Time, IsNull: false}
-			}
-			if customDatetime5.Valid {
-				contact.CustomDatetime5 = &domain.NullableTime{Time: customDatetime5.Time, IsNull: false}
-			}
-			if customJSON1.Valid {
-				var jsonData interface{}
-				if err := json.Unmarshal([]byte(customJSON1.String), &jsonData); err == nil {
-					contact.CustomJSON1 = &domain.NullableJSON{Data: jsonData, IsNull: false}
-				}
-			}
-			if customJSON2.Valid {
-				var jsonData interface{}
-				if err := json.Unmarshal([]byte(customJSON2.String), &jsonData); err == nil {
-					contact.CustomJSON2 = &domain.NullableJSON{Data: jsonData, IsNull: false}
-				}
-			}
-			if customJSON3.Valid {
-				var jsonData interface{}
-				if err := json.Unmarshal([]byte(customJSON3.String), &jsonData); err == nil {
-					contact.CustomJSON3 = &domain.NullableJSON{Data: jsonData, IsNull: false}
-				}
-			}
-			if customJSON4.Valid {
-				var jsonData interface{}
-				if err := json.Unmarshal([]byte(customJSON4.String), &jsonData); err == nil {
-					contact.CustomJSON4 = &domain.NullableJSON{Data: jsonData, IsNull: false}
-				}
-			}
-			if customJSON5.Valid {
-				var jsonData interface{}
-				if err := json.Unmarshal([]byte(customJSON5.String), &jsonData); err == nil {
-					contact.CustomJSON5 = &domain.NullableJSON{Data: jsonData, IsNull: false}
-				}
 			}
 		} else {
 			// No list ID to scan, just get the contact using the existing ScanContact function
@@ -1645,8 +1694,8 @@ func (r *contactRepository) GetContactsForBroadcast(
 	return contactsWithList, nil
 }
 
-// CountContactsForBroadcast counts how many contacts match broadcast audience settings
-// without retrieving all contact records
+// CountContactsForBroadcast counts the recipients GetContactsForBroadcast pages through,
+// without retrieving them
 func (r *contactRepository) CountContactsForBroadcast(
 	ctx context.Context,
 	workspaceID string,
@@ -1659,54 +1708,12 @@ func (r *contactRepository) CountContactsForBroadcast(
 
 	psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-	// Start building the count query
-	query := psql.Select("COUNT(*)").
-		From("contacts c")
-
-	// Handle list filtering
+	query := psql.Select("COUNT(*)").From("contacts c")
 	if audience.List != "" {
-		// Join with contact_lists table to filter by list membership and status
-		query = query.Join("contact_lists cl ON c.email = cl.email")
-		// Join with lists table to filter by list deletion status (matches GetContactsForBroadcast)
-		query = query.Join("lists l ON cl.list_id = l.id")
-
-		// Filter by the specified list
-		query = query.Where(sq.Eq{"cl.list_id": audience.List})
-		// Filter out soft-deleted lists (matches GetContactsForBroadcast)
-		query = query.Where(sq.Eq{"l.deleted_at": nil})
-
-		// Exclude unsubscribed contacts if required
-		if audience.ExcludeUnsubscribed {
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusUnsubscribed})
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusBounced})
-			query = query.Where(sq.NotEq{"cl.status": domain.ContactListStatusComplained})
-		}
-
-		// Exclude contacts that have not completed double opt-in when the list requires it.
-		// When l.is_double_optin is true, a contact_list row with status='pending' means the
-		// subscriber clicked the sign-up form but never confirmed via the confirmation email.
-		// Sending to them violates the double opt-in contract (issue #344).
-		query = query.Where(sq.Or{
-			sq.Eq{"l.is_double_optin": false},
-			sq.NotEq{"cl.status": domain.ContactListStatusPending},
-		})
+		query = withBroadcastListFilter(query, audience)
 	}
-
-	// Handle segments filtering
 	if len(audience.Segments) > 0 {
-		// If we already have list filtering, we need to add segments as an additional filter
-		// This means contacts must be in BOTH the specified list AND segments
-		if audience.List != "" {
-			// Join with contact_segments table in addition to the existing list joins
-			query = query.Join("contact_segments cs ON c.email = cs.email")
-			query = query.Where(sq.Eq{"cs.segment_id": audience.Segments})
-		} else {
-			// No list filtering, so we're filtering by segments only
-			query = psql.Select("COUNT(*)").
-				From("contacts c").
-				Join("contact_segments cs ON c.email = cs.email").
-				Where(sq.Eq{"cs.segment_id": audience.Segments})
-		}
+		query = query.Where(broadcastSegmentsFilter(audience.Segments, ""))
 	}
 
 	// Build and execute the query
@@ -1786,10 +1793,51 @@ func (r *contactRepository) GetBatchForSegment(ctx context.Context, workspaceID 
 	return emails, nil
 }
 
-// MarkEmailsAsBounced flips contact_lists.status='bounced' for every list each
-// given email is on, except rows already in a terminal status ('complained' or
-// 'bounced') or soft-deleted. The track_contact_list_changes trigger emits the
-// matching list.bounced timeline rows for transitions.
+// GetBatchForSegmentAfter retrieves up to limit email addresses greater than afterEmail, in email
+// order. A scan paged this way is not shifted by contacts deleted or created behind its cursor.
+func (r *contactRepository) GetBatchForSegmentAfter(ctx context.Context, workspaceID string, afterEmail string, limit int) ([]string, error) {
+	db, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	query := `
+		SELECT email
+		FROM contacts
+		WHERE email > $1
+		ORDER BY email ASC
+		LIMIT $2
+	`
+
+	rows, err := db.QueryContext(ctx, query, afterEmail, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query emails: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	emails := make([]string, 0, limit)
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, fmt.Errorf("failed to scan email: %w", err)
+		}
+		emails = append(emails, email)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating rows: %w", err)
+	}
+
+	return emails, nil
+}
+
+// MarkEmailsAsBounced flips contact_lists.status='bounced' on every row each
+// given email has, except rows already in a terminal status ('complained' or
+// 'bounced'). A row whose contact was removed from the list takes the bounce
+// too and stays removed: a removal doesn't end a bounce, and the automation
+// email gate reads a removed row's status. The track_contact_list_changes
+// trigger emits list.bounced for a row still on the list; a removed row's
+// bounce records nothing.
 func (r *contactRepository) MarkEmailsAsBounced(ctx context.Context, workspaceID string, emails []string, at time.Time) error {
 	if len(emails) == 0 {
 		return nil
@@ -1805,10 +1853,84 @@ UPDATE contact_lists
    SET status = 'bounced',
        updated_at = $2
  WHERE email = ANY($1)
-   AND status NOT IN ('complained', 'bounced')
-   AND deleted_at IS NULL`
+   AND status NOT IN ('complained', 'bounced')`
 
 	if _, err := workspaceDB.ExecContext(ctx, query, pq.Array(emails), at); err != nil {
+		return fmt.Errorf("failed to mark emails as bounced: %w", err)
+	}
+
+	return nil
+}
+
+// MarkEmailsAsBouncedUnchangedSince bounces, for each email, the rows unchanged
+// since that email's reference time.
+func (r *contactRepository) MarkEmailsAsBouncedUnchangedSince(ctx context.Context, workspaceID string, since map[string]time.Time, at time.Time) error {
+	if len(since) == 0 {
+		return nil
+	}
+
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	emails := make([]string, 0, len(since))
+	for email := range since {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+	times := make([]string, len(emails))
+	for i, email := range emails {
+		times[i] = since[email].UTC().Format(time.RFC3339Nano)
+	}
+
+	const query = `
+UPDATE contact_lists AS cl
+   SET status = 'bounced',
+       updated_at = $3
+  FROM unnest($1::text[], $2::timestamptz[]) AS r(email, since)
+ WHERE cl.email = r.email
+   AND cl.updated_at <= r.since
+   AND cl.status NOT IN ('complained', 'bounced')`
+
+	if _, err := workspaceDB.ExecContext(ctx, query, pq.Array(emails), pq.Array(times), at); err != nil {
+		return fmt.Errorf("failed to mark emails as bounced: %w", err)
+	}
+
+	return nil
+}
+
+// MarkEmailsAsBouncedAt is MarkEmailsAsBounced with each email bounced at its own time, in one
+// statement.
+func (r *contactRepository) MarkEmailsAsBouncedAt(ctx context.Context, workspaceID string, bouncedAt map[string]time.Time) error {
+	if len(bouncedAt) == 0 {
+		return nil
+	}
+
+	workspaceDB, err := r.workspaceRepo.GetConnection(ctx, workspaceID)
+	if err != nil {
+		return fmt.Errorf("failed to get workspace connection: %w", err)
+	}
+
+	emails := make([]string, 0, len(bouncedAt))
+	for email := range bouncedAt {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+	times := make([]string, len(emails))
+	for i, email := range emails {
+		times[i] = bouncedAt[email].UTC().Format(time.RFC3339Nano)
+	}
+
+	const query = `
+UPDATE contact_lists AS cl
+   SET status = 'bounced',
+       updated_at = r.at
+  FROM unnest($1::text[], $2::timestamptz[]) AS r(email, at)
+ WHERE cl.email = r.email
+   AND cl.status NOT IN ('complained', 'bounced')`
+
+	if _, err := workspaceDB.ExecContext(ctx, query, pq.Array(emails), pq.Array(times)); err != nil {
 		return fmt.Errorf("failed to mark emails as bounced: %w", err)
 	}
 

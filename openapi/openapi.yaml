@@ -7,6 +7,9 @@ info:
     name: Notifuse Support
     url: https://www.notifuse.com/support
     email: hello@notifuse.com
+  license:
+    name: BUSL-1.1
+    url: https://github.com/Notifuse/notifuse/blob/main/LICENSE
 servers:
   - url: https://{notifuseDomain}
     description: Customer-specific Notifuse API server
@@ -15,6 +18,26 @@ servers:
         description: Your unique Notifuse domain
         default: demo.notifuse.com
 paths:
+  /track:
+    $ref: './paths/web-analytics.yaml#/~1track'
+  /api/workspaces.setWebAnalyticsSettings:
+    $ref: './paths/web-analytics.yaml#/~1api~1workspaces.setWebAnalyticsSettings'
+  /api/webAnalytics.backfillStart:
+    $ref: './paths/web-analytics.yaml#/~1api~1webAnalytics.backfillStart'
+  /api/webAnalytics.backfillStatus:
+    $ref: './paths/web-analytics.yaml#/~1api~1webAnalytics.backfillStatus'
+  /api/webAnalytics.backfillCancel:
+    $ref: './paths/web-analytics.yaml#/~1api~1webAnalytics.backfillCancel'
+  /api/annotations.list:
+    $ref: './paths/annotations.yaml#/~1api~1annotations.list'
+  /api/annotations.get:
+    $ref: './paths/annotations.yaml#/~1api~1annotations.get'
+  /api/annotations.create:
+    $ref: './paths/annotations.yaml#/~1api~1annotations.create'
+  /api/annotations.update:
+    $ref: './paths/annotations.yaml#/~1api~1annotations.update'
+  /api/annotations.delete:
+    $ref: './paths/annotations.yaml#/~1api~1annotations.delete'
   /api/transactional.send:
     $ref: './paths/transactional.yaml#/~1api~1transactional.send'
   /api/contacts.list:
@@ -33,8 +56,64 @@ paths:
     $ref: './paths/contacts.yaml#/~1api~1contacts.delete'
   /api/contactLists.updateStatus:
     $ref: './paths/contact-lists.yaml#/~1api~1contactLists.updateStatus'
+  /api/automations.list:
+    $ref: './paths/automations.yaml#/~1api~1automations.list'
+  /api/automations.nodeStats:
+    $ref: './paths/automations.yaml#/~1api~1automations.nodeStats'
+  /api/lists.list:
+    $ref: './paths/lists.yaml#/~1api~1lists.list'
+  /api/lists.get:
+    $ref: './paths/lists.yaml#/~1api~1lists.get'
+  /api/lists.create:
+    $ref: './paths/lists.yaml#/~1api~1lists.create'
+  /api/lists.update:
+    $ref: './paths/lists.yaml#/~1api~1lists.update'
+  /api/lists.delete:
+    $ref: './paths/lists.yaml#/~1api~1lists.delete'
+  /api/lists.stats:
+    $ref: './paths/lists.yaml#/~1api~1lists.stats'
+  /api/segments.list:
+    $ref: './paths/segments.yaml#/~1api~1segments.list'
+  /api/segments.get:
+    $ref: './paths/segments.yaml#/~1api~1segments.get'
+  /api/segments.create:
+    $ref: './paths/segments.yaml#/~1api~1segments.create'
+  /api/segments.update:
+    $ref: './paths/segments.yaml#/~1api~1segments.update'
+  /api/segments.delete:
+    $ref: './paths/segments.yaml#/~1api~1segments.delete'
+  /api/segments.rebuild:
+    $ref: './paths/segments.yaml#/~1api~1segments.rebuild'
+  /api/segments.preview:
+    $ref: './paths/segments.yaml#/~1api~1segments.preview'
+  /api/segments.contacts:
+    $ref: './paths/segments.yaml#/~1api~1segments.contacts'
+  /api/automations.get:
+    $ref: './paths/automations.yaml#/~1api~1automations.get'
+  /api/automations.create:
+    $ref: './paths/automations.yaml#/~1api~1automations.create'
+  /api/automations.update:
+    $ref: './paths/automations.yaml#/~1api~1automations.update'
+  /api/automations.delete:
+    $ref: './paths/automations.yaml#/~1api~1automations.delete'
+  /api/automations.activate:
+    $ref: './paths/automations.yaml#/~1api~1automations.activate'
+  /api/automations.pause:
+    $ref: './paths/automations.yaml#/~1api~1automations.pause'
+  /api/automations.nodeExecutions:
+    $ref: './paths/automations.yaml#/~1api~1automations.nodeExecutions'
+  /api/contactLists.getByIDs:
+    $ref: './paths/contact-lists.yaml#/~1api~1contactLists.getByIDs'
+  /api/contactLists.getContactsByList:
+    $ref: './paths/contact-lists.yaml#/~1api~1contactLists.getContactsByList'
+  /api/contactLists.getListsByContact:
+    $ref: './paths/contact-lists.yaml#/~1api~1contactLists.getListsByContact'
+  /api/contactLists.removeContact:
+    $ref: './paths/contact-lists.yaml#/~1api~1contactLists.removeContact'
   /api/broadcasts.list:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.list'
+  /api/broadcasts.estimateAudience:
+    $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.estimateAudience'
   /api/broadcasts.get:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.get'
   /api/broadcasts.create:
@@ -49,6 +128,10 @@ paths:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.resume'
   /api/broadcasts.cancel:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.cancel'
+  /api/broadcasts.unschedule:
+    $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.unschedule'
+  /api/broadcasts.retryFailed:
+    $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.retryFailed'
   /api/broadcasts.sendToIndividual:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.sendToIndividual'
   /api/broadcasts.delete:
@@ -63,6 +146,8 @@ paths:
     $ref: './paths/broadcasts.yaml#/~1api~1broadcasts.testRecipientFeed'
   /api/templates.list:
     $ref: './paths/templates.yaml#/~1api~1templates.list'
+  /api/templates.usage:
+    $ref: './paths/templates.yaml#/~1api~1templates.usage'
   /api/templates.get:
     $ref: './paths/templates.yaml#/~1api~1templates.get'
   /api/templates.create:
@@ -73,6 +158,44 @@ paths:
     $ref: './paths/templates.yaml#/~1api~1templates.delete'
   /api/templates.compile:
     $ref: './paths/templates.yaml#/~1api~1templates.compile'
+  /api/blogCategories.list:
+    $ref: './paths/blog.yaml#/~1api~1blogCategories.list'
+  /api/blogCategories.get:
+    $ref: './paths/blog.yaml#/~1api~1blogCategories.get'
+  /api/blogCategories.create:
+    $ref: './paths/blog.yaml#/~1api~1blogCategories.create'
+  /api/blogCategories.update:
+    $ref: './paths/blog.yaml#/~1api~1blogCategories.update'
+  /api/blogCategories.delete:
+    $ref: './paths/blog.yaml#/~1api~1blogCategories.delete'
+  /api/blogPosts.list:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.list'
+  /api/blogPosts.counts:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.counts'
+  /api/blogPosts.get:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.get'
+  /api/blogPosts.create:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.create'
+  /api/blogPosts.update:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.update'
+  /api/blogPosts.delete:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.delete'
+  /api/blogPosts.publish:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.publish'
+  /api/blogPosts.unpublish:
+    $ref: './paths/blog.yaml#/~1api~1blogPosts.unpublish'
+  /api/blogThemes.list:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.list'
+  /api/blogThemes.get:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.get'
+  /api/blogThemes.getPublished:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.getPublished'
+  /api/blogThemes.create:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.create'
+  /api/blogThemes.update:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.update'
+  /api/blogThemes.publish:
+    $ref: './paths/blog.yaml#/~1api~1blogThemes.publish'
   /api/customEvents.import:
     $ref: './paths/custom-events.yaml#/~1api~1customEvents.import'
   /api/webhookSubscriptions.create:
@@ -95,10 +218,22 @@ paths:
     $ref: './paths/webhook-subscriptions.yaml#/~1api~1webhookSubscriptions.test'
   /api/webhookSubscriptions.eventTypes:
     $ref: './paths/webhook-subscriptions.yaml#/~1api~1webhookSubscriptions.eventTypes'
+  /api/auditLogs.list:
+    $ref: './paths/audit-logs.yaml#/~1api~1auditLogs.list'
+  /api/auditLogs.get:
+    $ref: './paths/audit-logs.yaml#/~1api~1auditLogs.get'
+  /api/auditLogs.actions:
+    $ref: './paths/audit-logs.yaml#/~1api~1auditLogs.actions'
+  /api/auditLogs.export:
+    $ref: './paths/audit-logs.yaml#/~1api~1auditLogs.export'
+  /api/workspaces.setAuditLogSettings:
+    $ref: './paths/audit-logs.yaml#/~1api~1workspaces.setAuditLogSettings'
   /subscribe:
     $ref: './paths/subscribe.yaml#/~1subscribe'
   /api/lists.subscribe:
     $ref: './paths/subscribe.yaml#/~1api~1lists.subscribe'
+  /api/workspaces.setBotProtection:
+    $ref: './paths/subscribe.yaml#/~1api~1workspaces.setBotProtection'
   /api/user.rootSignin:
     $ref: './paths/user.yaml#/~1api~1user.rootSignin'
 components:
@@ -106,8 +241,136 @@ components:
     BearerAuth:
       $ref: './components/security.yaml#/BearerAuth'
   schemas:
+    Automation:
+      $ref: './components/schemas/automation.yaml#/Automation'
+    NodeStatsResponse:
+      $ref: './components/schemas/automation.yaml#/NodeStatsResponse'
+    List:
+      $ref: './components/schemas/list.yaml#/List'
+    TemplateReference:
+      $ref: './components/schemas/list.yaml#/TemplateReference'
+    ListStats:
+      $ref: './components/schemas/list.yaml#/ListStats'
+    CreateListRequest:
+      $ref: './components/schemas/list.yaml#/CreateListRequest'
+    UpdateListRequest:
+      $ref: './components/schemas/list.yaml#/UpdateListRequest'
+    DeleteListRequest:
+      $ref: './components/schemas/list.yaml#/DeleteListRequest'
+    ListResponse:
+      $ref: './components/schemas/list.yaml#/ListResponse'
+    ListListsResponse:
+      $ref: './components/schemas/list.yaml#/ListListsResponse'
+    ListStatsResponse:
+      $ref: './components/schemas/list.yaml#/ListStatsResponse'
+    ListIdErrorResponse:
+      $ref: './components/schemas/list.yaml#/ListIdErrorResponse'
+    ListInUseErrorResponse:
+      $ref: './components/schemas/list.yaml#/ListInUseErrorResponse'
+    Segment:
+      $ref: './components/schemas/segment.yaml#/Segment'
+    SegmentLastError:
+      $ref: './components/schemas/segment.yaml#/SegmentLastError'
+    SegmentValueErrorResponse:
+      $ref: './components/schemas/segment.yaml#/SegmentValueErrorResponse'
+    SegmentTreeNode:
+      $ref: './components/schemas/segment.yaml#/SegmentTreeNode'
+    SegmentTreeBranch:
+      $ref: './components/schemas/segment.yaml#/SegmentTreeBranch'
+    SegmentTreeLeaf:
+      $ref: './components/schemas/segment.yaml#/SegmentTreeLeaf'
+    SegmentDimensionFilter:
+      $ref: './components/schemas/segment.yaml#/SegmentDimensionFilter'
+    SegmentContactListCondition:
+      $ref: './components/schemas/segment.yaml#/SegmentContactListCondition'
+    SegmentContactTimelineCondition:
+      $ref: './components/schemas/segment.yaml#/SegmentContactTimelineCondition'
+    SegmentCustomEventsGoalCondition:
+      $ref: './components/schemas/segment.yaml#/SegmentCustomEventsGoalCondition'
+    SegmentRetentionCondition:
+      $ref: './components/schemas/segment.yaml#/SegmentRetentionCondition'
+    CreateSegmentRequest:
+      $ref: './components/schemas/segment.yaml#/CreateSegmentRequest'
+    UpdateSegmentRequest:
+      $ref: './components/schemas/segment.yaml#/UpdateSegmentRequest'
+    DeleteSegmentRequest:
+      $ref: './components/schemas/segment.yaml#/DeleteSegmentRequest'
+    RebuildSegmentRequest:
+      $ref: './components/schemas/segment.yaml#/RebuildSegmentRequest'
+    PreviewSegmentRequest:
+      $ref: './components/schemas/segment.yaml#/PreviewSegmentRequest'
+    PreviewSegmentResponse:
+      $ref: './components/schemas/segment.yaml#/PreviewSegmentResponse'
+    SegmentResponse:
+      $ref: './components/schemas/segment.yaml#/SegmentResponse'
+    ListSegmentsResponse:
+      $ref: './components/schemas/segment.yaml#/ListSegmentsResponse'
+    SegmentContactsResponse:
+      $ref: './components/schemas/segment.yaml#/SegmentContactsResponse'
+    RebuildSegmentResponse:
+      $ref: './components/schemas/segment.yaml#/RebuildSegmentResponse'
+    AutomationTrigger:
+      $ref: './components/schemas/automation.yaml#/AutomationTrigger'
+    AutomationNode:
+      $ref: './components/schemas/automation.yaml#/AutomationNode'
+    AutomationNodeConfigDelay:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigDelay'
+    AutomationNodeConfigEmail:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigEmail'
+    AutomationNodeConfigBranch:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigBranch'
+    AutomationNodeConfigFilter:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigFilter'
+    AutomationNodeConfigAddToList:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigAddToList'
+    AutomationNodeConfigRemoveFromList:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigRemoveFromList'
+    AutomationNodeConfigListStatusBranch:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigListStatusBranch'
+    AutomationNodeConfigABTest:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigABTest'
+    AutomationNodeConfigWebhook:
+      $ref: './components/schemas/automation.yaml#/AutomationNodeConfigWebhook'
+    CreateAutomationRequest:
+      $ref: './components/schemas/automation.yaml#/CreateAutomationRequest'
+    UpdateAutomationRequest:
+      $ref: './components/schemas/automation.yaml#/UpdateAutomationRequest'
+    AutomationIDRequest:
+      $ref: './components/schemas/automation.yaml#/AutomationIDRequest'
+    AutomationResponse:
+      $ref: './components/schemas/automation.yaml#/AutomationResponse'
+    AutomationDeletedListErrorResponse:
+      $ref: './components/schemas/automation.yaml#/AutomationDeletedListErrorResponse'
+    AutomationUpdateFailureResponse:
+      $ref: './components/schemas/automation.yaml#/AutomationUpdateFailureResponse'
+    ContactAutomation:
+      $ref: './components/schemas/automation.yaml#/ContactAutomation'
+    NodeExecution:
+      $ref: './components/schemas/automation.yaml#/NodeExecution'
+    NodeExecutionsResponse:
+      $ref: './components/schemas/automation.yaml#/NodeExecutionsResponse'
+    RemoveContactFromListRequest:
+      $ref: './components/schemas/contact.yaml#/RemoveContactFromListRequest'
+    ContactListResponse:
+      $ref: './components/schemas/contact.yaml#/ContactListResponse'
+    ContactListsResponse:
+      $ref: './components/schemas/contact.yaml#/ContactListsResponse'
+    InvalidStateErrorResponse:
+      $ref: './components/schemas/common.yaml#/InvalidStateErrorResponse'
     ErrorResponse:
       $ref: './components/schemas/common.yaml#/ErrorResponse'
+    PermissionErrorResponse:
+      $ref: './components/schemas/common.yaml#/PermissionErrorResponse'
+    AuditLog:
+      $ref: './components/schemas/audit-log.yaml#/AuditLog'
+    AuditChange:
+      $ref: './components/schemas/audit-log.yaml#/AuditChange'
+    AuditLogListResponse:
+      $ref: './components/schemas/audit-log.yaml#/AuditLogListResponse'
+    AuditActionDescriptor:
+      $ref: './components/schemas/audit-log.yaml#/AuditActionDescriptor'
+    AuditLogSettings:
+      $ref: './components/schemas/audit-log.yaml#/AuditLogSettings'
     SendTransactionalRequest:
       $ref: './components/schemas/transactional.yaml#/SendTransactionalRequest'
     TransactionalNotificationSendParams:
@@ -156,6 +419,8 @@ components:
       $ref: './components/schemas/broadcast.yaml#/VariationMetrics'
     AudienceSettings:
       $ref: './components/schemas/broadcast.yaml#/AudienceSettings'
+    AudienceSettingsPatch:
+      $ref: './components/schemas/broadcast.yaml#/AudienceSettingsPatch'
     ScheduleSettings:
       $ref: './components/schemas/broadcast.yaml#/ScheduleSettings'
     UTMParameters:
@@ -180,6 +445,10 @@ components:
       $ref: './components/schemas/broadcast.yaml#/SelectWinnerRequest'
     BroadcastListResponse:
       $ref: './components/schemas/broadcast.yaml#/BroadcastListResponse'
+    EstimateAudienceRequest:
+      $ref: './components/schemas/broadcast.yaml#/EstimateAudienceRequest'
+    EstimateAudienceResponse:
+      $ref: './components/schemas/broadcast.yaml#/EstimateAudienceResponse'
     VariationResult:
       $ref: './components/schemas/broadcast.yaml#/VariationResult'
     TestResultsResponse:
@@ -218,6 +487,52 @@ components:
       $ref: './components/schemas/template.yaml#/CompileTemplateResponse'
     TrackingSettings:
       $ref: './components/schemas/template.yaml#/TrackingSettings'
+    DisplayCondition:
+      $ref: './components/schemas/template.yaml#/DisplayCondition'
+    DisplayConditionRule:
+      $ref: './components/schemas/template.yaml#/DisplayConditionRule'
+    SEOSettings:
+      $ref: './components/schemas/blog.yaml#/SEOSettings'
+    BlogAuthor:
+      $ref: './components/schemas/blog.yaml#/BlogAuthor'
+    BlogCategory:
+      $ref: './components/schemas/blog.yaml#/BlogCategory'
+    CreateBlogCategoryRequest:
+      $ref: './components/schemas/blog.yaml#/CreateBlogCategoryRequest'
+    UpdateBlogCategoryRequest:
+      $ref: './components/schemas/blog.yaml#/UpdateBlogCategoryRequest'
+    BlogCategoryResponse:
+      $ref: './components/schemas/blog.yaml#/BlogCategoryResponse'
+    ListBlogCategoriesResponse:
+      $ref: './components/schemas/blog.yaml#/ListBlogCategoriesResponse'
+    BlogPost:
+      $ref: './components/schemas/blog.yaml#/BlogPost'
+    CreateBlogPostRequest:
+      $ref: './components/schemas/blog.yaml#/CreateBlogPostRequest'
+    UpdateBlogPostRequest:
+      $ref: './components/schemas/blog.yaml#/UpdateBlogPostRequest'
+    BlogPostResponse:
+      $ref: './components/schemas/blog.yaml#/BlogPostResponse'
+    ListBlogPostsResponse:
+      $ref: './components/schemas/blog.yaml#/ListBlogPostsResponse'
+    PublishBlogPostRequest:
+      $ref: './components/schemas/blog.yaml#/PublishBlogPostRequest'
+    BlogPostIdRequest:
+      $ref: './components/schemas/blog.yaml#/BlogPostIdRequest'
+    BlogThemeFiles:
+      $ref: './components/schemas/blog.yaml#/BlogThemeFiles'
+    BlogTheme:
+      $ref: './components/schemas/blog.yaml#/BlogTheme'
+    CreateBlogThemeRequest:
+      $ref: './components/schemas/blog.yaml#/CreateBlogThemeRequest'
+    UpdateBlogThemeRequest:
+      $ref: './components/schemas/blog.yaml#/UpdateBlogThemeRequest'
+    PublishBlogThemeRequest:
+      $ref: './components/schemas/blog.yaml#/PublishBlogThemeRequest'
+    BlogThemeResponse:
+      $ref: './components/schemas/blog.yaml#/BlogThemeResponse'
+    ListBlogThemesResponse:
+      $ref: './components/schemas/blog.yaml#/ListBlogThemesResponse'
     CustomEvent:
       $ref: './components/schemas/custom-event.yaml#/CustomEvent'
     ImportCustomEventsRequest:

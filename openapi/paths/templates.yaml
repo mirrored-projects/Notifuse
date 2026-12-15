@@ -73,6 +73,82 @@
             example:
               error: Failed to get templates
 
+/api/templates.usage:
+  get:
+    summary: Get template usage
+    description: >-
+      Counts the broadcasts, transactional notifications, automations and
+      double opt-in lists that use each template. Broadcasts count while they
+      may still send (draft, scheduled, processing, paused, testing,
+      test_completed or winner_selected), and an A/B broadcast counts only the
+      variations it can still send: the winner's once one is chosen, every
+      variation before; deleted notifications, automations
+      and lists do not count; an automation counts once, through its email
+      nodes or its trigger. Templates referenced in segment or trigger
+      conditions, and blog web templates, are not counted. With
+      `template_id`, only that template is counted and `references` lists the
+      objects using it, at most 50 per type, ordered by name; the counts stay
+      exact beyond. Requires the templates read permission; a type the member
+      cannot read (broadcasts, transactional, automations or lists read) is
+      left out of the counts and references and listed in `hidden_types`.
+    operationId: getTemplateUsage
+    security:
+      - BearerAuth: []
+    parameters:
+      - name: workspace_id
+        in: query
+        required: true
+        schema:
+          type: string
+        description: The ID of the workspace
+        example: ws_1234567890
+      - name: template_id
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Count this template only, and list what uses it.
+        example: black-friday
+    responses:
+      '200':
+        description: The usage
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/template.yaml#/TemplateUsageResponse'
+      '400':
+        description: Bad request - validation failed
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: 'invalid get template usage request: workspace_id is required'
+      '401':
+        description: Unauthorized - invalid or missing authentication token
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+      '403':
+        description: Forbidden - missing the templates read permission
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/PermissionErrorResponse'
+            example:
+              error: 'Insufficient permissions: read access to templates required'
+              resource: templates
+              permission: read
+      '500':
+        description: Internal server error
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: Failed to get template usage
+
 /api/templates.get:
   get:
     summary: Get a template
@@ -173,12 +249,26 @@
               duplicateId:
                 value:
                   error: Template id already exists
+              deletedTemplateId:
+                summary: The id belongs to a deleted template
+                value:
+                  error: "Template id belongs to a deleted template and cannot be reused: deleted templates are kept so messages already sent with them can still be displayed. Choose another id"
               missingEmail:
                 value:
                   error: "email is required for channel 'email'"
               invalidId:
                 value:
                   error: id must contain only letters, numbers, underscores, and hyphens
+      '413':
+        description: |
+          The request body is larger than 1 MiB (1,048,576 bytes), the limit of a template request.
+          A template of the gallery weighs about 20 KB per language.
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: 'Request body too large: a template request is limited to 1048576 bytes'
       '401':
         description: Unauthorized - invalid or missing authentication token
         content:
@@ -197,7 +287,11 @@
 /api/templates.update:
   post:
     summary: Update a template
-    description: Updates an existing template. Creates a new version of the template.
+    description: >-
+      Updates an existing template. Creates a new version of the template. The email's
+      `editor_mode` must stay the one the template was created with; to switch between the
+      visual editor and MJML code, create a new template. A deleted template cannot be
+      updated.
     operationId: updateTemplate
     security:
       - BearerAuth: []
@@ -223,6 +317,21 @@
           application/json:
             schema:
               $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            examples:
+              editorModeChange:
+                summary: The update is in the other editor mode
+                value:
+                  error: "cannot change editor mode: template was created in 'code' mode and its mode can't be changed; create a new template in 'visual' mode and copy the content with Import or Export MJML"
+      '413':
+        description: |
+          The request body is larger than 1 MiB (1,048,576 bytes), the limit of a template request.
+          A template of the gallery weighs about 20 KB per language.
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: 'Request body too large: a template request is limited to 1048576 bytes'
       '401':
         description: Unauthorized - invalid or missing authentication token
         content:
@@ -230,7 +339,7 @@
             schema:
               $ref: '../components/schemas/common.yaml#/ErrorResponse'
       '404':
-        description: Template not found
+        description: Template not found, or deleted
         content:
           application/json:
             schema:
@@ -249,7 +358,11 @@
 /api/templates.delete:
   post:
     summary: Delete a template
-    description: Soft-deletes a template. The template will be marked as deleted but not removed from the database.
+    description: >-
+      Soft-deletes a template: it disappears from `templates.list` and can no longer be updated,
+      but every version is kept, because messages already sent (message history, broadcast
+      reports) are rendered from them. `templates.get` still returns it, with `deleted_at` set.
+      Its id stays reserved: creating a template with the same id is refused.
     operationId: deleteTemplate
     security:
       - BearerAuth: []
@@ -332,6 +445,16 @@
               $ref: '../components/schemas/common.yaml#/ErrorResponse'
             example:
               error: "Compilation failed: Invalid MJML syntax"
+      '413':
+        description: |
+          The request body is larger than 1 MiB (1,048,576 bytes), the limit of a template request.
+          A template of the gallery weighs about 20 KB per language.
+        content:
+          application/json:
+            schema:
+              $ref: '../components/schemas/common.yaml#/ErrorResponse'
+            example:
+              error: 'Request body too large: a template request is limited to 1048576 bytes'
       '401':
         description: Unauthorized - invalid or missing authentication token
         content:

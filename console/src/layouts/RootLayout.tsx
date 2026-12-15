@@ -2,11 +2,13 @@ import { Outlet, useNavigate, useMatch } from '@tanstack/react-router'
 import { Spin } from 'antd'
 import { useLingui } from '@lingui/react/macro'
 import { useAuth } from '../contexts/AuthContext'
+import { isRootUser } from '../services/api/auth'
+import { LicenseBanner } from '../components/license/LicenseBanner'
 import { useEffect } from 'react'
 
 export function RootLayout() {
   const { t } = useLingui()
-  const { isAuthenticated, loading, workspaces } = useAuth()
+  const { isAuthenticated, loading, workspaces, user, twoFactorRequired, rootSessionWithoutCode } = useAuth()
   const navigate = useNavigate()
 
   const isSigninRoute = useMatch({ from: '/console/signin', shouldThrow: false })
@@ -17,11 +19,15 @@ export function RootLayout() {
   const isLogoutRoute = useMatch({ from: '/console/logout', shouldThrow: false })
   const isWorkspaceCreateRoute = useMatch({ from: '/console/workspace/create', shouldThrow: false })
   const isSetupRoute = useMatch({ from: '/console/setup', shouldThrow: false })
+  const isAccountSecurityRoute = useMatch({ from: '/console/account/security', shouldThrow: false })
+  // The MCP connection page needs no session: the API key pasted there is the proof.
+  const isOAuthAuthorizeRoute = useMatch({ from: '/console/oauth/authorize', shouldThrow: false })
 
   // Check if system is installed (explicitly check for true to handle undefined case)
   const isInstalled = window.IS_INSTALLED === true
 
-  const isPublicRoute = isSigninRoute || isAcceptInvitationRoute || isLogoutRoute || isSetupRoute
+  const isPublicRoute =
+    isSigninRoute || isAcceptInvitationRoute || isLogoutRoute || isSetupRoute || isOAuthAuthorizeRoute
 
   // If system is not installed, redirect to setup wizard
   const shouldRedirectToSetup = !isInstalled && !isSetupRoute
@@ -30,9 +36,28 @@ export function RootLayout() {
   const shouldRedirectToSignin =
     !isLogoutRoute && !isSigninRoute && !isAuthenticated && !isPublicRoute && !shouldRedirectToSetup
 
-  // If authenticated and has no workspaces, redirect to workspace creation
+  // A root user with no workspace is sent to create the first one. Only root can create a
+  // workspace, so anyone else with none stays on the dashboard, where their pending
+  // invitations are: sending them to the form left them on a page the server refuses, which
+  // "back" bounced them to again.
+  // The instance requires two-factor authentication and this session has not passed it: only
+  // the account security page works until it does (user.me withholds the workspaces).
+  const shouldRedirectToAccountSecurity =
+    isAuthenticated &&
+    (twoFactorRequired || rootSessionWithoutCode) &&
+    !isAccountSecurityRoute &&
+    !isPublicRoute
+
   const shouldRedirectToCreateWorkspace =
-    isAuthenticated && workspaces.length === 0 && !isWorkspaceCreateRoute && !isLogoutRoute
+    isAuthenticated &&
+    !twoFactorRequired &&
+    !rootSessionWithoutCode &&
+    workspaces.length === 0 &&
+    isRootUser(user?.email) &&
+    !isWorkspaceCreateRoute &&
+    !isAccountSecurityRoute &&
+    !isLogoutRoute &&
+    !isOAuthAuthorizeRoute
 
   // console.log('isAuthenticated', isAuthenticated)
   // handle redirection...
@@ -71,26 +96,48 @@ export function RootLayout() {
       return
     }
 
+    if (shouldRedirectToAccountSecurity) {
+      navigate({ to: '/console/account/security', replace: true })
+      return
+    }
+
     if (shouldRedirectToCreateWorkspace) {
       navigate({ to: '/console/workspace/create' })
       return
     }
-  }, [loading, shouldRedirectToSetup, shouldRedirectToSignin, shouldRedirectToCreateWorkspace, navigate])
+  }, [
+    loading,
+    shouldRedirectToSetup,
+    shouldRedirectToSignin,
+    shouldRedirectToAccountSecurity,
+    shouldRedirectToCreateWorkspace,
+    navigate
+  ])
 
   if (
     loading ||
     shouldRedirectToSetup ||
     shouldRedirectToSignin ||
+    shouldRedirectToAccountSecurity ||
     shouldRedirectToCreateWorkspace
   ) {
     return (
       <div
         style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}
       >
-        <Spin size="large" tip={t`Loading...`} fullscreen />
+        <Spin size="large" description={t`Loading...`} fullscreen />
       </div>
     )
   }
 
-  return <Outlet />
+  // The licence banner is mounted here rather than in WorkspaceLayout because licence-imposed
+  // read-only mode is a property of the deployment — one Postgres database — not of a workspace.
+  // It has to be on screen while a workspace is being picked, or created, or while there is none
+  // at all, which is the state a walled console can most easily end up in.
+  return (
+    <>
+      <LicenseBanner />
+      <Outlet />
+    </>
+  )
 }

@@ -1,4 +1,6 @@
 import React, { useState } from 'react'
+import { i18n } from '@lingui/core'
+import { msg } from '@lingui/core/macro'
 import { useLingui } from '@lingui/react/macro'
 import { Switch, Drawer, Button } from 'antd'
 import { Editor } from '@monaco-editor/react'
@@ -10,9 +12,9 @@ import {
 import { MJML_COMPONENT_DEFAULTS } from '../mjml-defaults'
 import { faCode } from '@fortawesome/free-solid-svg-icons'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import PanelLayout from '../panels/PanelLayout'
-import InputLayout from '../ui/InputLayout'
 import CSSPreview from '../ui/CodePreview'
+import { SettingsRow } from '../ui/fields/SettingsRow'
+import { SettingsSection } from '../ui/fields/SettingsSections'
 
 // Functional component for settings panel with i18n support
 interface MjStyleSettingsPanelProps {
@@ -105,20 +107,23 @@ const MjStyleSettingsPanel: React.FC<MjStyleSettingsPanelProps> = ({
   const hasContent = blockContent.trim().length > 0
 
   return (
-    <PanelLayout title={t`Style Attributes`}>
-      <InputLayout
-        label={t`Inline Styles`}
+    <SettingsSection sectionKey="mj-style:css" title={t`CSS`} first>
+      <SettingsRow
+        label={t`Inline styles`}
         help={t`When enabled, these styles will be added as inline style attributes to every matching HTML element in the email. This is important for maximum email client compatibility since many email clients strip out non-inline styles.`}
+        isSet={currentAttributes['inline'] === 'inline'}
+        onReset={() => onUpdate({ inline: undefined })}
       >
         <Switch
           size="small"
+          aria-label={t`Inline styles`}
           checked={currentAttributes['inline'] === 'inline'}
           onChange={(checked) => onUpdate({ inline: checked ? 'inline' : undefined })}
         />
-      </InputLayout>
+      </SettingsRow>
 
-      <InputLayout label={t`CSS Content`} layout="vertical">
-        <div className="flex flex-col gap-3">
+      <SettingsRow label={t`CSS Content`} vertical>
+        <div className="flex flex-col gap-2">
           {hasContent && (
             <CSSPreview
               code={blockContent}
@@ -128,14 +133,7 @@ const MjStyleSettingsPanel: React.FC<MjStyleSettingsPanelProps> = ({
             />
           )}
 
-          <Button
-            type="primary"
-            ghost
-            size="small"
-            block
-            onClick={handleEditClick}
-            className="self-start"
-          >
+          <Button type="primary" ghost size="small" block onClick={handleEditClick}>
             {hasContent ? t`Edit CSS` : t`Add CSS`}
           </Button>
         </div>
@@ -145,7 +143,7 @@ const MjStyleSettingsPanel: React.FC<MjStyleSettingsPanelProps> = ({
           placement="right"
           open={isDrawerOpen}
           onClose={handleDrawerCancel}
-          width="60vw"
+          size="60vw"
           styles={{
             body: { padding: 0 }
           }}
@@ -161,7 +159,7 @@ const MjStyleSettingsPanel: React.FC<MjStyleSettingsPanelProps> = ({
           }
         >
           <Editor
-            height="calc(100vh - 64px)"
+            height="calc(100vh - 55px)"
             language="css"
             theme="vs"
             value={tempCssContent}
@@ -170,8 +168,8 @@ const MjStyleSettingsPanel: React.FC<MjStyleSettingsPanelProps> = ({
             beforeMount={beforeMount}
           />
         </Drawer>
-      </InputLayout>
-    </PanelLayout>
+      </SettingsRow>
+    </SettingsSection>
   )
 }
 
@@ -184,7 +182,7 @@ export class MjStyleBlock extends BaseEmailBlock {
   }
 
   getLabel(): string {
-    return 'Custom CSS'
+    return i18n._(msg({ message: 'Custom CSS', context: 'email block' }))
   }
 
   getDescription(): React.ReactNode {
@@ -217,9 +215,9 @@ export class MjStyleBlock extends BaseEmailBlock {
    */
   renderSettingsPanel(
     onUpdate: OnUpdateAttributesFunction,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Required by interface
+    // Required by interface
     _blockDefaults: MergedBlockAttributes,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Required by interface
+    // Required by interface
     _emailTree?: EmailBlock
   ): React.ReactNode {
     const currentAttributes = (this.block.attributes ?? {}) as MJStyleAttributes

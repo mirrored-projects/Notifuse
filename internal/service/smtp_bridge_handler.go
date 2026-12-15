@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"mime/multipart"
@@ -99,6 +100,24 @@ func (s *SMTPBridgeHandlerService) Authenticate(username, password string) (stri
 			"user_id":     claims.UserID,
 		}).Warn("SMTP bridge: Email mismatch")
 		return "", fmt.Errorf("email does not match token")
+	}
+
+	// The claims say API key; the account they name must be one too. Checked by the
+	// same rule as the HTTP API: a revoked key's account is gone, and a person's
+	// account is not a key.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, domain.UserIDKey, claims.UserID)
+	ctx = context.WithValue(ctx, domain.UserTypeKey, claims.Type)
+	if _, err := s.authService.AuthenticateUserFromContext(ctx); err != nil {
+		if !errors.Is(err, domain.ErrAPIKeyRevoked) {
+			return "", fmt.Errorf("failed to verify API key: %w", err)
+		}
+		s.logger.WithFields(map[string]interface{}{
+			"api_email": apiEmail,
+			"user_id":   claims.UserID,
+		}).Warn("SMTP bridge: Token does not name an API key account")
+		return "", fmt.Errorf("invalid API key")
 	}
 
 	s.logger.WithFields(map[string]interface{}{
@@ -224,12 +243,18 @@ func (s *SMTPBridgeHandlerService) HandleMessage(userID string, from string, to 
 		return fmt.Errorf("notification.contact.email is required")
 	}
 
-	// Set SystemCallKey in context to skip authentication in SendNotification
-	// since we've already authenticated the user via JWT token in the SMTP bridge
-	systemCtx := context.WithValue(ctx, domain.SystemCallKey, true)
+	// Seed the identity we already resolved instead of stamping SystemCallKey, so
+	// AuthenticateUserForWorkspace short-circuits onto it and SendNotification runs the
+	// same permission gate as the HTTP path rather than skipping authorization entirely.
+	// The workspace ID seeded into WorkspaceUserKey and WorkspaceMembershipKey must be the
+	// one passed to SendNotification below: both keys are workspace-scoped, and a mismatch
+	// silently falls through to a full authentication that this context cannot satisfy.
+	authCtx := context.WithValue(ctx, domain.WorkspaceUserKey(workspaceID),
+		&domain.User{ID: userID, Type: domain.UserTypeAPIKey})
+	authCtx = context.WithValue(authCtx, domain.WorkspaceMembershipKey(workspaceID), userWorkspace)
 
 	// Send the transactional notification
-	sentMessageID, err := s.transactionalNotificationService.SendNotification(systemCtx, workspaceID, payload.Notification)
+	sentMessageID, err := s.transactionalNotificationService.SendNotification(authCtx, workspaceID, payload.Notification)
 	if err != nil {
 		s.logger.WithFields(map[string]interface{}{
 			"workspace_id":    workspaceID,

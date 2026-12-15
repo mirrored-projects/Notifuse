@@ -125,8 +125,9 @@ func TestMessageHistoryHandler_handleList_AuthenticationError(t *testing.T) {
 		Return(context.Background(), mockSpan)
 	mockTracer.EXPECT().
 		EndSpan(mockSpan, nil)
+	sessionGone := fmt.Errorf("%w: expired", domain.ErrSessionAuthFailed)
 	mockTracer.EXPECT().
-		MarkSpanError(gomock.Any(), assert.AnError)
+		MarkSpanError(gomock.Any(), sessionGone)
 
 	// Set up logger mock to expect error call
 	mockLogger.EXPECT().Error(gomock.Any()).Times(1)
@@ -134,18 +135,18 @@ func TestMessageHistoryHandler_handleList_AuthenticationError(t *testing.T) {
 	// Mock auth service to return error
 	mockAuthService.EXPECT().
 		AuthenticateUserForWorkspace(gomock.Any(), "ws123").
-		Return(nil, nil, nil, assert.AnError)
+		Return(nil, nil, nil, sessionGone)
 
 	// Call the handler
 	handler.handleList(w, req)
 
-	// Check response
+	// Check response: only a dead session answers 401
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
 	var response map[string]string
 	err := json.NewDecoder(w.Body).Decode(&response)
 	require.NoError(t, err)
-	assert.Equal(t, "Unauthorized", response["error"])
+	assert.NotEmpty(t, response["error"])
 }
 
 func TestMessageHistoryHandler_handleList_ValidationError(t *testing.T) {
@@ -1048,7 +1049,10 @@ func TestMessageHistoryHandler_handleBroadcastStats_Success(t *testing.T) {
 	// Mock message history service
 	mockService.EXPECT().
 		GetBroadcastStats(gomock.Any(), "ws123", "bc123").
-		Return(stats, nil)
+		Return(&domain.BroadcastDeliveryStats{
+			Stats: stats,
+			Queue: &domain.EmailQueueSourceCounts{Pending: 3, FailedTerminal: 4},
+		}, nil)
 
 	// Call the handler
 	handler.handleBroadcastStats(w, req)
@@ -1072,4 +1076,143 @@ func TestMessageHistoryHandler_handleBroadcastStats_Success(t *testing.T) {
 	assert.Equal(t, float64(50), statsMap["total_opened"])
 	assert.Equal(t, float64(30), statsMap["total_clicked"])
 	assert.Equal(t, float64(2), statsMap["total_unsubscribed"])
+
+	// The queue counts ride on this same response: they are what separates a
+	// campaign that has finished from one still working, and the console polls
+	// this endpoint per broadcast card already.
+	queueMap, ok := response["queue"].(map[string]interface{})
+	require.True(t, ok, "Queue counts should be a map")
+	assert.Equal(t, float64(3), queueMap["pending"])
+	assert.Equal(t, float64(4), queueMap["failed_terminal"])
+}
+
+// The per-link drill-down: clicked_url reaches the service decoded, and is refused without
+// the broadcast it is scoped to.
+func TestMessageHistoryHandler_handleList_ClickedURL(t *testing.T) {
+	user := &domain.User{ID: "user123", Email: "test@example.com"}
+	const link = "https://shop.example.com/a?b=1&c=2#top"
+
+	expectRequest := func(mockTracer *pkgmocks.MockTracer, mockAuthService *mocks.MockAuthService) {
+		mockSpan := &trace.Span{}
+		mockTracer.EXPECT().StartSpan(gomock.Any(), "MessageHistoryHandler.handleList").Return(context.Background(), mockSpan)
+		mockTracer.EXPECT().EndSpan(mockSpan, nil)
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws123").Return(context.Background(), user, nil, nil)
+	}
+
+	t.Run("passed to the service", func(t *testing.T) {
+		handler, mockService, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+		expectRequest(mockTracer, mockAuthService)
+		mockService.EXPECT().
+			ListMessages(gomock.Any(), "ws123", gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, params domain.MessageListParams) (*domain.MessageListResult, error) {
+				assert.Equal(t, "bc-1", params.BroadcastID)
+				assert.Equal(t, link, params.ClickedURL)
+				return &domain.MessageListResult{Messages: []*domain.MessageHistory{}}, nil
+			})
+
+		query := url.Values{"workspace_id": {"ws123"}, "broadcast_id": {"bc-1"}, "clicked_url": {link}}
+		w := httptest.NewRecorder()
+		handler.handleList(w, httptest.NewRequest(http.MethodGet, "/api/messages.list?"+query.Encode(), nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("refused without broadcast_id", func(t *testing.T) {
+		handler, _, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+		expectRequest(mockTracer, mockAuthService)
+
+		query := url.Values{"workspace_id": {"ws123"}, "clicked_url": {link}}
+		w := httptest.NewRecorder()
+		handler.handleList(w, httptest.NewRequest(http.MethodGet, "/api/messages.list?"+query.Encode(), nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "clicked_url requires broadcast_id")
+	})
+}
+
+func TestMessageHistoryHandler_handleList_TransactionalNotificationFilter(t *testing.T) {
+	handler, mockService, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/messages.list?workspace_id=ws123&transactional_notification_id=password_reset", nil)
+	w := httptest.NewRecorder()
+
+	mockSpan := &trace.Span{}
+	mockTracer.EXPECT().StartSpan(gomock.Any(), "MessageHistoryHandler.handleList").Return(context.Background(), mockSpan)
+	mockTracer.EXPECT().EndSpan(mockSpan, nil)
+	mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws123").
+		Return(context.Background(), &domain.User{ID: "user123"}, nil, nil)
+
+	mockService.EXPECT().
+		ListMessages(gomock.Any(), "ws123", gomock.Eq(domain.MessageListParams{
+			Limit:                       20,
+			TransactionalNotificationID: "password_reset",
+		})).
+		Return(&domain.MessageListResult{Messages: []*domain.MessageHistory{}}, nil)
+
+	handler.handleList(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestMessageHistoryHandler_handleList_Order(t *testing.T) {
+	expectRequest := func(mockTracer *pkgmocks.MockTracer, mockAuthService *mocks.MockAuthService) {
+		mockSpan := &trace.Span{}
+		mockTracer.EXPECT().StartSpan(gomock.Any(), "MessageHistoryHandler.handleList").Return(context.Background(), mockSpan)
+		mockTracer.EXPECT().EndSpan(mockSpan, nil)
+		mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws123").
+			Return(context.Background(), &domain.User{ID: "user123"}, nil, nil)
+	}
+
+	t.Run("order_by and order reach the service", func(t *testing.T) {
+		handler, mockService, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+		expectRequest(mockTracer, mockAuthService)
+		mockService.EXPECT().
+			ListMessages(gomock.Any(), "ws123", gomock.Eq(domain.MessageListParams{
+				Limit:       20,
+				BroadcastID: "bc-1",
+				OrderBy:     "opened_at",
+				Order:       "asc",
+			})).
+			Return(&domain.MessageListResult{Messages: []*domain.MessageHistory{}}, nil)
+
+		query := url.Values{"workspace_id": {"ws123"}, "broadcast_id": {"bc-1"}, "order_by": {"opened_at"}, "order": {"asc"}}
+		w := httptest.NewRecorder()
+		handler.handleList(w, httptest.NewRequest(http.MethodGet, "/api/messages.list?"+query.Encode(), nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	refused := map[string]struct {
+		query url.Values
+		error string
+	}{
+		"unknown order_by": {url.Values{"broadcast_id": {"bc-1"}, "order_by": {"bogus"}}, "invalid order_by"},
+		"unknown order":    {url.Values{"broadcast_id": {"bc-1"}, "order": {"sideways"}}, "invalid order"},
+		"no bound":         {url.Values{"order_by": {"opened_at"}}, "order_by and order need created_after or an indexed filter"},
+	}
+	for name, tc := range refused {
+		t.Run(name+" answers 400", func(t *testing.T) {
+			handler, _, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+			expectRequest(mockTracer, mockAuthService)
+			tc.query.Set("workspace_id", "ws123")
+			w := httptest.NewRecorder()
+			handler.handleList(w, httptest.NewRequest(http.MethodGet, "/api/messages.list?"+tc.query.Encode(), nil))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), tc.error)
+		})
+	}
+}
+
+func TestMessageHistoryHandler_handleList_InvalidCursor(t *testing.T) {
+	handler, mockService, mockAuthService, mockTracer, _ := setupMessageHistoryHandlerTest(t)
+	mockSpan := &trace.Span{}
+	mockTracer.EXPECT().StartSpan(gomock.Any(), "MessageHistoryHandler.handleList").Return(context.Background(), mockSpan)
+	mockTracer.EXPECT().EndSpan(mockSpan, nil)
+	mockAuthService.EXPECT().AuthenticateUserForWorkspace(gomock.Any(), "ws123").
+		Return(context.Background(), &domain.User{ID: "user123"}, nil, nil)
+	mockService.EXPECT().ListMessages(gomock.Any(), "ws123", gomock.Any()).
+		Return(nil, fmt.Errorf("%w format: the cursor belongs to another order", domain.ErrInvalidCursor))
+
+	query := url.Values{"workspace_id": {"ws123"}, "broadcast_id": {"bc-1"}, "order_by": {"opened_at"}, "cursor": {"abc"}}
+	w := httptest.NewRecorder()
+	handler.handleList(w, httptest.NewRequest(http.MethodGet, "/api/messages.list?"+query.Encode(), nil))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "invalid cursor format: the cursor belongs to another order")
 }

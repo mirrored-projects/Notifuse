@@ -50,6 +50,21 @@ func (mr *MockSegmentRepositoryMockRecorder) AddContactToSegment(arg0, arg1, arg
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddContactToSegment", reflect.TypeOf((*MockSegmentRepository)(nil).AddContactToSegment), arg0, arg1, arg2, arg3, arg4)
 }
 
+// ClearSegmentLastErrorForEmail mocks base method.
+func (m *MockSegmentRepository) ClearSegmentLastErrorForEmail(arg0 context.Context, arg1, arg2 string, arg3 int64, arg4 string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClearSegmentLastErrorForEmail", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClearSegmentLastErrorForEmail indicates an expected call of ClearSegmentLastErrorForEmail.
+func (mr *MockSegmentRepositoryMockRecorder) ClearSegmentLastErrorForEmail(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearSegmentLastErrorForEmail", reflect.TypeOf((*MockSegmentRepository)(nil).ClearSegmentLastErrorForEmail), arg0, arg1, arg2, arg3, arg4)
+}
+
 // CreateSegment mocks base method.
 func (m *MockSegmentRepository) CreateSegment(arg0 context.Context, arg1 string, arg2 *domain.Segment) error {
 	m.ctrl.T.Helper()
@@ -62,6 +77,20 @@ func (m *MockSegmentRepository) CreateSegment(arg0 context.Context, arg1 string,
 func (mr *MockSegmentRepositoryMockRecorder) CreateSegment(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateSegment", reflect.TypeOf((*MockSegmentRepository)(nil).CreateSegment), arg0, arg1, arg2)
+}
+
+// DeleteForEmail mocks base method.
+func (m *MockSegmentRepository) DeleteForEmail(arg0 context.Context, arg1, arg2 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteForEmail", arg0, arg1, arg2)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteForEmail indicates an expected call of DeleteForEmail.
+func (mr *MockSegmentRepositoryMockRecorder) DeleteForEmail(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteForEmail", reflect.TypeOf((*MockSegmentRepository)(nil).DeleteForEmail), arg0, arg1, arg2)
 }
 
 // DeleteSegment mocks base method.
@@ -123,6 +152,21 @@ func (mr *MockSegmentRepositoryMockRecorder) GetSegmentContactCount(arg0, arg1, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSegmentContactCount", reflect.TypeOf((*MockSegmentRepository)(nil).GetSegmentContactCount), arg0, arg1, arg2)
 }
 
+// GetSegmentContactDetails mocks base method.
+func (m *MockSegmentRepository) GetSegmentContactDetails(arg0 context.Context, arg1, arg2 string, arg3, arg4 int) ([]*domain.SegmentContactDetail, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSegmentContactDetails", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].([]*domain.SegmentContactDetail)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSegmentContactDetails indicates an expected call of GetSegmentContactDetails.
+func (mr *MockSegmentRepositoryMockRecorder) GetSegmentContactDetails(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSegmentContactDetails", reflect.TypeOf((*MockSegmentRepository)(nil).GetSegmentContactDetails), arg0, arg1, arg2, arg3, arg4)
+}
+
 // GetSegments mocks base method.
 func (m *MockSegmentRepository) GetSegments(arg0 context.Context, arg1 string, arg2 bool) ([]*domain.Segment, error) {
 	m.ctrl.T.Helper()
@@ -168,6 +212,21 @@ func (mr *MockSegmentRepositoryMockRecorder) PreviewSegment(arg0, arg1, arg2, ar
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreviewSegment", reflect.TypeOf((*MockSegmentRepository)(nil).PreviewSegment), arg0, arg1, arg2, arg3, arg4)
 }
 
+// ReleaseSegmentWithError mocks base method.
+func (m *MockSegmentRepository) ReleaseSegmentWithError(arg0 context.Context, arg1, arg2 string, arg3 int64, arg4 *domain.SegmentLastError) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseSegmentWithError", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ReleaseSegmentWithError indicates an expected call of ReleaseSegmentWithError.
+func (mr *MockSegmentRepositoryMockRecorder) ReleaseSegmentWithError(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseSegmentWithError", reflect.TypeOf((*MockSegmentRepository)(nil).ReleaseSegmentWithError), arg0, arg1, arg2, arg3, arg4)
+}
+
 // RemoveContactFromSegment mocks base method.
 func (m *MockSegmentRepository) RemoveContactFromSegment(arg0 context.Context, arg1, arg2, arg3 string) error {
 	m.ctrl.T.Helper()
@@ -196,6 +255,36 @@ func (mr *MockSegmentRepositoryMockRecorder) RemoveOldMemberships(arg0, arg1, ar
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveOldMemberships", reflect.TypeOf((*MockSegmentRepository)(nil).RemoveOldMemberships), arg0, arg1, arg2, arg3)
 }
 
+// SetSegmentLastError mocks base method.
+func (m *MockSegmentRepository) SetSegmentLastError(arg0 context.Context, arg1, arg2 string, arg3 int64, arg4 *domain.SegmentLastError) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetSegmentLastError", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SetSegmentLastError indicates an expected call of SetSegmentLastError.
+func (mr *MockSegmentRepositoryMockRecorder) SetSegmentLastError(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSegmentLastError", reflect.TypeOf((*MockSegmentRepository)(nil).SetSegmentLastError), arg0, arg1, arg2, arg3, arg4)
+}
+
+// StartRecompute mocks base method.
+func (m *MockSegmentRepository) StartRecompute(arg0 context.Context, arg1, arg2 string, arg3 int64) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StartRecompute", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StartRecompute indicates an expected call of StartRecompute.
+func (mr *MockSegmentRepositoryMockRecorder) StartRecompute(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartRecompute", reflect.TypeOf((*MockSegmentRepository)(nil).StartRecompute), arg0, arg1, arg2, arg3)
+}
+
 // UpdateRecomputeAfter mocks base method.
 func (m *MockSegmentRepository) UpdateRecomputeAfter(arg0 context.Context, arg1, arg2 string, arg3 *time.Time) error {
 	m.ctrl.T.Helper()
@@ -222,4 +311,19 @@ func (m *MockSegmentRepository) UpdateSegment(arg0 context.Context, arg1 string,
 func (mr *MockSegmentRepositoryMockRecorder) UpdateSegment(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateSegment", reflect.TypeOf((*MockSegmentRepository)(nil).UpdateSegment), arg0, arg1, arg2)
+}
+
+// UpdateSegmentStatus mocks base method.
+func (m *MockSegmentRepository) UpdateSegmentStatus(arg0 context.Context, arg1, arg2 string, arg3 int64, arg4 string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateSegmentStatus", arg0, arg1, arg2, arg3, arg4)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateSegmentStatus indicates an expected call of UpdateSegmentStatus.
+func (mr *MockSegmentRepositoryMockRecorder) UpdateSegmentStatus(arg0, arg1, arg2, arg3, arg4 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateSegmentStatus", reflect.TypeOf((*MockSegmentRepository)(nil).UpdateSegmentStatus), arg0, arg1, arg2, arg3, arg4)
 }

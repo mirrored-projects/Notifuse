@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/Notifuse/notifuse/internal/domain"
@@ -59,6 +60,7 @@ func (h *MessageHistoryHandler) RegisterRoutes(mux *http.ServeMux) {
 
 	// Register RPC-style endpoints with dot notation
 	mux.Handle("/api/messages.list", requireAuth(http.HandlerFunc(h.handleList)))
+	mux.Handle("/api/messages.count", requireAuth(http.HandlerFunc(h.handleCount)))
 	mux.Handle("/api/messages.broadcastStats", requireAuth(http.HandlerFunc(h.handleBroadcastStats)))
 	mux.Handle("/api/messages.broadcastVariationStats", requireAuth(http.HandlerFunc(h.handleBroadcastVariationStats)))
 	mux.Handle("/api/messages.broadcastLinkStats", requireAuth(http.HandlerFunc(h.handleBroadcastLinkStats)))
@@ -98,7 +100,12 @@ func (h *MessageHistoryHandler) handleList(w http.ResponseWriter, r *http.Reques
 			h.tracer.MarkSpanError(ctx, err)
 		}
 		// codecov:ignore:end
-		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
+		// A dead session answers 401, a refusal 403 (two_factor_required included), and
+		// anything else, such as a database that did not answer, 500: a 401 would sign
+		// the console out.
+		if !writeServiceError(w, err, "Access denied") {
+			WriteJSONError(w, "Failed to authenticate", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -112,8 +119,11 @@ func (h *MessageHistoryHandler) handleList(w http.ResponseWriter, r *http.Reques
 	// Call service to get the messages with pagination and filtering
 	result, err := h.service.ListMessages(ctx, workspaceID, params)
 	if err != nil {
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
+			return
+		}
+		if errors.Is(err, domain.ErrInvalidCursor) {
+			WriteJSONError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		// codecov:ignore:start
@@ -128,6 +138,72 @@ func (h *MessageHistoryHandler) handleList(w http.ResponseWriter, r *http.Reques
 
 	// Return JSON response
 	writeJSON(w, http.StatusOK, result)
+}
+
+// handleCount counts the messages matching the filters of messages.list, in total and by
+// status. cursor and limit are ignored; the filter must be bounded by created_after or an
+// indexed filter.
+func (h *MessageHistoryHandler) handleCount(w http.ResponseWriter, r *http.Request) {
+	// codecov:ignore:start
+	ctx, span := h.tracer.StartSpan(r.Context(), "MessageHistoryHandler.handleCount")
+	defer func() {
+		if span != nil {
+			h.tracer.EndSpan(span, nil)
+		}
+	}()
+	// codecov:ignore:end
+
+	if r.Method != http.MethodGet {
+		WriteJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	workspaceID := r.URL.Query().Get("workspace_id")
+	if workspaceID == "" {
+		WriteJSONError(w, "Missing workspace ID", http.StatusBadRequest)
+		return
+	}
+
+	var err error
+	ctx, _, _, err = h.authService.AuthenticateUserForWorkspace(ctx, workspaceID)
+	if err != nil {
+		// codecov:ignore:start
+		h.logger.Error(err.Error())
+		if span != nil {
+			h.tracer.MarkSpanError(ctx, err)
+		}
+		// codecov:ignore:end
+		// A dead session answers 401, a refusal 403 (two_factor_required included), and
+		// anything else, such as a database that did not answer, 500: a 401 would sign
+		// the console out.
+		if !writeServiceError(w, err, "Access denied") {
+			WriteJSONError(w, "Failed to authenticate", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	filter, err := domain.ParseMessageCountQuery(r.URL.Query())
+	if err != nil {
+		WriteJSONError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	counts, err := h.service.CountMessages(ctx, workspaceID, filter)
+	if err != nil {
+		if writePermissionError(w, err) {
+			return
+		}
+		// codecov:ignore:start
+		h.logger.Error(err.Error())
+		if span != nil {
+			h.tracer.MarkSpanError(ctx, err)
+		}
+		// codecov:ignore:end
+		WriteJSONError(w, "Failed to count messages", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, counts)
 }
 
 func (h *MessageHistoryHandler) handleBroadcastStats(w http.ResponseWriter, r *http.Request) {
@@ -159,8 +235,7 @@ func (h *MessageHistoryHandler) handleBroadcastStats(w http.ResponseWriter, r *h
 
 	stats, err := h.service.GetBroadcastStats(ctx, workspaceID, broadcastID)
 	if err != nil {
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get stats")
@@ -168,10 +243,17 @@ func (h *MessageHistoryHandler) handleBroadcastStats(w http.ResponseWriter, r *h
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	// The map is built by hand, so the struct's omitempty does not apply: a nil
+	// pointer here would serialise as "queue": null, which the console types as
+	// impossible. Leave the key out instead, so absent stays absent.
+	response := map[string]interface{}{
 		"broadcast_id": broadcastID,
-		"stats":        stats,
-	})
+		"stats":        stats.Stats,
+	}
+	if stats.Queue != nil {
+		response["queue"] = stats.Queue
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *MessageHistoryHandler) handleBroadcastVariationStats(w http.ResponseWriter, r *http.Request) {
@@ -209,8 +291,7 @@ func (h *MessageHistoryHandler) handleBroadcastVariationStats(w http.ResponseWri
 
 	stats, err := h.service.GetBroadcastVariationStats(ctx, workspaceID, broadcastID, templateID)
 	if err != nil {
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get variation stats")
@@ -257,8 +338,7 @@ func (h *MessageHistoryHandler) handleBroadcastLinkStats(w http.ResponseWriter, 
 
 	linkStats, err := h.service.GetBroadcastLinkStats(ctx, workspaceID, broadcastID, templateID)
 	if err != nil {
-		if _, ok := err.(*domain.PermissionError); ok {
-			WriteJSONError(w, err.Error(), http.StatusForbidden)
+		if writePermissionError(w, err) {
 			return
 		}
 		h.logger.WithField("error", err.Error()).Error("Failed to get link stats")

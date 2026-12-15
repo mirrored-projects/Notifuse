@@ -3,408 +3,483 @@ import Typography from '@tiptap/extension-typography'
 import Underline from '@tiptap/extension-underline'
 import Subscript from '@tiptap/extension-subscript'
 import Superscript from '@tiptap/extension-superscript'
-import { Node, Mark, mergeAttributes } from '@tiptap/core'
-import type { Mark as ProseMirrorMark } from '@tiptap/pm/model'
+import { Extension, Node, Mark, InputRule, PasteRule, getMarkRange } from '@tiptap/core'
+import type { AnyExtension, RawCommands } from '@tiptap/core'
+import type { MarkType } from '@tiptap/pm/model'
+import type { Editor as ReactEditor } from '@tiptap/react'
+import { toggleFormatting, wrapLooseInlineContent, type Formatting } from './utils'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
-import type { RawCommands } from '@tiptap/core'
-import { TextStyleMark } from '../TiptapSchema'
+import {
+  LINK_STYLE_PROPERTIES,
+  PARAGRAPH_LIKE_SELECTOR,
+  keepsTextStyle,
+  TEXT_PROPERTIES,
+  TextStyleMark,
+  holdsBlocks,
+  paragraphStyleOfElement
+} from '../TiptapSchema'
+import { parseHtmlInert, sanitizeEditorHtml } from '../../../../../utils/safeHtml'
+import {
+  dataAttributesOf,
+  mergeStyles,
+  omitStyleProperties,
+  pickStyleProperties,
+  readStyleAttribute,
+  styleAttributes
+} from './inlineStyle'
 
-// Custom Link extension that supports style attributes for email-friendly HTML
+// setLink and unsetLink are typed by @tiptap/extension-link, which StarterKit brings
+// in; this mark implements them for the editor's own link.
+
+// The class older versions of the editor put on every link they saved.
+const EDITOR_LINK_CLASS = 'editor-link'
+
+const linkClassOf = (element: HTMLElement): string | null => {
+  const classes = (element.getAttribute('class') ?? '')
+    .split(/\s+/)
+    .filter((name) => name && name !== EDITOR_LINK_CLASS)
+  return classes.length > 0 ? classes.join(' ') : null
+}
+
+const optionalAttribute = (name: string, keepOnSplit = true) => ({
+  default: null,
+  keepOnSplit,
+  parseHTML: (element: HTMLElement) => element.getAttribute(name),
+  // An empty value is kept: alt="" says an image is decorative
+  renderHTML: (attributes: Record<string, unknown>) =>
+    attributes[name] != null ? { [name]: attributes[name] } : {}
+})
+
+// Link mark. Its attributes are saved as written: the target may hold Liquid
+// (`{{ url }}`), and its style is the one place every mail client reads a link
+// colour from.
 export const CustomLink = Mark.create({
   name: 'link',
-  priority: 1010, // Higher priority to ensure it takes precedence
+  priority: 1010,
   keepOnSplit: false,
   exitable: true,
 
   addOptions() {
     return {
-      HTMLAttributes: {},
-      openOnClick: true,
-      linkOnPaste: true,
-      defaultProtocol: 'https',
-      protocols: [],
-      autolink: true,
-      validate: undefined
+      openOnClick: true
     }
   },
 
   addAttributes() {
     return {
-      href: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('href'),
-        renderHTML: (attributes) => {
-          if (!attributes.href) return {}
-          return { href: attributes.href }
-        }
-      },
-      target: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('target'),
-        renderHTML: (attributes) => {
-          if (!attributes.target) return {}
-          return { target: attributes.target }
-        }
-      },
-      rel: {
-        default: null,
-        parseHTML: (element) => element.getAttribute('rel'),
-        renderHTML: (attributes) => {
-          if (!attributes.rel) return {}
-          return { rel: attributes.rel }
-        }
-      },
+      href: optionalAttribute('href'),
+      target: optionalAttribute('target'),
+      rel: optionalAttribute('rel'),
+      id: optionalAttribute('id'),
+      title: optionalAttribute('title'),
       class: {
         default: null,
-        parseHTML: (element) => element.getAttribute('class'),
-        renderHTML: (attributes) => {
-          if (!attributes.class) return {}
-          return { class: attributes.class }
-        }
-      },
-      // Add style attributes for email compatibility
-      color: {
-        default: null,
-        parseHTML: (element) => {
-          try {
-            const style = element.getAttribute('style')
-            if (!style) return null
-            const colorMatch = style.match(/color:\s*([^;]+)/i)
-            return colorMatch ? colorMatch[1].trim() : null
-          } catch {
-            return null
-          }
-        }
-      },
-      backgroundColor: {
-        default: null,
-        parseHTML: (element) => {
-          try {
-            const style = element.getAttribute('style')
-            if (!style) return null
-            const bgMatch = style.match(/background-color:\s*([^;]+)/i)
-            return bgMatch ? bgMatch[1].trim() : null
-          } catch {
-            return null
-          }
-        }
+        parseHTML: (element: HTMLElement) => linkClassOf(element),
+        renderHTML: (attributes: Record<string, unknown>) =>
+          attributes.class ? { class: attributes.class } : {}
       },
       style: {
         default: null,
-        parseHTML: (element) => element.getAttribute('style'),
-        renderHTML: (attributes) => {
-          try {
-            const styles = []
-            if (attributes.color) styles.push(`color: ${attributes.color}`)
-            if (attributes.backgroundColor)
-              styles.push(`background-color: ${attributes.backgroundColor}`)
+        parseHTML: (element: HTMLElement) => readStyleAttribute(element),
+        renderHTML: (attributes: Record<string, unknown>) => styleAttributes(attributes.style)
+      }
+    }
+  },
 
-            // Add any other styles that weren't parsed as individual attributes
-            if (attributes.style) {
-              const otherStyles = attributes.style
-                .split(';')
-                .map((s: string) => s.trim())
-                .filter(
-                  (s: string) => s && !s.startsWith('color:') && !s.startsWith('background-color:')
+  parseHTML() {
+    return [{ tag: 'a[href]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['a', HTMLAttributes, 0]
+  },
+
+  addCommands(): Partial<RawCommands> {
+    return {
+      setLink:
+        (attributes: { href: string; target?: string | null; rel?: string | null }) =>
+        ({ chain, state }) => {
+          const linkType = this.type as MarkType
+          const textStyleType = state.schema.marks.textStyle as MarkType | undefined
+          const { from, to, empty } = state.selection
+
+          // The colours of the text move onto the link, where every mail client
+          // reads them, when the whole text has the same ones: otherwise they stay
+          // on each run, and the link stays one link.
+          // A text's colour is its own, or that of the link it is already in.
+          // Images and line breaks have none and do not take part.
+          const colours = new Set<string | null>()
+          // An existing link's style carries over to the whole new range, so that
+          // extending a styled link keeps one link
+          const linkStyles = new Set<string>()
+          if (!empty) {
+            state.doc.nodesBetween(from, to, (node) => {
+              if (!node.isInline) return
+              const link = linkType.isInSet(node.marks)
+              const linkStyle = link?.attrs.style as string | null | undefined
+              if (linkStyle) linkStyles.add(linkStyle)
+              if (!node.isText) return
+              const style = textStyleType?.isInSet(node.marks)?.attrs.style as string | null | undefined
+              colours.add(
+                pickStyleProperties(style, LINK_STYLE_PROPERTIES) ??
+                  pickStyleProperties(linkStyle, LINK_STYLE_PROPERTIES)
+              )
+            })
+          }
+          const [moved] = colours.size === 1 ? [...colours] : [null]
+          const [carriedStyle] = linkStyles.size === 1 ? [...linkStyles] : [undefined]
+
+          return chain()
+            .setMark(this.name, carriedStyle ? { ...attributes, style: carriedStyle } : attributes)
+            .command(({ tr }) => {
+              if (!moved || !textStyleType) return true
+              tr.doc.nodesBetween(from, to, (node, pos) => {
+                if (!node.isInline) return
+                const start = Math.max(pos, from)
+                const end = Math.min(pos + node.nodeSize, to)
+                const link = linkType.isInSet(node.marks)
+                const textStyle = textStyleType.isInSet(node.marks)
+                if (link) {
+                  tr.removeMark(start, end, linkType)
+                  tr.addMark(
+                    start,
+                    end,
+                    linkType.create({ ...link.attrs, style: mergeStyles(link.attrs.style as string | null, moved) })
+                  )
+                }
+                if (textStyle) {
+                  const rest = omitStyleProperties(textStyle.attrs.style as string | null, LINK_STYLE_PROPERTIES)
+                  const attrs = { ...textStyle.attrs, style: rest }
+                  tr.removeMark(start, end, textStyleType)
+                  if (keepsTextStyle(attrs)) tr.addMark(start, end, textStyleType.create(attrs))
+                }
+              })
+              return true
+            })
+            .run()
+        },
+
+      unsetLink:
+        () =>
+        ({ state, tr, dispatch }) => {
+          const linkType = this.type as MarkType
+          const textStyleType = state.schema.marks.textStyle as MarkType | undefined
+          const { selection } = state
+          let ranges = selection.ranges.map((range) => ({ from: range.$from.pos, to: range.$to.pos }))
+          if (selection.empty) {
+            const $pos = selection.$from
+            const link = linkType.isInSet($pos.marks())
+            const range = link ? getMarkRange($pos, linkType, link.attrs) : undefined
+            if (!range) return false
+            ranges = [range]
+          }
+          if (!dispatch) return true
+
+          ranges.forEach(({ from, to }) => {
+            state.doc.nodesBetween(from, to, (node, pos) => {
+              if (!node.isInline) return
+              const link = linkType.isInSet(node.marks)
+              if (!link) return
+              const start = Math.max(pos, from)
+              const end = Math.min(pos + node.nodeSize, to)
+              tr.removeMark(start, end, linkType)
+              // An image keeps no colour; text keeps the link's
+              if (!node.isText) return
+              // Its text keeps how it looked, but not the link's underline or its absence
+              const colours = omitStyleProperties(
+                pickStyleProperties(link.attrs.style as string | null, TEXT_PROPERTIES),
+                ['text-decoration']
+              )
+              if (colours && textStyleType) {
+                const current = textStyleType.isInSet(node.marks)
+                tr.removeMark(start, end, textStyleType)
+                tr.addMark(
+                  start,
+                  end,
+                  textStyleType.create({
+                    ...(current?.attrs ?? {}),
+                    style: mergeStyles(colours, current?.attrs.style as string | null)
+                  })
                 )
+              }
+            })
+          })
+          return true
+        }
+    }
+  },
 
-              styles.push(...otherStyles)
-            }
+  addProseMirrorPlugins() {
+    if (this.options.openOnClick) return []
+    // Clicking a link while editing places the cursor instead of opening it
+    return [
+      new Plugin({
+        key: new PluginKey('handleClickLink'),
+        props: {
+          handleClick: (view, _pos, event) => {
+            if (!view.editable) return false
+            const link = (event.target as HTMLElement | null)?.closest('a')
+            if (!link) return false
+            event.preventDefault()
+            return true
+          }
+        }
+      })
+    ]
+  }
+})
 
-            if (styles.length === 0) return {}
-            return { style: styles.join('; ') }
-          } catch {
-            // Fallback to original style if processing fails
-            if (attributes.style) return { style: attributes.style }
-            return {}
+// Bold, italic, underline and strike-through shortcuts toggle the formatting the
+// way the toolbar does: also the CSS that draws it (toggleFormatting)
+export const FormattingShortcuts = Extension.create({
+  name: 'formattingShortcuts',
+  priority: 1100,
+
+  addKeyboardShortcuts() {
+    const toggle = (formatting: Formatting) => () => {
+      toggleFormatting(this.editor as unknown as ReactEditor, formatting)
+      return true
+    }
+    return {
+      'Mod-b': toggle('bold'),
+      'Mod-B': toggle('bold'),
+      'Mod-i': toggle('italic'),
+      'Mod-I': toggle('italic'),
+      'Mod-u': toggle('underline'),
+      'Mod-U': toggle('underline'),
+      'Mod-Shift-s': toggle('strike'),
+      'Mod-Shift-S': toggle('strike')
+    }
+  }
+})
+
+// The style of paragraphs, headings, lists and quotes, kept as written: alignment, margins
+// and the rest of what an imported or hand-written email puts on them.
+export const BlockStyle = Extension.create({
+  name: 'blockStyle',
+
+  // An id names one element. A paragraph split in its middle (ProseMirror copies its
+  // attributes) or pasted twice would repeat it: the later blocks lose it, with the
+  // data-* attributes that came along.
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: new PluginKey('uniqueBlockIds'),
+        appendTransaction: (transactions, _oldState, newState) => {
+          if (!transactions.some((transaction) => transaction.docChanged)) return null
+          const seen = new Set<string>()
+          const tr = newState.tr
+          newState.doc.descendants((node, pos) => {
+            const id = node.attrs?.id as string | null | undefined
+            if (!node.isBlock || !id) return
+            if (seen.has(id)) tr.setNodeMarkup(pos, undefined, { ...node.attrs, id: null, dataAttributes: null })
+            else seen.add(id)
+          })
+          return tr.docChanged ? tr : null
+        }
+      })
+    ]
+  },
+
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['paragraph', 'bulletList', 'orderedList', 'listItem', 'blockquote'],
+        attributes: {
+          // A split paragraph keeps its class; its id and data-* stay on the first half
+          id: optionalAttribute('id', false),
+          class: optionalAttribute('class'),
+          dataAttributes: {
+            default: null,
+            keepOnSplit: false,
+            parseHTML: (element: HTMLElement) => dataAttributesOf(element),
+            renderHTML: (attributes: Record<string, unknown>) =>
+              (attributes.dataAttributes as Record<string, string> | null) ?? {}
+          }
+        }
+      },
+      {
+        types: ['paragraph'],
+        attributes: {
+          style: {
+            default: null,
+            parseHTML: (element: HTMLElement) => paragraphStyleOfElement(element),
+            renderHTML: (attributes: Record<string, unknown>) => styleAttributes(attributes.style)
+          }
+        }
+      },
+      {
+        types: ['heading', 'bulletList', 'orderedList', 'listItem', 'blockquote'],
+        attributes: {
+          style: {
+            default: null,
+            parseHTML: (element: HTMLElement) => readStyleAttribute(element),
+            renderHTML: (attributes: Record<string, unknown>) => styleAttributes(attributes.style)
           }
         }
       }
+    ]
+  }
+})
+
+// An anchor without target (<a name="top"></a>) that links point to. It holds no
+// text, so it is a node of its own rather than a link.
+export const InlineAnchor = Node.create({
+  name: 'anchor',
+  inline: true,
+  group: 'inline',
+  atom: true,
+
+  addAttributes() {
+    return {
+      name: optionalAttribute('name'),
+      id: optionalAttribute('id')
+    }
+  },
+
+  parseHTML() {
+    // An anchor holding text keeps its text, which an atom node would drop
+    const empty = (element: HTMLElement) => ((element.textContent ?? '').trim() || element.children.length ? false : null)
+    return [
+      { tag: 'a[name]:not([href])', getAttrs: empty },
+      { tag: 'a[id]:not([href])', getAttrs: empty }
+    ]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['a', HTMLAttributes]
+  }
+})
+
+/**
+ * A table, kept whole as its HTML: the editor shows it and saves it as written but
+ * does not edit it (tables are edited in a Raw HTML block or in code mode). Its HTML
+ * is sanitized when loaded, as the rest of the content is.
+ */
+export const HtmlTable = Node.create({
+  name: 'htmlTable',
+  group: 'block',
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      html: { default: '', rendered: false }
     }
   },
 
   parseHTML() {
     return [
       {
-        tag: 'a[href]',
-        // Simplified and robust parsing
-        getAttrs: (element) => {
-          try {
-            const el = element as HTMLElement
-            const href = el.getAttribute('href')
-
-            // Basic requirement: must have href
-            if (!href) return false
-
-            // Start with just the href - this ensures basic link recognition
-            const attrs: Record<string, unknown> = { href }
-
-            // Safely parse other attributes - if any fail, we still have the basic link
-            try {
-              const target = el.getAttribute('target')
-              if (target) attrs.target = target
-            } catch {
-              /* ignore */
-            }
-
-            try {
-              const rel = el.getAttribute('rel')
-              if (rel) attrs.rel = rel
-            } catch {
-              /* ignore */
-            }
-
-            try {
-              const className = el.getAttribute('class')
-              if (className) attrs.class = className
-            } catch {
-              /* ignore */
-            }
-
-            // Parse style attributes safely - if this fails, we still have the basic link
-            try {
-              const style = el.getAttribute('style')
-              if (style) {
-                // Extract individual color properties
-                const colorMatch = style.match(/color:\s*([^;]+)/i)
-                const bgMatch = style.match(/background-color:\s*([^;]+)/i)
-
-                if (colorMatch) {
-                  attrs.color = colorMatch[1].trim()
-                }
-                if (bgMatch) {
-                  attrs.backgroundColor = bgMatch[1].trim()
-                }
-
-                // Always store the complete style attribute
-                attrs.style = style
-              }
-            } catch (error) {
-              // Style parsing failed, but we still have the basic link
-              console.warn('Style parsing failed for link, but link will still work:', error)
-            }
-
-            return attrs
-          } catch (error) {
-            // If everything fails, log error and return false
-            console.error('Link parsing completely failed:', error)
-            return false
-          }
+        tag: 'table',
+        priority: 70,
+        getAttrs: (element: HTMLElement) => {
+          // ProseMirror marks the first element it copies; that mark is not the author's
+          const table = element.cloneNode(true) as HTMLElement
+          table.removeAttribute('data-pm-slice')
+          return { html: sanitizeEditorHtml(table.outerHTML) }
         }
       }
     ]
   },
 
-  renderHTML({ HTMLAttributes }) {
-    return ['a', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes), 0]
-  },
+  renderHTML({ node }) {
+    return tableElement(node.attrs.html as string).cloneNode(true) as HTMLElement
+  }
+})
 
-  addCommands(): Partial<RawCommands> {
-    return {
-      setLink:
-        (attributes?: Record<string, unknown>) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ({ chain, tr, state }: any): any => {
-          if (!attributes) return false
-          const { selection } = state
-          const { from, to } = selection
+// Tables are rendered on every save: each one's HTML is parsed once
+const parsedTables = new Map<string, Element>()
 
-          // First, collect any existing textStyle attributes in the selection
-          const existingTextStyleAttrs: Record<string, unknown> = {}
+const tableElement = (html: string): Element => {
+  let element = parsedTables.get(html)
+  if (!element) {
+    const holder = document.createElement('template')
+    holder.innerHTML = html
+    element = holder.content.firstElementChild ?? document.createElement('table')
+    if (parsedTables.size > 200) parsedTables.clear()
+    parsedTables.set(html, element)
+  }
+  return element
+}
 
-          tr.doc.nodesBetween(from, to, (node: { isText?: boolean; marks?: { type: { name: string }; attrs: Record<string, unknown> }[] }) => {
-            if (node.isText) {
-              const textStyleMark = node.marks?.find((mark) => mark.type.name === 'textStyle')
-              if (textStyleMark) {
-                // Merge textStyle attributes
-                Object.assign(existingTextStyleAttrs, textStyleMark.attrs)
-              }
-            }
-          })
+/**
+ * Pasted HTML. What the editor copied itself keeps everything (ProseMirror marks it
+ * with data-pm-slice). HTML from elsewhere (Word, Outlook, a web page, a chat) loses
+ * its classes, ids and data-* attributes, which mean nothing in the email, and its
+ * tables are unfolded into their cells' text, as editable paragraphs.
+ */
+export const preparePastedHtml = (html: string): string => {
+  const root = parseHtmlInert(html)
+  if (!root.querySelector('[data-pm-slice]')) {
+    root.querySelectorAll('*').forEach((element) => {
+      element.getAttributeNames().forEach((name) => {
+        if (name === 'class' || name === 'id' || name.startsWith('data-')) element.removeAttribute(name)
+      })
+    })
+    Array.from(root.querySelectorAll('table'))
+      .reverse()
+      .forEach((table) => {
+        const cells = Array.from(table.querySelectorAll('td, th')).filter((cell) => cell.closest('table') === table)
+        const unfolded = cells.map((cell) => {
+          const block = root.ownerDocument.createElement('div')
+          while (cell.firstChild) block.appendChild(cell.firstChild)
+          return block
+        })
+        table.replaceWith(...unfolded)
+      })
+  }
+  return wrapLooseInlineContent(root.innerHTML)
+}
 
-          // Merge existing textStyle attributes with new link attributes
-          const mergedAttributes = { ...existingTextStyleAttrs, ...attributes }
-
-          return chain()
-            .setMark(this.name, mergedAttributes)
-            .unsetMark('textStyle') // Remove textStyle marks to avoid nesting
-            .setMeta('preventAutolink', true)
-            .run()
-        },
-
-      toggleLink:
-        (attributes?: Record<string, unknown>) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ({ chain, tr, state }: any): any => {
-          if (!attributes) return false
-          const { selection } = state
-          const { from, to } = selection
-
-          // Check if we're toggling off an existing link
-          const linkMark = this.editor.schema.marks[this.name]
-          let hasLinkMark = false
-
-          tr.doc.nodesBetween(from, to, (node: { marks?: readonly ProseMirrorMark[] }) => {
-            if (node.marks && linkMark.isInSet(node.marks)) {
-              hasLinkMark = true
-              return false
-            }
-          })
-
-          if (hasLinkMark) {
-            // If removing link, preserve colors as textStyle
-            const existingLinkAttrs: Record<string, unknown> = {}
-
-            tr.doc.nodesBetween(from, to, (node: { marks?: readonly ProseMirrorMark[] }) => {
-              const currentLinkMark = node.marks ? linkMark.isInSet(node.marks) : null
-              if (currentLinkMark && typeof currentLinkMark === 'object' && 'attrs' in currentLinkMark) {
-                // Extract color attributes from link
-                const attrs = currentLinkMark.attrs as Record<string, unknown>
-                if (attrs.color)
-                  existingLinkAttrs.color = attrs.color
-                if (attrs.backgroundColor)
-                  existingLinkAttrs.backgroundColor = attrs.backgroundColor
-              }
-            })
-
-            // Remove link and apply textStyle if there were colors
-            if (Object.keys(existingLinkAttrs).length > 0) {
-              return chain()
-                .unsetMark(this.name)
-                .setMark('textStyle', existingLinkAttrs)
-                .setMeta('preventAutolink', true)
-                .run()
-            } else {
-              return chain().unsetMark(this.name).setMeta('preventAutolink', true).run()
-            }
-          } else {
-            // Adding link - collect existing textStyle attributes
-            const existingTextStyleAttrs: Record<string, unknown> = {}
-
-            tr.doc.nodesBetween(from, to, (node: { isText?: boolean; marks?: { type: { name: string }; attrs: Record<string, unknown> }[] }) => {
-              if (node.isText) {
-                const textStyleMark = node.marks?.find((mark) => mark.type.name === 'textStyle')
-                if (textStyleMark) {
-                  Object.assign(existingTextStyleAttrs, textStyleMark.attrs)
-                }
-              }
-            })
-
-            // Merge existing textStyle attributes with new link attributes
-            const mergedAttributes = { ...existingTextStyleAttrs, ...attributes }
-
-            return chain()
-              .setMark(this.name, mergedAttributes)
-              .unsetMark('textStyle') // Remove textStyle marks to avoid nesting
-              .setMeta('preventAutolink', true)
-              .run()
-          }
-        },
-
-      unsetLink:
-        () =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ({ chain, tr, state }: any): any => {
-          const { selection } = state
-          const { from, to } = selection
-          const linkMark = this.editor.schema.marks[this.name]
-
-          // Before removing link, preserve color attributes as textStyle
-          const preservedAttrs: Record<string, unknown> = {}
-
-          tr.doc.nodesBetween(from, to, (node: { marks?: readonly ProseMirrorMark[] }) => {
-            const currentLinkMark = node.marks ? linkMark.isInSet(node.marks) : null
-            if (currentLinkMark && typeof currentLinkMark === 'object' && 'attrs' in currentLinkMark) {
-              const attrs = currentLinkMark.attrs as Record<string, unknown>
-              if (attrs.color) preservedAttrs.color = attrs.color
-              if (attrs.backgroundColor)
-                preservedAttrs.backgroundColor = attrs.backgroundColor
-            }
-          })
-
-          // Remove link and optionally preserve styles
-          if (Object.keys(preservedAttrs).length > 0) {
-            return chain()
-              .unsetMark(this.name, { extendEmptyMarkRange: true })
-              .setMark('textStyle', preservedAttrs)
-              .setMeta('preventAutolink', true)
-              .run()
-          } else {
-            return chain()
-              .unsetMark(this.name, { extendEmptyMarkRange: true })
-              .setMeta('preventAutolink', true)
-              .run()
-          }
-        },
-
-      // Custom command to update link styles
-      updateLinkStyle:
-        (attributes?: Record<string, unknown>) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ({ tr, state }: any): any => {
-          if (!attributes) return false
-          const { selection } = state
-          const markType = this.editor.schema.marks[this.name]
-
-          if (!markType) return false
-
-          const { from, to } = selection
-          let linkFound = false
-
-          tr.doc.nodesBetween(from, to, (node: { nodeSize?: number; marks?: readonly ProseMirrorMark[] }, pos: number) => {
-            const linkMark = node.marks ? markType.isInSet(node.marks) : null
-            if (linkMark && typeof linkMark === 'object' && 'attrs' in linkMark) {
-              linkFound = true
-              const start = pos
-              const end = pos + (node.nodeSize || 0)
-
-              // Update the link mark with new attributes
-              const linkAttrs = linkMark.attrs as Record<string, unknown>
-              const newAttrs = { ...linkAttrs, ...attributes }
-              tr.removeMark(start, end, markType)
-              tr.addMark(start, end, markType.create(newAttrs))
-            }
-            return !linkFound
-          })
-
-          return linkFound
-        }
-    }
-  },
+export const PasteCleanup = Extension.create({
+  name: 'pasteCleanup',
 
   addProseMirrorPlugins() {
-    const plugins: Plugin[] = []
+    return [
+      new Plugin({
+        key: new PluginKey('pasteCleanup'),
+        props: { transformPastedHTML: (html) => preparePastedHtml(html) }
+      })
+    ]
+  }
+})
 
-    // Plugin to prevent link clicks from navigating when openOnClick is false
-    if (!this.options.openOnClick) {
-      plugins.push(
-        new Plugin({
-          key: new PluginKey('handleClickLink'),
-          props: {
-            handleClick: (view, pos, event) => {
-              // Only handle if editor is editable
-              if (!view.editable) {
-                return false
-              }
+// Images inside text, kept with their attributes. The toolbar inserts none: the
+// node exists so that opening a text holding one does not delete it.
+export const InlineImage = Node.create({
+  name: 'image',
+  inline: true,
+  group: 'inline',
+  atom: true,
+  draggable: false,
 
-              // Check if the click target is an anchor element
-              const target = event.target as HTMLElement
-              const link = target.closest('a')
-
-              if (link) {
-                // Prevent the default link navigation
-                event.preventDefault()
-                return true
-              }
-
-              return false
-            }
-          }
-        })
-      )
+  addAttributes() {
+    return {
+      src: optionalAttribute('src'),
+      alt: optionalAttribute('alt'),
+      title: optionalAttribute('title'),
+      width: optionalAttribute('width'),
+      height: optionalAttribute('height'),
+      srcset: optionalAttribute('srcset'),
+      id: optionalAttribute('id'),
+      class: optionalAttribute('class'),
+      border: optionalAttribute('border'),
+      align: optionalAttribute('align'),
+      style: {
+        default: null,
+        parseHTML: (element: HTMLElement) => readStyleAttribute(element),
+        renderHTML: (attributes: Record<string, unknown>) => styleAttributes(attributes.style)
+      }
     }
+  },
 
-    return plugins
+  parseHTML() {
+    return [{ tag: 'img[src]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['img', HTMLAttributes]
   }
 })
 
@@ -512,73 +587,167 @@ export const InlineDocument = Node.create({
   }
 })
 
-// Extensions for rich text editor (full-featured)
-export const createRichExtensions = () => [
-  // Use StarterKit for basic functionality and commands
-  StarterKit.configure({
-    // Disable headings for email compatibility, but enable lists
-    heading: false,
-    // Disable StarterKit's bundled Link/Underline so the explicit CustomLink
-    // (email-friendly HTML) and Underline added below are the only ones registered.
-    // Otherwise tiptap warns "Duplicate extension names found: ['link', 'underline']"
-    // and the resolution is ambiguous.
-    link: false,
-    underline: false,
-    bulletList: {
-      HTMLAttributes: {}
+/**
+ * True when text ending at the cursor is inside an unclosed Liquid tag. Follows how
+ * Liquid's tokenizer delimits markup in the common cases, whatever quotes it holds: a
+ * `{%` tag runs to the next `%}`, a `{{` variable to the next `}`.
+ */
+export const isInsideLiquidMarkup = (textBefore: string): boolean => {
+  let from = 0
+  for (;;) {
+    const variable = textBefore.indexOf('{{', from)
+    const tag = textBefore.indexOf('{%', from)
+    if (variable === -1 && tag === -1) return false
+    const isTag = tag !== -1 && (variable === -1 || tag < variable)
+    const closer = isTag ? '%}' : '}'
+    const end = textBefore.indexOf(closer, (isTag ? tag : variable) + 2)
+    if (end === -1) return true
+    from = end + closer.length
+  }
+}
+
+/**
+ * Input rules that never rewrite Liquid markup. Smart punctuation and Markdown
+ * shortcuts are wanted in prose but corrupt Liquid: a typed ' becomes ‘, != becomes
+ * ≠ and ` _x_ ` becomes <em>x</em>, none of which Liquid parses (`default: ‘Guest’`
+ * renders nothing). A rule is skipped when either end of the text it would rewrite
+ * lies inside a tag: the cursor, or the start of a shortcut opened in one
+ * (`{% assign _a = 1 %} b_`). A shortcut around a whole tag, like **{{ name }}**,
+ * still applies. The backend normalizes the typographic forms too, for templates
+ * saved before this and for other API clients.
+ */
+const skipInsideLiquid = (rules: InputRule[]): InputRule[] =>
+  rules.map(
+    (rule) =>
+      new InputRule({
+        find: rule.find,
+        undoable: rule.undoable,
+        handler: (props) => {
+          const { doc } = props.state
+          const blockStart = doc.resolve(props.range.from).start()
+          const beforeMatch = doc.textBetween(blockStart, props.range.from, undefined, '\ufffc')
+          return isInsideLiquidMarkup(beforeMatch) || isInsideLiquidMarkup(beforeMatch + props.match[0])
+            ? null
+            : rule.handler(props)
+        }
+      })
+  )
+
+// The same for paste rules, which turn pasted `_x_` or `**x**` into formatting
+const skipPasteInsideLiquid = (rules: PasteRule[]): PasteRule[] =>
+  rules.map(
+    (rule) =>
+      new PasteRule({
+        find: rule.find,
+        handler: (props) => {
+          const { doc } = props.state
+          const blockStart = doc.resolve(props.range.from).start()
+          const beforeMatch = doc.textBetween(blockStart, props.range.from, undefined, '\ufffc')
+          // undefined skips this match only; null would cancel the whole paste's rule
+          return isInsideLiquidMarkup(beforeMatch) || isInsideLiquidMarkup(beforeMatch + props.match[0])
+            ? undefined
+            : rule.handler(props)
+        }
+      })
+  )
+
+const withLiquidSafeInputRules = (extension: AnyExtension): AnyExtension =>
+  extension.extend({
+    addInputRules() {
+      return skipInsideLiquid(this.parent?.() ?? [])
     },
-    orderedList: {
-      HTMLAttributes: {}
-    },
-    listItem: {
-      HTMLAttributes: {}
-    },
-    // Configure the built-in extensions to accept more HTML
-    bold: {
-      HTMLAttributes: {}
-    },
-    italic: {
-      HTMLAttributes: {}
-    },
-    strike: {
-      HTMLAttributes: {}
-    },
-    code: {
-      HTMLAttributes: {}
-    },
-    paragraph: {
-      HTMLAttributes: {}
+    addPasteRules() {
+      return skipPasteInsideLiquid(this.parent?.() ?? [])
     }
-  }),
-  // Add our comprehensive TextStyle mark for CSS support (higher priority)
-  TextStyleMark,
-  // Add additional formatting
-  Underline.configure({
-    HTMLAttributes: {}
-  }),
-  Subscript,
-  Superscript,
-  // Add typography improvements
-  Typography,
-  // Add custom Link extension with style support
-  CustomLink.configure({
-    HTMLAttributes: {
-      class: 'editor-link'
-    },
-    openOnClick: false
   })
+
+// Formatting marks are made from their tags only. Their CSS rules (font-weight,
+// font-style, text-decoration, vertical-align) would add a <strong> or <em> to
+// text whose style already says it, which then could not be toggled off.
+const FORMATTING_MARKS = ['bold', 'italic', 'strike', 'underline', 'subscript', 'superscript']
+
+const withoutStyleRules = (extension: AnyExtension): AnyExtension =>
+  !FORMATTING_MARKS.includes(extension.name)
+    ? extension
+    : extension.extend({
+        parseHTML(this: { parent?: () => unknown }) {
+          const rules = (this.parent?.() ?? []) as Array<Record<string, unknown>>
+          return rules.filter((rule) => 'tag' in rule)
+        }
+      })
+
+// StarterKit's Markdown shortcuts (bold, italic, strike, code) and Typography's smart
+// punctuation, both kept out of Liquid markup.
+// A <div> or <center> holding only text is loaded as a paragraph, so that
+// its alignment and box are kept on it (paragraphStyleOfElement).
+const withParagraphLikeElements = (extension: AnyExtension): AnyExtension =>
+  extension.name === 'listItem'
+    ? // A list item may open with a heading (<li><h3>Step 1</h3>…), as emails write them
+      extension.extend({ content: '(paragraph | heading) block*' })
+    : extension.name !== 'paragraph'
+    ? extension
+    : extension.extend({
+        parseHTML() {
+          return [
+            { tag: 'p' },
+            {
+              tag: PARAGRAPH_LIKE_SELECTOR,
+              getAttrs: (element: HTMLElement) => (holdsBlocks(element) ? false : null)
+            }
+          ]
+        }
+      })
+
+const LiquidSafeStarterKit = StarterKit.extend({
+  addExtensions() {
+    return (this.parent?.() ?? [])
+      .map(withLiquidSafeInputRules)
+      .map(withParagraphLikeElements)
+      .map(withoutStyleRules)
+  }
+})
+
+const LiquidSafeTypography = withLiquidSafeInputRules(Typography)
+
+const TagOnlyUnderline = withoutStyleRules(Underline)
+const TagOnlySubscript = withoutStyleRules(Subscript)
+const TagOnlySuperscript = withoutStyleRules(Superscript)
+
+// Extensions for the rich text editor (Text blocks)
+export const createRichExtensions = () => [
+  LiquidSafeStarterKit.configure({
+    heading: { levels: [1, 2, 3, 4, 5, 6] },
+    // No empty paragraph after a heading that ends the text
+    trailingNode: { notAfter: ['paragraph', 'heading'] },
+    // The explicit CustomLink and Underline below are the only ones registered;
+    // otherwise tiptap warns about duplicate extension names.
+    link: false,
+    underline: false
+  }),
+  TextStyleMark,
+  FormattingShortcuts,
+  BlockStyle,
+  InlineImage,
+  InlineAnchor,
+  HtmlTable,
+  PasteCleanup,
+  TagOnlyUnderline,
+  TagOnlySubscript,
+  TagOnlySuperscript,
+  // Typography improvements (never inside Liquid markup)
+  LiquidSafeTypography,
+  CustomLink.configure({ openOnClick: false })
 ]
 
-// Extensions for inline editor (inline-only)
+// Extensions for the inline editor (button text)
 export const createInlineExtensions = () => [
-  // For inline mode: use only inline extensions, no paragraphs
   InlineDocument,
-  // Add our comprehensive TextStyle mark for CSS support
   TextStyleMark,
-  // Add basic formatting marks
-  StarterKit.configure({
-    // Disable all block-level elements for inline mode
-    document: false, // We'll use our custom InlineDocument instead
+  FormattingShortcuts,
+  InlineImage,
+  LiquidSafeStarterKit.configure({
+    // Inline content only: our InlineDocument replaces the document node
+    document: false,
     paragraph: false,
     heading: false,
     bulletList: false,
@@ -587,43 +756,16 @@ export const createInlineExtensions = () => [
     blockquote: false,
     codeBlock: false,
     horizontalRule: false,
-    // Use the explicit CustomLink + Underline added below instead of StarterKit's
-    // bundled ones (prevents "Duplicate extension names" warnings and ambiguous resolution).
     link: false,
     underline: false,
-    // Disable the trailing node. StarterKit enables it by default to keep a trailing
-    // paragraph in block documents, but our inline schema has no paragraph. In that case
-    // TrailingNode resolves its node to the inline schema's default type (hardBreak) and
-    // appends a <br> after every transaction, so each typed character ends up on its own
-    // line (see issue #352). Inline button text never needs a trailing node.
-    trailingNode: false,
-    // Keep only inline marks and commands
-    bold: {
-      HTMLAttributes: {}
-    },
-    italic: {
-      HTMLAttributes: {}
-    },
-    strike: {
-      HTMLAttributes: {}
-    },
-    code: {
-      HTMLAttributes: {}
-    }
+    // StarterKit's trailing node would resolve to the inline schema's default type
+    // (hardBreak) and append a <br> after every transaction, putting each typed
+    // character on its own line.
+    trailingNode: false
   }),
-  // Add additional formatting
-  Underline.configure({
-    HTMLAttributes: {}
-  }),
-  Subscript,
-  Superscript,
-  // Add typography improvements (but limited to inline)
-  Typography,
-  // Add custom Link extension with style support
-  CustomLink.configure({
-    HTMLAttributes: {
-      class: 'editor-link'
-    },
-    openOnClick: false
-  })
+  TagOnlyUnderline,
+  TagOnlySubscript,
+  TagOnlySuperscript,
+  LiquidSafeTypography,
+  CustomLink.configure({ openOnClick: false })
 ]

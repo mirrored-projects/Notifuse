@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Notifuse/notifuse/pkg/notifuse_mjml"
 	"github.com/asaskevich/govalidator"
@@ -100,11 +101,54 @@ type TransactionalNotificationCreateParams struct {
 
 // TransactionalNotificationUpdateParams contains the parameters for updating an existing transactional notification
 type TransactionalNotificationUpdateParams struct {
-	Name             string                         `json:"name,omitempty"`
-	Description      string                         `json:"description,omitempty"`
+	Name string `json:"name,omitempty"`
+	// Description is a pointer so an absent key (nil: unchanged) differs from an explicit ""
+	// (clears it). As a plain string, a console clearing the field sent "" and the service kept
+	// the old text while answering 200. A null counts as absent.
+	Description      *string                        `json:"description,omitempty"`
 	Channels         ChannelTemplates               `json:"channels,omitempty"`
 	TrackingSettings notifuse_mjml.TrackingSettings `json:"tracking_settings,omitempty"`
 	Metadata         MapOfAny                       `json:"metadata,omitempty"`
+
+	trackingSettingsOmitted bool
+}
+
+// UnmarshalJSON decodes update parameters and records whether the body named
+// tracking_settings.
+//
+// Every other field here is a string, a map or a slice, so a body that left it out is
+// still visible in the decoded value. TrackingSettings is a struct of plain fields whose
+// zero value is itself an instruction — tracking off, no UTMs — so the decode is the last
+// place that can tell an absent block from one the caller deliberately emptied. Reading
+// the zero as "absent" turns switching tracking off into a no-op that still answers 200,
+// and these notifications carry password resets and magic links whose links keep going
+// out carrying the campaign the caller was trying to strip.
+//
+// A null counts as omitted: there are no tracking settings a null could have meant, so it
+// can only be a serializer writing out an absent optional. Emptying them stays expressible
+// as {}.
+func (p *TransactionalNotificationUpdateParams) UnmarshalJSON(data []byte) error {
+	type wire TransactionalNotificationUpdateParams // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+
+	*p = TransactionalNotificationUpdateParams(decoded)
+	p.trackingSettingsOmitted = jsonKeyOmitted(keys, "tracking_settings")
+	return nil
+}
+
+// TrackingSettingsSpecified reports whether these parameters carry an opinion about
+// tracking_settings. It is false only for parameters decoded from a body that never named
+// the key; parameters assembled in Go mean exactly what their fields say.
+func (p TransactionalNotificationUpdateParams) TrackingSettingsSpecified() bool {
+	return !p.trackingSettingsOmitted
 }
 
 // TransactionalNotificationSendParams contains the parameters for sending a transactional notification
@@ -112,7 +156,7 @@ type TransactionalNotificationSendParams struct {
 	ID           string                 `json:"id" validate:"required"`      // ID of the notification to send
 	ExternalID   *string                `json:"external_id,omitempty"`       // External ID for idempotency checks
 	Contact      *Contact               `json:"contact" validate:"required"` // Contact to send the notification to
-	Channels     []TransactionalChannel `json:"channels,omitempty"`          // Specific channels to send through (if empty, use all configured channels)
+	Channels     []TransactionalChannel `json:"channels,omitempty"`          // Channels to send through; empty means all configured channels, but the API (SendTransactionalRequest.Validate) requires at least one
 	Data         MapOfAny               `json:"data,omitempty"`              // Data to populate the template with
 	Metadata     MapOfAny               `json:"metadata,omitempty"`          // Additional metadata for tracking
 	EmailOptions EmailOptions           `json:"email_options,omitempty"`     // Email options for the notification
@@ -127,6 +171,13 @@ type TestTemplateRequest struct {
 	RecipientEmail string       `json:"recipient_email"`
 	Language       string       `json:"language,omitempty"`
 	EmailOptions   EmailOptions `json:"email_options,omitempty"`
+	// ListID sends the test for a mailing list: it carries that list's unsubscribe links
+	// and the List-Unsubscribe header, as a real send does, and they act on the list.
+	ListID string `json:"list_id,omitempty"`
+	// OmitListUnsubscribeHeader keeps the list's links but leaves out the header, as a
+	// broadcast that also goes to the list's unsubscribed contacts does. No effect
+	// without ListID.
+	OmitListUnsubscribeHeader bool `json:"omit_list_unsubscribe_header,omitempty"`
 }
 
 func (r *TestTemplateRequest) Validate() error {
@@ -147,6 +198,14 @@ func (r *TestTemplateRequest) Validate() error {
 	}
 	if !govalidator.IsEmail(r.RecipientEmail) {
 		return fmt.Errorf("invalid recipient_email format")
+	}
+	if r.ListID != "" {
+		if len(r.ListID) > 32 {
+			return fmt.Errorf("invalid list_id: length must be between 1 and 32")
+		}
+		if !govalidator.IsAlphanumeric(r.ListID) {
+			return fmt.Errorf("invalid list_id: must be alphanumeric")
+		}
 	}
 
 	// Validate CC and BCC email addresses if provided
@@ -200,7 +259,23 @@ type TransactionalNotificationService interface {
 	// SendNotification sends a transactional notification to a contact
 	SendNotification(ctx context.Context, workspaceID string, params TransactionalNotificationSendParams) (string, error)
 
-	TestTemplate(ctx context.Context, workspaceID string, templateID string, integrationID string, senderID string, recipientEmail string, language string, options EmailOptions) error
+	// SendNotificationWithResult sends as SendNotification does, and also says whether the
+	// send's external_id was already used, in which case nothing was sent.
+	SendNotificationWithResult(ctx context.Context, workspaceID string, params TransactionalNotificationSendParams) (TransactionalSendResult, error)
+
+	// TestTemplate sends a test email. With listID it is sent for that mailing list,
+	// with the list's List-Unsubscribe header unless omitListUnsubscribeHeader is set.
+	TestTemplate(ctx context.Context, workspaceID string, templateID string, integrationID string, senderID string, recipientEmail string, language string, listID string, omitListUnsubscribeHeader bool, options EmailOptions) error
+}
+
+// TransactionalSendResult is the outcome of a transactional send.
+type TransactionalSendResult struct {
+	// MessageID is the ID of the message sent, or of the message that already holds the
+	// send's external_id.
+	MessageID string
+	// Deduplicated is true when a message already held the send's external_id: this send
+	// sent nothing and MessageID is that message.
+	Deduplicated bool
 }
 
 // Request and response types for transactional notifications
@@ -282,9 +357,16 @@ func (req *CreateTransactionalRequest) Validate() error {
 	if req.Notification.ID == "" {
 		return NewValidationError("notification.id is required")
 	}
+	// The id and name columns are VARCHAR(32) and VARCHAR(255), which count characters.
+	if utf8.RuneCountInString(req.Notification.ID) > 32 {
+		return NewValidationError("notification.id length must be between 1 and 32")
+	}
 
 	if req.Notification.Name == "" {
 		return NewValidationError("notification.name is required")
+	}
+	if utf8.RuneCountInString(req.Notification.Name) > 255 {
+		return NewValidationError("notification.name length must be between 1 and 255")
 	}
 
 	if len(req.Notification.Channels) == 0 {
@@ -305,6 +387,32 @@ type UpdateTransactionalRequest struct {
 	Updates     TransactionalNotificationUpdateParams `json:"updates"`
 }
 
+// UnmarshalJSON decodes an update request and carries the absence of the updates block
+// down into the block itself.
+//
+// Without this, a body that never sent updates would leave the zero
+// TransactionalNotificationUpdateParams behind — and a zero one assembled in Go means
+// "these are the settings I want", so an updates-less body would read as an instruction
+// to strip the notification's tracking settings.
+func (req *UpdateTransactionalRequest) UnmarshalJSON(data []byte) error {
+	type wire UpdateTransactionalRequest // sheds this method, so the decode does not recurse
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+
+	*req = UpdateTransactionalRequest(decoded)
+	if jsonKeyOmitted(keys, "updates") {
+		req.Updates.trackingSettingsOmitted = true
+	}
+	return nil
+}
+
 // Validate validates the update request
 func (req *UpdateTransactionalRequest) Validate() error {
 	if req.WorkspaceID == "" {
@@ -315,16 +423,23 @@ func (req *UpdateTransactionalRequest) Validate() error {
 		return NewValidationError("id is required")
 	}
 
+	// An empty name leaves the name as it is.
+	if utf8.RuneCountInString(req.Updates.Name) > 255 {
+		return NewValidationError("updates.name length must be between 1 and 255")
+	}
+
 	if err := notifuse_mjml.ValidateTrackingMode(req.Updates.TrackingSettings.TrackingMode); err != nil {
 		return NewValidationError(err.Error())
 	}
 
-	// At least one field must be updated
+	// At least one field must be updated. Tracking settings count on presence rather
+	// than on content: a body that sends them emptied is asking for a change, and
+	// rejecting it as an empty update is the same blind spot as ignoring it.
 	if req.Updates.Name == "" &&
-		req.Updates.Description == "" &&
+		req.Updates.Description == nil &&
 		req.Updates.Channels == nil &&
 		req.Updates.Metadata == nil &&
-		req.Updates.TrackingSettings == (notifuse_mjml.TrackingSettings{}) {
+		!req.Updates.TrackingSettingsSpecified() {
 		return NewValidationError("at least one field must be updated")
 	}
 

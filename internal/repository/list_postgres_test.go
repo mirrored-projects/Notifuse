@@ -3,12 +3,14 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"regexp"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -82,6 +84,49 @@ func TestListRepository(t *testing.T) {
 			err := repo.CreateList(context.Background(), "workspace123", testList)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "failed to create list")
+			var exists *domain.ErrListExists
+			assert.False(t, errors.As(err, &exists), "only a unique violation means the id is taken")
+		})
+
+		// The id is the primary key and deletion only stamps deleted_at, so a deleted list
+		// keeps its id: the error says which case it is.
+		insert := regexp.QuoteMeta(`INSERT INTO lists (id, name, is_double_optin, is_public, description,`)
+		lookup := regexp.QuoteMeta(`SELECT deleted_at IS NOT NULL FROM lists WHERE id = $1`)
+		uniqueViolation := &pq.Error{Code: "23505", Message: "duplicate key value violates unique constraint \"lists_pkey\""}
+
+		t.Run("id taken by a live list", func(t *testing.T) {
+			sqlMock.ExpectExec(insert).WillReturnError(uniqueViolation)
+			sqlMock.ExpectQuery(lookup).WithArgs(testList.ID).
+				WillReturnRows(sqlmock.NewRows([]string{"deleted"}).AddRow(false))
+
+			err := repo.CreateList(context.Background(), "workspace123", testList)
+			var exists *domain.ErrListExists
+			require.True(t, errors.As(err, &exists), "got %v", err)
+			assert.False(t, exists.Deleted)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+
+		t.Run("id taken by a deleted list", func(t *testing.T) {
+			sqlMock.ExpectExec(insert).WillReturnError(uniqueViolation)
+			sqlMock.ExpectQuery(lookup).WithArgs(testList.ID).
+				WillReturnRows(sqlmock.NewRows([]string{"deleted"}).AddRow(true))
+
+			err := repo.CreateList(context.Background(), "workspace123", testList)
+			var exists *domain.ErrListExists
+			require.True(t, errors.As(err, &exists), "got %v", err)
+			assert.True(t, exists.Deleted)
+			require.NoError(t, sqlMock.ExpectationsWereMet())
+		})
+
+		t.Run("id taken, the lookup failing", func(t *testing.T) {
+			sqlMock.ExpectExec(insert).WillReturnError(uniqueViolation)
+			sqlMock.ExpectQuery(lookup).WithArgs(testList.ID).WillReturnError(errors.New("connection reset"))
+
+			err := repo.CreateList(context.Background(), "workspace123", testList)
+			var exists *domain.ErrListExists
+			require.True(t, errors.As(err, &exists), "got %v", err)
+			assert.False(t, exists.Deleted, "a failed lookup still reports the id as taken")
+			require.NoError(t, sqlMock.ExpectationsWereMet())
 		})
 	})
 
@@ -268,9 +313,14 @@ func TestListRepository(t *testing.T) {
 			sqlMock.ExpectBegin()
 
 			// Expect list update
-			sqlMock.ExpectExec(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`)).
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING name`)).
 				WithArgs(sqlmock.AnyArg(), testList.ID).
-				WillReturnResult(sqlmock.NewResult(0, 1))
+				WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow(testList.Name))
+
+			// Expect the in-use check: no live automation
+			sqlMock.ExpectQuery(`SELECT id, name, COALESCE\(list_id, ''\), trigger_config, nodes\s+FROM automations`).
+				WithArgs("workspace123").
+				WillReturnRows(sqlmock.NewRows([]string{"id", "name", "list_id", "trigger_config", "nodes"}))
 
 			// Expect contact_list update
 			sqlMock.ExpectExec(regexp.QuoteMeta(`UPDATE contact_lists SET deleted_at = $1 WHERE list_id = $2 AND deleted_at IS NULL`)).
@@ -289,9 +339,9 @@ func TestListRepository(t *testing.T) {
 			sqlMock.ExpectBegin()
 
 			// Expect list update - no rows affected
-			sqlMock.ExpectExec(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`)).
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING name`)).
 				WithArgs(sqlmock.AnyArg(), testList.ID).
-				WillReturnResult(sqlmock.NewResult(0, 0))
+				WillReturnRows(sqlmock.NewRows([]string{"name"}))
 
 			// Expect rollback since list not found
 			sqlMock.ExpectRollback()
@@ -306,7 +356,7 @@ func TestListRepository(t *testing.T) {
 			sqlMock.ExpectBegin()
 
 			// Expect list update - error
-			sqlMock.ExpectExec(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`)).
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING name`)).
 				WithArgs(sqlmock.AnyArg(), testList.ID).
 				WillReturnError(errors.New("database error"))
 
@@ -323,9 +373,9 @@ func TestListRepository(t *testing.T) {
 			sqlMock.ExpectBegin()
 
 			// Expect list update - no rows affected
-			sqlMock.ExpectExec(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL`)).
+			sqlMock.ExpectQuery(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING name`)).
 				WithArgs(sqlmock.AnyArg(), testList.ID).
-				WillReturnResult(sqlmock.NewResult(0, 0))
+				WillReturnRows(sqlmock.NewRows([]string{"name"}))
 
 			// Expect rollback
 			sqlMock.ExpectRollback()
@@ -416,4 +466,185 @@ func setupListRepositoryTest(t *testing.T) (*listRepository, *mocks.MockWorkspac
 	repo := NewListRepository(mockWorkspaceRepo).(*listRepository)
 
 	return repo, mockWorkspaceRepo
+}
+
+// DeleteList refuses a list that live automations require. The check runs in the deletion's
+// transaction, after the update that locks the list row and before any membership is touched,
+// so a refusal leaves the list and its members exactly as they were.
+func TestListRepository_DeleteList_LiveAutomations(t *testing.T) {
+	const workspaceID = "workspace123"
+	const listID = "list123"
+
+	setup := func(t *testing.T) (*listRepository, sqlmock.Sqlmock) {
+		repo, mockWorkspaceRepo := setupListRepositoryTest(t)
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		mockWorkspaceRepo.EXPECT().GetConnection(gomock.Any(), workspaceID).Return(db, nil)
+		return repo, mock
+	}
+
+	expectListLocked := func(mock sqlmock.Sqlmock) {
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`UPDATE lists SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING name`)).
+			WithArgs(sqlmock.AnyArg(), listID).
+			WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("Newsletter"))
+	}
+
+	// Live, undeleted automations of the workspace, and nothing else.
+	const liveAutomationsQuery = `SELECT id, name, COALESCE\(list_id, ''\), trigger_config, nodes\s+` +
+		`FROM automations\s+WHERE workspace_id = \$1 AND status = 'live' AND deleted_at IS NULL`
+
+	columns := []string{"id", "name", "list_id", "trigger_config", "nodes"}
+	custom := `{"event_kind": "custom_event", "custom_event_name": "signed_up", "frequency": "every_time"}`
+
+	// What a live automation can hold the list with, and what it cannot.
+	sendsEmail := []driver.Value{"a-email", "Welcome series", listID, []byte(custom),
+		[]byte(`[{"id": "t", "type": "trigger", "config": {}}, {"id": "e", "type": "email", "config": {"template_id": "tpl"}}]`)}
+	listens := []driver.Value{"a-trigger", "Listener", "",
+		[]byte(`{"event_kind": "list.removed", "list_id": "` + listID + `", "frequency": "every_time"}`), []byte(`[]`)}
+	adds := []driver.Value{"a-adds", "Adder", "", []byte(custom),
+		[]byte(`[{"id": "a", "type": "add_to_list", "config": {"list_id": "` + listID + `", "status": "active"}}]`)}
+	reads := []driver.Value{"a-reader", "Reader", "", []byte(custom),
+		[]byte(`[{"id": "r", "type": "remove_from_list", "config": {"list_id": "` + listID + `"}},
+			{"id": "b", "type": "list_status_branch", "config": {"list_id": "` + listID + `", "active_node_id": "r"}}]`)}
+	sendsNoEmail := []driver.Value{"a-silent", "Silent", listID, []byte(custom),
+		[]byte(`[{"id": "d", "type": "delay", "config": {"duration": 1, "unit": "days"}}]`)}
+	otherList := []driver.Value{"a-other", "Other list", "other", []byte(custom),
+		[]byte(`[{"id": "e", "type": "email", "config": {"template_id": "tpl"}}]`)}
+
+	t.Run("refused while live automations require the list, naming each one", func(t *testing.T) {
+		repo, mock := setup(t)
+		expectListLocked(mock)
+		mock.ExpectQuery(liveAutomationsQuery).WithArgs(workspaceID).
+			WillReturnRows(sqlmock.NewRows(columns).
+				AddRow(sendsEmail...).AddRow(reads...).AddRow(listens...).
+				AddRow(sendsNoEmail...).AddRow(adds...).AddRow(otherList...))
+		// No membership is touched, and nothing is committed.
+		mock.ExpectRollback()
+
+		err := repo.DeleteList(context.Background(), workspaceID, listID)
+
+		var inUse *domain.ErrListInUse
+		require.True(t, errors.As(err, &inUse), "got %v", err)
+		assert.Equal(t, listID, inUse.ListID)
+		assert.Equal(t, "Newsletter", inUse.ListName)
+		assert.Equal(t, []domain.AutomationRef{
+			{ID: "a-email", Name: "Welcome series"},
+			{ID: "a-trigger", Name: "Listener"},
+			{ID: "a-adds", Name: "Adder"},
+		}, inUse.Automations)
+		assert.Equal(t, 3, inUse.AutomationCount)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("goes ahead when no live automation requires the list", func(t *testing.T) {
+		repo, mock := setup(t)
+		expectListLocked(mock)
+		mock.ExpectQuery(liveAutomationsQuery).WithArgs(workspaceID).
+			WillReturnRows(sqlmock.NewRows(columns).AddRow(reads...).AddRow(sendsNoEmail...).AddRow(otherList...))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE contact_lists SET deleted_at = $1 WHERE list_id = $2 AND deleted_at IS NULL`)).
+			WithArgs(sqlmock.AnyArg(), listID).
+			WillReturnResult(sqlmock.NewResult(0, 3))
+		mock.ExpectCommit()
+
+		require.NoError(t, repo.DeleteList(context.Background(), workspaceID, listID))
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a stored row it cannot read refuses the deletion", func(t *testing.T) {
+		cases := []struct {
+			name string
+			row  []driver.Value
+			want string
+		}{
+			{
+				name: "trigger",
+				row:  []driver.Value{"a-broken", "Broken", "", []byte(`["not", "a", "trigger"]`), []byte(`[]`)},
+				want: "failed to read the trigger of automation a-broken",
+			},
+			{
+				name: "nodes",
+				row:  []driver.Value{"a-broken", "Broken", "", []byte(custom), []byte(`{"not": "a list of nodes"}`)},
+				want: "failed to read the nodes of automation a-broken",
+			},
+			{
+				name: "columns",
+				row:  []driver.Value{"a-broken", nil, "", []byte(custom), []byte(`[]`)},
+				want: "failed to scan live automation",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, mock := setup(t)
+				expectListLocked(mock)
+				mock.ExpectQuery(liveAutomationsQuery).WithArgs(workspaceID).
+					WillReturnRows(sqlmock.NewRows(columns).AddRow(tc.row...))
+				mock.ExpectRollback()
+
+				err := repo.DeleteList(context.Background(), workspaceID, listID)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.want)
+				assert.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
+
+	t.Run("a failed read refuses the deletion", func(t *testing.T) {
+		repo, mock := setup(t)
+		expectListLocked(mock)
+		mock.ExpectQuery(liveAutomationsQuery).WithArgs(workspaceID).
+			WillReturnError(errors.New("connection reset"))
+		mock.ExpectRollback()
+
+		err := repo.DeleteList(context.Background(), workspaceID, listID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read live automations")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a read that breaks off refuses the deletion", func(t *testing.T) {
+		repo, mock := setup(t)
+		expectListLocked(mock)
+		mock.ExpectQuery(liveAutomationsQuery).WithArgs(workspaceID).
+			WillReturnRows(sqlmock.NewRows(columns).AddRow(reads...).RowError(0, errors.New("connection reset")))
+		mock.ExpectRollback()
+
+		err := repo.DeleteList(context.Background(), workspaceID, listID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "error iterating live automations")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestListRepository_CountActiveContactsByList(t *testing.T) {
+	countSQL := regexp.QuoteMeta(`SELECT list_id, COUNT(*) FROM contact_lists WHERE status = $1 AND deleted_at IS NULL GROUP BY list_id`)
+	setup := func(t *testing.T) (*listRepository, sqlmock.Sqlmock) {
+		repo, workspaceRepo := setupListRepositoryTest(t)
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		workspaceRepo.EXPECT().GetConnection(gomock.Any(), "ws").Return(db, nil)
+		return repo, mock
+	}
+
+	t.Run("one entry per list with active subscribers", func(t *testing.T) {
+		repo, mock := setup(t)
+		mock.ExpectQuery(countSQL).WithArgs(string(domain.ContactListStatusActive)).
+			WillReturnRows(sqlmock.NewRows([]string{"list_id", "count"}).AddRow("news", 12).AddRow("promo", 3))
+
+		got, err := repo.CountActiveContactsByList(context.Background(), "ws")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"news": 12, "promo": 3}, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("query error returned", func(t *testing.T) {
+		repo, mock := setup(t)
+		mock.ExpectQuery(countSQL).WillReturnError(errors.New("boom"))
+
+		_, err := repo.CountActiveContactsByList(context.Background(), "ws")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "boom")
+	})
 }

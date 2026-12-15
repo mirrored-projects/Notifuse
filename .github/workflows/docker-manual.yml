@@ -70,7 +70,10 @@ jobs:
           file: ./Dockerfile
           platforms: ${{ matrix.platform }}
           no-cache: true
+          sbom: true
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Build locally (no push)
@@ -83,6 +86,8 @@ jobs:
           no-cache: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
           load: true
 
       - name: Attest per-arch image

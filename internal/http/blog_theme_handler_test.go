@@ -2,16 +2,19 @@ package http_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Notifuse/notifuse/internal/domain"
 	"github.com/Notifuse/notifuse/internal/domain/mocks"
 	http_handler "github.com/Notifuse/notifuse/internal/http"
+	"github.com/Notifuse/notifuse/internal/http/middleware"
 	pkgmocks "github.com/Notifuse/notifuse/pkg/mocks"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -332,10 +335,13 @@ func TestBlogThemeHandler_HandleUpdate(t *testing.T) {
 
 	t.Run("Success", func(t *testing.T) {
 		workspaceID := "ws-123"
+		// The file keys are the theme's real tags. A body keyed "home" instead of
+		// "home.liquid" decodes to an empty file set, so it asserts a 200 over a
+		// request that names no file at all.
 		reqBody := map[string]interface{}{
 			"version": 1,
 			"files": map[string]interface{}{
-				"home": "updated home",
+				"home.liquid": "updated home",
 			},
 		}
 
@@ -348,9 +354,13 @@ func TestBlogThemeHandler_HandleUpdate(t *testing.T) {
 			UpdatedAt: time.Now(),
 		}
 
+		var received *domain.UpdateBlogThemeRequest
 		mockService.EXPECT().
 			UpdateTheme(gomock.Any(), gomock.Any()).
-			Return(theme, nil)
+			DoAndReturn(func(ctx context.Context, req *domain.UpdateBlogThemeRequest) (*domain.BlogTheme, error) {
+				received = req
+				return theme, nil
+			})
 
 		body, _ := json.Marshal(reqBody)
 		req := httptest.NewRequest(http.MethodPost, "/api/blogThemes.update?workspace_id="+workspaceID, bytes.NewBuffer(body))
@@ -364,6 +374,20 @@ func TestBlogThemeHandler_HandleUpdate(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), &response)
 		require.NoError(t, err)
 		assert.NotNil(t, response["theme"])
+
+		// Which files the body named has to survive the handler's decode, or the service
+		// cannot tell a file left out from one emptied — and a one-file edit blanks the
+		// other seven.
+		require.NotNil(t, received)
+		merged, err := received.FilesFor(domain.BlogThemeFiles{
+			HomeLiquid: "stored home",
+			PostLiquid: "stored post",
+			StylesCSS:  "stored css",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "updated home", merged.HomeLiquid)
+		assert.Equal(t, "stored post", merged.PostLiquid)
+		assert.Equal(t, "stored css", merged.StylesCSS)
 	})
 
 	t.Run("Cannot update published theme", func(t *testing.T) {
@@ -564,4 +588,36 @@ func TestBlogThemeHandler_RegisterRoutes(t *testing.T) {
 
 	// Verify that routes are registered by checking if mux is not nil after registration
 	assert.NotNil(t, mux, "mux should not be nil after RegisterRoutes")
+}
+
+type blogThemeAuditRecorder struct{ rows []*domain.AuditLog }
+
+func (c *blogThemeAuditRecorder) Record(_ context.Context, log *domain.AuditLog) {
+	c.rows = append(c.rows, log)
+}
+
+// The audit row of a theme create names the new version, even when the theme's files make
+// the response longer than what the audit middleware keeps of it.
+func TestBlogThemeHandler_HandleCreate_AuditTarget(t *testing.T) {
+	handler, mockService, _, ctrl := setupBlogThemeHandler(t)
+	defer ctrl.Finish()
+
+	large := strings.Repeat("x", 100<<10)
+	mockService.EXPECT().CreateTheme(gomock.Any(), gomock.Any()).
+		Return(&domain.BlogTheme{Version: 3, Files: domain.BlogThemeFiles{HomeLiquid: large}}, nil)
+
+	recorder := &blogThemeAuditRecorder{}
+	served := middleware.NewAuditMiddleware(recorder)(http.HandlerFunc(handler.HandleCreate))
+	req := httptest.NewRequest(http.MethodPost, "/api/blogThemes.create?workspace_id=ws-123",
+		strings.NewReader(`{"workspace_id":"ws-123","files":{}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	served.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.Greater(t, w.Body.Len(), 100<<10, "the response is past what the middleware keeps")
+	require.Len(t, recorder.rows, 1)
+	assert.Equal(t, "blogThemes.create", recorder.rows[0].Action)
+	assert.Equal(t, domain.AuditTargetBlogTheme, recorder.rows[0].TargetType)
+	assert.Equal(t, "3", recorder.rows[0].TargetID)
 }

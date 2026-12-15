@@ -51,18 +51,18 @@ func (mr *MockWorkspaceRepositoryMockRecorder) AddUserToWorkspace(arg0, arg1 int
 }
 
 // CountWorkspaceMembersAndInvitations mocks base method.
-func (m *MockWorkspaceRepository) CountWorkspaceMembersAndInvitations(arg0 context.Context, arg1 string) (int, error) {
+func (m *MockWorkspaceRepository) CountWorkspaceMembersAndInvitations(arg0 context.Context, arg1, arg2 string) (int, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CountWorkspaceMembersAndInvitations", arg0, arg1)
+	ret := m.ctrl.Call(m, "CountWorkspaceMembersAndInvitations", arg0, arg1, arg2)
 	ret0, _ := ret[0].(int)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CountWorkspaceMembersAndInvitations indicates an expected call of CountWorkspaceMembersAndInvitations.
-func (mr *MockWorkspaceRepositoryMockRecorder) CountWorkspaceMembersAndInvitations(arg0, arg1 interface{}) *gomock.Call {
+func (mr *MockWorkspaceRepositoryMockRecorder) CountWorkspaceMembersAndInvitations(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CountWorkspaceMembersAndInvitations", reflect.TypeOf((*MockWorkspaceRepository)(nil).CountWorkspaceMembersAndInvitations), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CountWorkspaceMembersAndInvitations", reflect.TypeOf((*MockWorkspaceRepository)(nil).CountWorkspaceMembersAndInvitations), arg0, arg1, arg2)
 }
 
 // CountWorkspaces mocks base method.
@@ -94,20 +94,6 @@ func (mr *MockWorkspaceRepositoryMockRecorder) Create(arg0, arg1 interface{}) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Create", reflect.TypeOf((*MockWorkspaceRepository)(nil).Create), arg0, arg1)
 }
 
-// CreateDatabase mocks base method.
-func (m *MockWorkspaceRepository) CreateDatabase(arg0 context.Context, arg1 string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateDatabase", arg0, arg1)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// CreateDatabase indicates an expected call of CreateDatabase.
-func (mr *MockWorkspaceRepositoryMockRecorder) CreateDatabase(arg0, arg1 interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateDatabase", reflect.TypeOf((*MockWorkspaceRepository)(nil).CreateDatabase), arg0, arg1)
-}
-
 // CreateInvitation mocks base method.
 func (m *MockWorkspaceRepository) CreateInvitation(arg0 context.Context, arg1 *domain.WorkspaceInvitation) error {
 	m.ctrl.T.Helper()
@@ -136,20 +122,6 @@ func (mr *MockWorkspaceRepositoryMockRecorder) Delete(arg0, arg1 interface{}) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Delete", reflect.TypeOf((*MockWorkspaceRepository)(nil).Delete), arg0, arg1)
 }
 
-// DeleteDatabase mocks base method.
-func (m *MockWorkspaceRepository) DeleteDatabase(arg0 context.Context, arg1 string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteDatabase", arg0, arg1)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// DeleteDatabase indicates an expected call of DeleteDatabase.
-func (mr *MockWorkspaceRepositoryMockRecorder) DeleteDatabase(arg0, arg1 interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteDatabase", reflect.TypeOf((*MockWorkspaceRepository)(nil).DeleteDatabase), arg0, arg1)
-}
-
 // DeleteInvitation mocks base method.
 func (m *MockWorkspaceRepository) DeleteInvitation(arg0 context.Context, arg1 string) error {
 	m.ctrl.T.Helper()
@@ -162,6 +134,20 @@ func (m *MockWorkspaceRepository) DeleteInvitation(arg0 context.Context, arg1 st
 func (mr *MockWorkspaceRepositoryMockRecorder) DeleteInvitation(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteInvitation", reflect.TypeOf((*MockWorkspaceRepository)(nil).DeleteInvitation), arg0, arg1)
+}
+
+// DeleteInvitationByEmail mocks base method.
+func (m *MockWorkspaceRepository) DeleteInvitationByEmail(arg0 context.Context, arg1, arg2 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteInvitationByEmail", arg0, arg1, arg2)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteInvitationByEmail indicates an expected call of DeleteInvitationByEmail.
+func (mr *MockWorkspaceRepositoryMockRecorder) DeleteInvitationByEmail(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteInvitationByEmail", reflect.TypeOf((*MockWorkspaceRepository)(nil).DeleteInvitationByEmail), arg0, arg1, arg2)
 }
 
 // GetByID mocks base method.
@@ -284,6 +270,21 @@ func (mr *MockWorkspaceRepositoryMockRecorder) GetWorkspaceByCustomDomain(arg0, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetWorkspaceByCustomDomain", reflect.TypeOf((*MockWorkspaceRepository)(nil).GetWorkspaceByCustomDomain), arg0, arg1)
 }
 
+// GetWorkspaceDKIMKeys mocks base method.
+func (m *MockWorkspaceRepository) GetWorkspaceDKIMKeys(arg0 context.Context, arg1 string) ([]domain.DKIMKey, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetWorkspaceDKIMKeys", arg0, arg1)
+	ret0, _ := ret[0].([]domain.DKIMKey)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetWorkspaceDKIMKeys indicates an expected call of GetWorkspaceDKIMKeys.
+func (mr *MockWorkspaceRepositoryMockRecorder) GetWorkspaceDKIMKeys(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetWorkspaceDKIMKeys", reflect.TypeOf((*MockWorkspaceRepository)(nil).GetWorkspaceDKIMKeys), arg0, arg1)
+}
+
 // GetWorkspaceInvitations mocks base method.
 func (m *MockWorkspaceRepository) GetWorkspaceInvitations(arg0 context.Context, arg1 string) ([]*domain.WorkspaceInvitation, error) {
 	m.ctrl.T.Helper()
@@ -344,6 +345,65 @@ func (mr *MockWorkspaceRepositoryMockRecorder) List(arg0 interface{}) *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockWorkspaceRepository)(nil).List), arg0)
 }
 
+// ListCustomEndpoints mocks base method.
+func (m *MockWorkspaceRepository) ListCustomEndpoints(arg0 context.Context) (map[string]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListCustomEndpoints", arg0)
+	ret0, _ := ret[0].(map[string]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListCustomEndpoints indicates an expected call of ListCustomEndpoints.
+func (mr *MockWorkspaceRepositoryMockRecorder) ListCustomEndpoints(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListCustomEndpoints", reflect.TypeOf((*MockWorkspaceRepository)(nil).ListCustomEndpoints), arg0)
+}
+
+// ListPendingInvitationsForEmail mocks base method.
+func (m *MockWorkspaceRepository) ListPendingInvitationsForEmail(arg0 context.Context, arg1 string) ([]*domain.PendingInvitation, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListPendingInvitationsForEmail", arg0, arg1)
+	ret0, _ := ret[0].([]*domain.PendingInvitation)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListPendingInvitationsForEmail indicates an expected call of ListPendingInvitationsForEmail.
+func (mr *MockWorkspaceRepositoryMockRecorder) ListPendingInvitationsForEmail(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListPendingInvitationsForEmail", reflect.TypeOf((*MockWorkspaceRepository)(nil).ListPendingInvitationsForEmail), arg0, arg1)
+}
+
+// ListWorkspacesDKIMMetadata mocks base method.
+func (m *MockWorkspaceRepository) ListWorkspacesDKIMMetadata(arg0 context.Context) ([]domain.WorkspaceDKIMMetadata, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListWorkspacesDKIMMetadata", arg0)
+	ret0, _ := ret[0].([]domain.WorkspaceDKIMMetadata)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListWorkspacesDKIMMetadata indicates an expected call of ListWorkspacesDKIMMetadata.
+func (mr *MockWorkspaceRepositoryMockRecorder) ListWorkspacesDKIMMetadata(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListWorkspacesDKIMMetadata", reflect.TypeOf((*MockWorkspaceRepository)(nil).ListWorkspacesDKIMMetadata), arg0)
+}
+
+// PatchIntegrationSESSettings mocks base method.
+func (m *MockWorkspaceRepository) PatchIntegrationSESSettings(arg0 context.Context, arg1, arg2 string, arg3 map[string]interface{}) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PatchIntegrationSESSettings", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PatchIntegrationSESSettings indicates an expected call of PatchIntegrationSESSettings.
+func (mr *MockWorkspaceRepositoryMockRecorder) PatchIntegrationSESSettings(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PatchIntegrationSESSettings", reflect.TypeOf((*MockWorkspaceRepository)(nil).PatchIntegrationSESSettings), arg0, arg1, arg2, arg3)
+}
+
 // RemoveUserFromWorkspace mocks base method.
 func (m *MockWorkspaceRepository) RemoveUserFromWorkspace(arg0 context.Context, arg1, arg2 string) error {
 	m.ctrl.T.Helper()
@@ -358,6 +418,50 @@ func (mr *MockWorkspaceRepositoryMockRecorder) RemoveUserFromWorkspace(arg0, arg
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveUserFromWorkspace", reflect.TypeOf((*MockWorkspaceRepository)(nil).RemoveUserFromWorkspace), arg0, arg1, arg2)
 }
 
+// SetBotProtection mocks base method.
+func (m *MockWorkspaceRepository) SetBotProtection(arg0 context.Context, arg1, arg2 string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetBotProtection", arg0, arg1, arg2)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SetBotProtection indicates an expected call of SetBotProtection.
+func (mr *MockWorkspaceRepositoryMockRecorder) SetBotProtection(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBotProtection", reflect.TypeOf((*MockWorkspaceRepository)(nil).SetBotProtection), arg0, arg1, arg2)
+}
+
+// SetDataRetentionSettings mocks base method.
+func (m *MockWorkspaceRepository) SetDataRetentionSettings(arg0 context.Context, arg1 string, arg2 int, arg3 *domain.DataRetentionSettings) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetDataRetentionSettings", arg0, arg1, arg2, arg3)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SetDataRetentionSettings indicates an expected call of SetDataRetentionSettings.
+func (mr *MockWorkspaceRepositoryMockRecorder) SetDataRetentionSettings(arg0, arg1, arg2, arg3 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetDataRetentionSettings", reflect.TypeOf((*MockWorkspaceRepository)(nil).SetDataRetentionSettings), arg0, arg1, arg2, arg3)
+}
+
+// SetMCPSettings mocks base method.
+func (m *MockWorkspaceRepository) SetMCPSettings(arg0 context.Context, arg1 string, arg2 *domain.MCPSettings) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetMCPSettings", arg0, arg1, arg2)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetMCPSettings indicates an expected call of SetMCPSettings.
+func (mr *MockWorkspaceRepositoryMockRecorder) SetMCPSettings(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetMCPSettings", reflect.TypeOf((*MockWorkspaceRepository)(nil).SetMCPSettings), arg0, arg1, arg2)
+}
+
 // Update mocks base method.
 func (m *MockWorkspaceRepository) Update(arg0 context.Context, arg1 *domain.Workspace) error {
 	m.ctrl.T.Helper()
@@ -370,6 +474,21 @@ func (m *MockWorkspaceRepository) Update(arg0 context.Context, arg1 *domain.Work
 func (mr *MockWorkspaceRepositoryMockRecorder) Update(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Update", reflect.TypeOf((*MockWorkspaceRepository)(nil).Update), arg0, arg1)
+}
+
+// UpdateDKIMKeys mocks base method.
+func (m *MockWorkspaceRepository) UpdateDKIMKeys(arg0 context.Context, arg1 string, arg2 domain.DKIMKeysMutator) ([]domain.DKIMKey, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateDKIMKeys", arg0, arg1, arg2)
+	ret0, _ := ret[0].([]domain.DKIMKey)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateDKIMKeys indicates an expected call of UpdateDKIMKeys.
+func (mr *MockWorkspaceRepositoryMockRecorder) UpdateDKIMKeys(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDKIMKeys", reflect.TypeOf((*MockWorkspaceRepository)(nil).UpdateDKIMKeys), arg0, arg1, arg2)
 }
 
 // UpdateUserWorkspacePermissions mocks base method.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/textproto"
@@ -13,10 +14,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Notifuse/notifuse/internal/domain"
+	"github.com/Notifuse/notifuse/pkg/dkim"
 	"github.com/Notifuse/notifuse/pkg/logger"
 	"github.com/wneessen/go-mail"
+	"golang.org/x/net/idna"
 )
 
 // getSMTPDialTimeout returns the SMTP dial timeout.
@@ -156,7 +160,7 @@ func (c *smtpConnection) Close() error {
 
 // OAuth2TokenProvider is an interface for getting OAuth2 access tokens
 type OAuth2TokenProvider interface {
-	GetAccessToken(settings *domain.SMTPSettings) (string, error)
+	GetAccessToken(ctx context.Context, settings *domain.SMTPSettings) (string, error)
 	InvalidateCacheForSettings(settings *domain.SMTPSettings)
 }
 
@@ -178,7 +182,7 @@ func sendRawEmail(host string, port int, username, password string, useTLS bool,
 		UseTLS:   useTLS,
 		AuthType: "basic",
 	}
-	return sendRawEmailWithSettings(settings, from, to, msg, nil)
+	return sendRawEmailWithSettings(context.Background(), settings, from, to, msg, nil)
 }
 
 // parseAuthMechanisms extracts the SASL mechanisms advertised in an EHLO reply.
@@ -259,15 +263,34 @@ func smtpAuthLogin(c *smtpConnection, username, password string) error {
 
 // sendRawEmailWithSettings sends an email using raw SMTP commands with full settings support.
 // It supports both basic authentication and OAuth2 (XOAUTH2) authentication.
-func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []string, msg []byte, oauth2Provider OAuth2TokenProvider) error {
+//
+// The send ends with ctx: the whole exchange has ctx's deadline, and a cancelled ctx closes the
+// connection. An error from a send that ctx ended wraps ctx's error, so callers can tell a send
+// cut short from a refusal. With no deadline and no cancellation the exchange is bounded only by
+// the dial and TLS handshake timeouts, as before.
+func sendRawEmailWithSettings(ctx context.Context, settings *domain.SMTPSettings, from string, to []string, msg []byte, oauth2Provider OAuth2TokenProvider) (err error) {
 	addr := net.JoinHostPort(settings.Host, fmt.Sprintf("%d", settings.Port))
+	deadline, hasDeadline := ctx.Deadline()
+	defer func() {
+		err = withContextCause(ctx, err, deadline, hasDeadline)
+	}()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("failed to connect: %w", ctxErr)
+	}
 
 	// Connect to SMTP server with configurable timeout
 	dialer := &net.Dialer{Timeout: getSMTPDialTimeout()}
-	conn, err := dialer.Dial("tcp", addr)
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
+	// The TCP connection itself: closing it also ends a TLS session over it, and conn is
+	// replaced by the TLS connection below.
+	rawConn := conn
+	stopClosing := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stopClosing()
+	// Zero when ctx has no deadline: no deadline, as before.
+	_ = conn.SetDeadline(deadline)
 
 	// On the SMTPS port the server starts with a TLS handshake instead of a
 	// plaintext greeting, so the connection must be upgraded before any SMTP
@@ -278,12 +301,12 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 		// The dialer timeout only covers the TCP connect; bound the handshake
 		// too, so a server that accepts the connection but never speaks TLS
 		// cannot block the sender forever.
-		conn.SetDeadline(time.Now().Add(getSMTPDialTimeout()))
+		_ = conn.SetDeadline(handshakeDeadline(deadline))
 		if err := tlsConn.Handshake(); err != nil {
 			conn.Close()
 			return fmt.Errorf("implicit TLS handshake failed: %w", err)
 		}
-		conn.SetDeadline(time.Time{})
+		_ = conn.SetDeadline(deadline)
 		conn = tlsConn
 	}
 
@@ -314,7 +337,7 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 		return fmt.Errorf("EHLO failed: %w", err)
 	}
 	if code != 250 {
-		return fmt.Errorf("EHLO rejected with code: %d", code)
+		return fmt.Errorf("EHLO rejected with code %s", smtpReplyDetail(code, strings.Join(ehloLines, " ")))
 	}
 	// Advertised AUTH mechanisms. On STARTTLS connections this is replaced by the
 	// post-TLS EHLO below, since many servers only advertise AUTH after STARTTLS.
@@ -322,21 +345,22 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 
 	// STARTTLS if enabled (implicit-TLS connections are already encrypted)
 	if settings.UseTLS && !implicitTLS {
-		code, _, err = smtpConn.sendCommand("STARTTLS")
+		var startTLSResp string
+		code, startTLSResp, err = smtpConn.sendCommand("STARTTLS")
 		if err != nil {
 			return fmt.Errorf("STARTTLS command failed: %w", err)
 		}
 		if code != 220 {
-			return fmt.Errorf("STARTTLS rejected with code: %d", code)
+			return fmt.Errorf("STARTTLS rejected with code %s", smtpReplyDetail(code, startTLSResp))
 		}
 
 		// Upgrade connection to TLS, bounding the handshake like the dial
 		tlsConn := tls.Client(conn, smtpTLSConfig(settings.Host))
-		conn.SetDeadline(time.Now().Add(getSMTPDialTimeout()))
+		_ = conn.SetDeadline(handshakeDeadline(deadline))
 		if err := tlsConn.Handshake(); err != nil {
 			return fmt.Errorf("TLS handshake failed: %w", err)
 		}
-		conn.SetDeadline(time.Time{})
+		_ = conn.SetDeadline(deadline)
 
 		// Replace connection with TLS connection
 		smtpConn = newSMTPConnection(tlsConn)
@@ -351,7 +375,7 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 			return fmt.Errorf("EHLO after TLS failed: %w", err)
 		}
 		if code != 250 {
-			return fmt.Errorf("EHLO after TLS rejected with code: %d", code)
+			return fmt.Errorf("EHLO after TLS rejected with code %s", smtpReplyDetail(code, strings.Join(tlsEhloLines, " ")))
 		}
 		authMechs = parseAuthMechanisms(tlsEhloLines)
 	}
@@ -363,7 +387,7 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 			return fmt.Errorf("OAuth2 authentication requires a token provider")
 		}
 
-		accessToken, err := oauth2Provider.GetAccessToken(settings)
+		accessToken, err := oauth2Provider.GetAccessToken(ctx, settings)
 		if err != nil {
 			return fmt.Errorf("failed to get OAuth2 token: %w", err)
 		}
@@ -382,7 +406,7 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 			// Try refresh once if this looks like a token expiry (535)
 			if code == 535 && oauth2Provider != nil {
 				oauth2Provider.InvalidateCacheForSettings(settings)
-				if newToken, retryErr := oauth2Provider.GetAccessToken(settings); retryErr == nil {
+				if newToken, retryErr := oauth2Provider.GetAccessToken(ctx, settings); retryErr == nil {
 					retryXoauth2 := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", from, newToken)
 					retryEncoded := base64.StdEncoding.EncodeToString([]byte(retryXoauth2))
 					if retryCode, _, retryErr := smtpConn.sendCommand(fmt.Sprintf("AUTH XOAUTH2 %s", retryEncoded)); retryErr == nil && retryCode == 235 {
@@ -431,12 +455,12 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 	}
 
 	// MAIL FROM - without any extensions (this is the key fix for issue #172)
-	code, _, err = smtpConn.sendCommand(fmt.Sprintf("MAIL FROM:<%s>", from))
+	code, mailFromResp, err := smtpConn.sendCommand(fmt.Sprintf("MAIL FROM:<%s>", from))
 	if err != nil {
 		return fmt.Errorf("MAIL FROM failed: %w", err)
 	}
 	if code != 250 {
-		return fmt.Errorf("MAIL FROM rejected with code: %d", code)
+		return fmt.Errorf("MAIL FROM rejected with code %s", smtpReplyDetail(code, mailFromResp))
 	}
 
 	// RCPT TO for each recipient
@@ -444,22 +468,24 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 		if recipient == "" {
 			continue
 		}
-		code, _, err = smtpConn.sendCommand(fmt.Sprintf("RCPT TO:<%s>", recipient))
+		var rcptResp string
+		code, rcptResp, err = smtpConn.sendCommand(fmt.Sprintf("RCPT TO:<%s>", recipient))
 		if err != nil {
 			return fmt.Errorf("RCPT TO failed for %s: %w", recipient, err)
 		}
 		if code != 250 && code != 251 {
-			return fmt.Errorf("RCPT TO rejected for %s with code: %d", recipient, code)
+			return fmt.Errorf("RCPT TO rejected for %s with code %s", recipient, smtpReplyDetail(code, rcptResp))
 		}
 	}
 
 	// DATA
-	code, _, err = smtpConn.sendCommand("DATA")
+	var dataResp string
+	code, dataResp, err = smtpConn.sendCommand("DATA")
 	if err != nil {
 		return fmt.Errorf("DATA command failed: %w", err)
 	}
 	if code != 354 {
-		return fmt.Errorf("DATA rejected with code: %d", code)
+		return fmt.Errorf("DATA rejected with code %s", smtpReplyDetail(code, dataResp))
 	}
 
 	// Send message body using textproto.DotWriter for automatic dot-stuffing
@@ -480,18 +506,64 @@ func sendRawEmailWithSettings(settings *domain.SMTPSettings, from string, to []s
 	}
 
 	// Read response after DATA
-	code, _, err = smtpConn.readResponse()
+	var sendResp string
+	code, sendResp, err = smtpConn.readResponse()
 	if err != nil {
 		return fmt.Errorf("failed to read DATA response: %w", err)
 	}
 	if code != 250 {
-		return fmt.Errorf("message rejected with code: %d", code)
+		return fmt.Errorf("message rejected with code %s", smtpReplyDetail(code, sendResp))
 	}
 
 	// QUIT
 	_, _, _ = smtpConn.sendCommand("QUIT")
 
 	return nil
+}
+
+// handshakeDeadline bounds a TLS handshake by the dial timeout, and by the send's deadline when
+// it comes first.
+func handshakeDeadline(sendDeadline time.Time) time.Time {
+	d := time.Now().Add(getSMTPDialTimeout())
+	if !sendDeadline.IsZero() && sendDeadline.Before(d) {
+		return sendDeadline
+	}
+	return d
+}
+
+// withContextCause makes the error of a send that ctx ended wrap ctx's error. The connection's
+// deadline is ctx's, so a read can fail with a timeout an instant before ctx itself is done.
+func withContextCause(ctx context.Context, err error, deadline time.Time, hasDeadline bool) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%w (%w)", err, ctxErr)
+	}
+	if hasDeadline && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(deadline) {
+		return fmt.Errorf("%w (%w)", err, context.DeadlineExceeded)
+	}
+	return err
+}
+
+// smtpReplyDetail formats a rejection so the server's own explanation survives.
+// The code comes first because status_info is stored truncated at 255 characters:
+// whatever else is lost, the code has to reach the log. The text is bounded so one
+// verbose server cannot crowd out the rest of the message.
+func smtpReplyDetail(code int, response string) string {
+	response = strings.TrimSpace(response)
+	if response == "" {
+		return fmt.Sprintf("%d", code)
+	}
+	// Cut on runes, not bytes. An SMTPUTF8 server answers in its own language, and a
+	// byte slice through a multi-byte character yields invalid UTF-8 — which Postgres
+	// refuses as a bind parameter, so the message-history upsert fails and the failed
+	// recipient disappears from the logs entirely. The upsert only logs its errors.
+	const maxDetail = 180
+	if utf8.RuneCountInString(response) > maxDetail {
+		response = string([]rune(response)[:maxDetail])
+	}
+	return fmt.Sprintf("%d: %s", code, response)
 }
 
 // SMTPService implements the domain.EmailProviderService interface for SMTP
@@ -532,6 +604,12 @@ func (s *SMTPService) SendEmail(ctx context.Context, request domain.SendEmailPro
 	}
 
 	smtpSettings := request.Provider.SMTP
+
+	// An internationalized domain goes out in its ASCII form (bücher.de as
+	// xn--bcher-kva.de): the envelope, the EHLO name and the From header carry no
+	// 8-bit text without SMTPUTF8, which this client does not negotiate, and the From
+	// domain then matches the d= of the DKIM signature.
+	request.FromAddress = asciiEmailDomain(request.FromAddress)
 
 	// Create and configure the message using go-mail for MIME composition
 	msg := mail.NewMsg(mail.WithNoDefaultUserAgent())
@@ -595,7 +673,14 @@ func (s *SMTPService) SendEmail(ctx context.Context, request domain.SendEmailPro
 	}
 
 	msg.Subject(request.Subject)
-	msg.SetBodyString(mail.TypeTextHTML, request.Content)
+	// With a plain-text version the body is multipart/alternative, text first and HTML
+	// last, since clients show the last alternative they can render.
+	if request.TextContent != "" {
+		msg.SetBodyString(mail.TypeTextPlain, request.TextContent)
+		msg.AddAlternativeString(mail.TypeTextHTML, request.Content)
+	} else {
+		msg.SetBodyString(mail.TypeTextHTML, request.Content)
+	}
 
 	// Add attachments if specified
 	for i, att := range request.EmailOptions.Attachments {
@@ -639,17 +724,56 @@ func (s *SMTPService) SendEmail(ctx context.Context, request domain.SendEmailPro
 		return fmt.Errorf("failed to write message: %w", err)
 	}
 
+	// Sign last, over the exact bytes sent. go-mail encodes every part in 7 bits
+	// (quoted-printable, base64), so no relay re-encodes the body under the signature.
+	message := buf.Bytes()
+	if request.DKIM != nil {
+		if domain.EmailDomain(request.FromAddress) != request.DKIM.Domain {
+			return fmt.Errorf("%w: the key of %s cannot sign for %s", dkim.ErrSign, request.DKIM.Domain, request.FromAddress)
+		}
+		signed, err := dkim.Sign(message, dkim.SignParams{
+			Domain:   request.DKIM.Domain,
+			Selector: request.DKIM.Selector,
+			Key:      request.DKIM.Key,
+		})
+		if err != nil {
+			return err
+		}
+		message = signed
+	}
+
 	// Send using native net/smtp (avoids BODY=8BITMIME extension issues - fix for issue #172)
 	// Use sendRawEmailWithSettings for OAuth2 support
 	if err := sendRawEmailWithSettings(
+		ctx,
 		smtpSettings,
 		request.FromAddress,
 		recipients,
-		buf.Bytes(),
+		message,
 		s.oauth2Provider,
 	); err != nil {
 		return fmt.Errorf("failed to send email: %w", err)
 	}
 
 	return nil
+}
+
+// asciiEmailDomain returns address with its domain in IDNA ASCII form. An address
+// whose domain is already ASCII, or cannot be converted, is returned as is.
+func asciiEmailDomain(address string) string {
+	at := strings.LastIndex(address, "@")
+	if at < 0 {
+		return address
+	}
+	domainPart := address[at+1:]
+	for i := 0; i < len(domainPart); i++ {
+		if domainPart[i] >= 0x80 {
+			ascii, err := idna.Lookup.ToASCII(domainPart)
+			if err != nil {
+				return address
+			}
+			return address[:at+1] + ascii
+		}
+	}
+	return address
 }
