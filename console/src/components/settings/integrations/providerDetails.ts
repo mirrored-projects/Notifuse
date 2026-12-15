@@ -31,6 +31,10 @@ const CREDENTIAL_LABELS: Record<string, MessageDescriptor> = {
   'smtp.password': msg`Password`,
   'smtp.oauth2_client_secret': msg`OAuth2 client secret`,
   'smtp.oauth2_refresh_token': msg`OAuth2 refresh token`,
+  // Fork: the IMAP bounce mailbox (SMTPBouncePanel).
+  'smtp.bounce_mailbox_password': msg`Bounce mailbox password`,
+  'smtp.bounce_mailbox_oauth2_client_secret': msg`Bounce mailbox OAuth2 client secret`,
+  'smtp.bounce_mailbox_oauth2_refresh_token': msg`Bounce mailbox OAuth2 refresh token`,
   'sparkpost.api_key': msg`API key`,
   'postmark.server_token': msg`Server token`,
   'mailgun.api_key': msg`API key`,
@@ -76,6 +80,26 @@ export function providerDetails(integration: Integration, i18n: I18n): DetailRow
         label: t(msg`EHLO hostname`),
         value: smtp.ehlo_hostname,
         mono: true
+      })
+    }
+    // Fork: bounce processing (SMTPBouncePanel). Defaults as ValidateBounceMailbox applies them.
+    if (smtp.bounce_address) {
+      rows.push({ key: 'bounce_address', label: t(msg`Bounce address`), value: smtp.bounce_address, mono: true })
+    }
+    if (smtp.bounce_mailbox_host) {
+      const interval = number.format(smtp.bounce_mailbox_poll_interval_mins || 5)
+      // Named as above, so the label is the same message.
+      const oauthProvider = smtp.bounce_mailbox_oauth2_provider === 'microsoft' ? 'Microsoft 365' : 'Google'
+      const every = i18n._(msg`every ${interval} min`)
+      rows.push({
+        key: 'bounce_mailbox',
+        label: t(msg`Bounce mailbox`),
+        value: `${smtp.bounce_mailbox_host}:${smtp.bounce_mailbox_port || 993}`,
+        mono: true,
+        hint:
+          smtp.bounce_mailbox_auth_type === 'oauth2'
+            ? `${every} · ${i18n._(msg`OAuth2 (${oauthProvider})`)}`
+            : every
       })
     }
   } else if (provider.kind === 'ses' && provider.ses) {

@@ -50,6 +50,7 @@ import { SESTenantVerifyResult } from './SESTenantVerify'
 import { useSESTenantVerify } from './useSESTenantVerify'
 import type { TestEmailTarget } from './TestEmailModal'
 import { SMTPDkimPanel } from './SMTPDkimPanel'
+import { SMTPBouncePanel } from './SMTPBouncePanel'
 
 const SES_REGIONS: Array<{ value: string; label: string }> = [
   { value: 'us-east-2', label: 'US East (Ohio) - us-east-2' },
@@ -881,6 +882,7 @@ export function EmailProviderDrawer({
           {kindPanels[kind]()}
 
           {kind === 'smtp' ? <SMTPDkimPanel workspaceId={workspace.id} senders={senders} /> : null}
+          {kind === 'smtp' ? <SMTPBouncePanel integration={integration} isOwner={isOwner} /> : null}
 
           <Panel title={t`Senders`} extra={<span className="text-xs text-ink-3">{t`At least one`}</span>}>
             <SettingsRows>

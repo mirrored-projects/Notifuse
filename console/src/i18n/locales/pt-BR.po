@@ -2111,6 +2111,10 @@ msgstr "90 dias"
 msgid "900 - Black"
 msgstr "900 - Preto"
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:199
+msgid "993 for TLS, 143 unencrypted"
+msgstr "993 para TLS, 143 sem criptografia"
+
 #: src/components/segment/input.tsx:440
 msgid "A branch condition is required..."
 msgstr "Uma condição de ramificação é obrigatória..."
@@ -5289,6 +5293,11 @@ msgstr "Inferior direito"
 msgid "Bounce"
 msgstr "Retorno"
 
+#: src/components/settings/integrations/providerDetails.ts:87
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:183
+msgid "Bounce address"
+msgstr "Endereço de retorno"
+
 #: src/components/logs/InboundWebhooksTab.tsx:392
 msgid "Bounce category"
 msgstr "Categoria do retorno"
@@ -5309,6 +5318,26 @@ msgstr "Diagnóstico do retorno"
 #: src/components/segment/input.tsx:792
 #~ msgid "Bounce email"
 #~ msgstr "Email de retorno"
+
+#: src/components/settings/integrations/providerDetails.ts:96
+msgid "Bounce mailbox"
+msgstr "Caixa de correio de retornos"
+
+#: src/components/settings/integrations/providerDetails.ts:36
+msgid "Bounce mailbox OAuth2 client secret"
+msgstr "Segredo do cliente OAuth2 da caixa de correio de retornos"
+
+#: src/components/settings/integrations/providerDetails.ts:37
+msgid "Bounce mailbox OAuth2 refresh token"
+msgstr "Token de atualização OAuth2 da caixa de correio de retornos"
+
+#: src/components/settings/integrations/providerDetails.ts:35
+msgid "Bounce mailbox password"
+msgstr "Senha da caixa de correio de retornos"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:180
+msgid "Bounce processing"
+msgstr "Processamento de retornos"
 
 #: src/components/web_analytics/explore/BreakdownDrawer.tsx:65
 #: src/components/web_analytics/explore/BreakdownDrawer.tsx:70
@@ -12102,6 +12131,10 @@ msgstr "Enumerar todos os endereços de assinantes de uma lista (também requer 
 msgid "Envelope"
 msgstr "Envelope"
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:184
+msgid "Envelope sender (Return-Path) of outgoing emails, so bounces go to this address instead of the sender's"
+msgstr "Remetente do envelope (Return-Path) dos emails enviados, para que os retornos cheguem a este endereço em vez do endereço do remetente"
+
 #: src/components/setup/SetupPanel.tsx:71
 msgid "Environment variables"
 msgstr "Variáveis de ambiente"
@@ -12279,6 +12312,10 @@ msgstr "Eventos mais antigos que esse período são excluídos. Antes, um evento
 #: src/components/web_analytics/filters/FilterFormDrawer.tsx:81
 msgid "Every \"set\" operation needs a value"
 msgstr "Toda operação \"set\" precisa de um valor"
+
+#: src/components/settings/integrations/providerDetails.ts:93
+msgid "every {interval} min"
+msgstr "a cada {interval} min"
 
 #: src/components/settings/MCPSettings.tsx:395
 msgid "Every assistant needs an API key. Create one per assistant in <0>Team & API keys</0>, with only the permissions it needs."
@@ -14703,6 +14740,10 @@ msgstr "Quantas"
 msgid "How much a reasoning model thinks. Default for other models; some providers ignore it"
 msgstr "Quanto um modelo de raciocínio pensa. Padrão para outros modelos; alguns provedores ignoram"
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:222
+msgid "How often {brand} reads the mailbox"
+msgstr "Com que frequência {brand} lê a caixa de correio"
+
 #: src/components/blog/CategoryDrawer.tsx:288
 msgid "How the category page appears in search results"
 msgstr "Como a página da categoria aparece nos resultados de busca"
@@ -15113,6 +15154,44 @@ msgstr "Largura da imagem"
 #: src/components/file_manager/DeleteFolderModal.tsx:69
 msgid "Images used in emails or blog posts will stop displaying."
 msgstr "As imagens usadas em e-mails ou posts do blog deixarão de ser exibidas."
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:229
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:232
+msgid "IMAP authentication"
+msgstr "Autenticação IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:137
+msgid "IMAP client ID"
+msgstr "Client ID IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:147
+msgid "IMAP client secret"
+msgstr "Client secret IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:206
+msgid "IMAP encryption"
+msgstr "Criptografia IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:191
+msgid "IMAP host"
+msgstr "Host IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:108
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:114
+msgid "IMAP OAuth2 provider"
+msgstr "Provedor OAuth2 do IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:198
+msgid "IMAP port"
+msgstr "Porta IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:157
+msgid "IMAP refresh token"
+msgstr "Token de atualização IMAP"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:130
+msgid "IMAP tenant ID"
+msgstr "ID do tenant IMAP"
 
 #: src/components/settings/SMTPBridgeSettings.tsx:12
 msgid "Implicit TLS"
@@ -17263,6 +17342,19 @@ msgstr "Código mágico enviado para seu email"
 #: src/components/settings/integrations/EmailProviderDrawer.tsx:638
 msgid "Mailbox address"
 msgstr "Endereço da caixa de correio"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:124
+msgid "Mailbox email address"
+msgstr "Endereço de email da caixa de correio"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:172
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:174
+msgid "Mailbox password"
+msgstr "Senha da caixa de correio"
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:168
+msgid "Mailbox username"
+msgstr "Usuário da caixa de correio"
 
 #: src/components/logs/labels.ts:52
 msgid "Mailgun"
@@ -21595,6 +21687,10 @@ msgstr "Selecione ou informe um modelo"
 #: src/components/settings/PermissionDetailsPanel.tsx:124
 #~ msgid "Point at an area, or select it, to see the API calls its Read and Write switches allow."
 #~ msgstr "Aponte para uma área ou selecione-a para ver as chamadas de API permitidas pelas chaves Leitura e Escrita."
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:221
+msgid "Poll interval"
+msgstr "Intervalo de verificação"
 
 #: src/components/email_builder/blocks/MjFontBlock.tsx:57
 msgid "Popular Google Font"
@@ -28116,6 +28212,10 @@ msgstr "O blog servido no seu domínio personalizado: identidade, páginas, feed
 msgid "The blog's pages stop being served. Its posts and settings are kept, and come back when you turn it on again."
 msgstr "As páginas do blog deixam de ser servidas. Posts e configurações são mantidos e voltam quando você o ativar de novo."
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:125
+msgid "The bounce mailbox's address, which signs in with OAuth2"
+msgstr "O endereço da caixa de correio de retornos, que entra com OAuth2"
+
 #: src/components/setup/BridgePanel.tsx:47
 msgid "The bridge listens on the port set by SMTP_BRIDGE_PORT, 587 by default: the port Docker publishes."
 msgstr "A ponte escuta na porta definida por SMTP_BRIDGE_PORT, 587 por padrão: a porta que o Docker publica."
@@ -28410,6 +28510,10 @@ msgstr "A pasta {name} contém mais de 10.000 arquivos. Exclua primeiro as subpa
 msgid "The folder held nothing to delete."
 msgstr "A pasta não continha nada para excluir."
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:243
+msgid "The folder the bounces arrive in. Defaults to INBOX"
+msgstr "A pasta onde chegam os retornos. O padrão é INBOX"
+
 #: src/components/templates/ImportErrorsModal.tsx:33
 #~ msgid "The following validation errors were found in your import:"
 #~ msgstr "Os seguintes erros de validação foram encontrados na sua importação:"
@@ -28554,6 +28658,10 @@ msgstr "O mapa ao vivo fica no computador."
 #: src/services/api/permissions.ts:994
 msgid "The log names every member's email and IP address and records refused actions. Grant read to the people who need to answer \"who did this\", not to everyone."
 msgstr "O log nomeia o email e o IP de cada membro e registra ações recusadas. Conceda leitura às pessoas que precisam responder \\\"quem fez isso\\\", não a todos."
+
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:192
+msgid "The mailbox {brand} reads bounces and spam complaints from. Leave empty to read none"
+msgstr "A caixa de correio da qual {brand} lê retornos e reclamações de spam. Deixe vazio para não ler nenhuma"
 
 #: src/components/settings/BlogSettings.tsx:341
 #~ msgid "The main title for your blog"
@@ -33338,3 +33446,4 @@ msgstr "Aumentar zoom"
 #: src/components/automations/AutomationFlowEditor.tsx:132
 msgid "Zoom out"
 msgstr "Diminuir zoom"
+

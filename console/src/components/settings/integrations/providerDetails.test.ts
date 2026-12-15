@@ -204,6 +204,55 @@ describe('providerDetails', () => {
     expect(rows['hint:postmark.server_token']).toBeUndefined()
   })
 
+  // Fork: bounce processing of an SMTP integration (SMTPBouncePanel).
+  it('describes the bounce address and the bounce mailbox of an SMTP server', () => {
+    const smtp = { host: 'smtp.acme.io', port: 587, username: 'mailer', use_tls: true }
+    const none = byKey(providerDetails(integrationWith({ kind: 'smtp', smtp }), i18n))
+    expect(none.bounce_address).toBeUndefined()
+    expect(none.bounce_mailbox).toBeUndefined()
+
+    const basic = byKey(
+      providerDetails(
+        integrationWith(
+          {
+            kind: 'smtp',
+            smtp: { ...smtp, bounce_address: 'bounce@acme.io', bounce_mailbox_host: 'imap.acme.io' }
+          },
+          { 'smtp.bounce_mailbox_password': 'pW9x' }
+        ),
+        i18n
+      )
+    )
+    expect(basic.bounce_address).toMatchObject({ label: 'Bounce address', value: 'bounce@acme.io', mono: true })
+    // The server's defaults: port 993, every 5 minutes.
+    expect(basic.bounce_mailbox).toMatchObject({ label: 'Bounce mailbox', value: 'imap.acme.io:993', hint: 'every 5 min' })
+    expect(basic['hint:smtp.bounce_mailbox_password']).toMatchObject({
+      label: 'Bounce mailbox password',
+      value: '••••pW9x'
+    })
+
+    const oauth2 = byKey(
+      providerDetails(
+        integrationWith({
+          kind: 'smtp',
+          smtp: {
+            ...smtp,
+            bounce_mailbox_host: 'outlook.office365.com',
+            bounce_mailbox_port: 1993,
+            bounce_mailbox_poll_interval_mins: 15,
+            bounce_mailbox_auth_type: 'oauth2',
+            bounce_mailbox_oauth2_provider: 'microsoft'
+          }
+        }),
+        i18n
+      )
+    )
+    expect(oauth2.bounce_mailbox).toMatchObject({
+      value: 'outlook.office365.com:1993',
+      hint: 'every 15 min · OAuth2 (Microsoft 365)'
+    })
+  })
+
   it('formats the numbers in the console language', () => {
     i18n.loadAndActivate({ locale: 'fr', messages: {} })
     try {
