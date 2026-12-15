@@ -29,6 +29,11 @@ const (
 	secretSupabaseCreatedKey = "SENTINEL-supabase-created-signature-key"
 	secretFileManagerKey     = "SENTINEL-file-manager-secret-key"
 	secretTurnstileKey       = "SENTINEL-turnstile-secret-key"
+
+	// The fork's IMAP bounce mailbox of an SMTP integration.
+	secretBouncePassword     = "SENTINEL-bounce-mailbox-password"
+	secretBounceOAuthSecret  = "SENTINEL-bounce-mailbox-oauth-client-secret"
+	secretBounceOAuthRefresh = "SENTINEL-bounce-mailbox-oauth-refresh-token"
 )
 
 // workspaceWithEverySecret builds a workspace carrying every plaintext credential
@@ -58,6 +63,12 @@ func workspaceWithEverySecret() *Workspace {
 						Password:           secretSMTPPassword,
 						OAuth2ClientSecret: secretSMTPOAuthSecret,
 						OAuth2RefreshToken: secretSMTPOAuthRefresh,
+
+						BounceMailboxHost:               "imap.example.com",
+						BounceMailboxUsername:           "bounce@acme.com",
+						BounceMailboxPassword:           secretBouncePassword,
+						BounceMailboxOAuth2ClientSecret: secretBounceOAuthSecret,
+						BounceMailboxOAuth2RefreshToken: secretBounceOAuthRefresh,
 					},
 					SES:       &AmazonSESSettings{AccessKey: "AKIA-not-a-secret", SecretKey: secretSESSecretKey},
 					SparkPost: &SparkPostSettings{APIKey: secretSparkPostAPIKey},
@@ -94,6 +105,7 @@ func allSecretSentinels() []string {
 		secretSendGridAPIKey, secretAnthropicAPIKey, secretOpenAIAPIKey,
 		secretGeminiAPIKey, secretFirecrawlAPIKey, secretSupabaseAuthKey,
 		secretSupabaseCreatedKey, secretFileManagerKey, secretTurnstileKey,
+		secretBouncePassword, secretBounceOAuthSecret, secretBounceOAuthRefresh,
 	}
 }
 
@@ -139,6 +151,8 @@ func TestWorkspaceRedact_KeepsNonSecretContext(t *testing.T) {
 	assert.Contains(t, s, "postmaster@acme.com", "username identifies the account, and the password is what protects it")
 	assert.Contains(t, s, "AKIA-not-a-secret", "an access key id is useless without its secret")
 	assert.Contains(t, s, "int-smtp", "integration identity must survive")
+	assert.Contains(t, s, "imap.example.com", "the bounce mailbox host is not a secret")
+	assert.Contains(t, s, "bounce@acme.com", "the bounce mailbox username says which mailbox is read")
 }
 
 // TestWorkspaceRedact_IsSafeOnEmptyAndNil guards the boundary call sites, which
@@ -215,6 +229,9 @@ func TestWorkspaceRedact_ExposesLastFourCharactersAsHint(t *testing.T) {
 		{emailInt, "smtp.password", secretSMTPPassword},
 		{emailInt, "smtp.oauth2_client_secret", secretSMTPOAuthSecret},
 		{emailInt, "smtp.oauth2_refresh_token", secretSMTPOAuthRefresh},
+		{emailInt, "smtp.bounce_mailbox_password", secretBouncePassword},
+		{emailInt, "smtp.bounce_mailbox_oauth2_client_secret", secretBounceOAuthSecret},
+		{emailInt, "smtp.bounce_mailbox_oauth2_refresh_token", secretBounceOAuthRefresh},
 		{emailInt, "ses.secret_key", secretSESSecretKey},
 		{emailInt, "sparkpost.api_key", secretSparkPostAPIKey},
 		{emailInt, "postmark.server_token", secretPostmarkToken},

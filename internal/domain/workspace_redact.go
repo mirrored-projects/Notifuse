@@ -118,6 +118,9 @@ func (i *Integration) Redact() {
 			record("smtp.password", e.SMTP.Password)
 			record("smtp.oauth2_client_secret", e.SMTP.OAuth2ClientSecret)
 			record("smtp.oauth2_refresh_token", e.SMTP.OAuth2RefreshToken)
+			record("smtp.bounce_mailbox_password", e.SMTP.BounceMailboxPassword)
+			record("smtp.bounce_mailbox_oauth2_client_secret", e.SMTP.BounceMailboxOAuth2ClientSecret)
+			record("smtp.bounce_mailbox_oauth2_refresh_token", e.SMTP.BounceMailboxOAuth2RefreshToken)
 		}
 		if e.SparkPost != nil {
 			record("sparkpost.api_key", e.SparkPost.APIKey)
@@ -212,6 +215,11 @@ func (e *EmailProvider) Redact() {
 		e.SMTP.Password = ""
 		e.SMTP.OAuth2ClientSecret = ""
 		e.SMTP.OAuth2RefreshToken = ""
+		// The bounce mailbox (IMAP) credentials. Its username stays, as the SMTP
+		// username does: it says which mailbox is read.
+		e.SMTP.BounceMailboxPassword = ""
+		e.SMTP.BounceMailboxOAuth2ClientSecret = ""
+		e.SMTP.BounceMailboxOAuth2RefreshToken = ""
 	}
 	if e.SparkPost != nil {
 		e.SparkPost.APIKey = ""

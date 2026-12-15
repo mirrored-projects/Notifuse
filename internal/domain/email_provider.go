@@ -250,6 +250,20 @@ func (e *EmailProvider) EncryptSecretKeys(passphrase string) error {
 			}
 			e.SMTP.BounceMailboxPassword = ""
 		}
+		// The bounce mailbox OAuth2 secrets were encrypted by ValidateBounceMailbox
+		// but their plaintext was never cleared, so it reached the stored JSON.
+		if e.SMTP.BounceMailboxOAuth2ClientSecret != "" {
+			if err := e.SMTP.EncryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
+				return err
+			}
+			e.SMTP.BounceMailboxOAuth2ClientSecret = ""
+		}
+		if e.SMTP.BounceMailboxOAuth2RefreshToken != "" {
+			if err := e.SMTP.EncryptBounceMailboxOAuth2RefreshToken(passphrase); err != nil {
+				return err
+			}
+			e.SMTP.BounceMailboxOAuth2RefreshToken = ""
+		}
 	}
 
 	if e.Kind == EmailProviderKindSparkPost && e.SparkPost != nil && e.SparkPost.APIKey != "" {
@@ -335,6 +349,16 @@ func (e *EmailProvider) DecryptSecretKeys(passphrase string) error {
 		}
 		if e.SMTP.EncryptedBounceMailboxPassword != "" {
 			if err := e.SMTP.DecryptBounceMailboxPassword(passphrase); err != nil {
+				return err
+			}
+		}
+		if e.SMTP.EncryptedBounceMailboxOAuth2ClientSecret != "" {
+			if err := e.SMTP.DecryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
+				return err
+			}
+		}
+		if e.SMTP.EncryptedBounceMailboxOAuth2RefreshToken != "" {
+			if err := e.SMTP.DecryptBounceMailboxOAuth2RefreshToken(passphrase); err != nil {
 				return err
 			}
 		}

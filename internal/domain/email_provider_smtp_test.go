@@ -982,3 +982,167 @@ func TestSMTPSettings_Validate_WithBounceMailbox(t *testing.T) {
 		assert.Equal(t, "bounce@example.com", s.BounceAddress)
 	})
 }
+
+// Workspaces are served redacted, so the console edits a bounce mailbox with blank
+// secrets and the ciphertext it was given. The stored secret must survive the save.
+func TestSMTPSettings_ValidateBounceMailbox_KeepsStoredSecrets(t *testing.T) {
+	passphrase := "test-passphrase"
+
+	t.Run("basic auth: blank password with stored ciphertext", func(t *testing.T) {
+		stored := &domain.SMTPSettings{BounceMailboxPassword: "imap-secret"}
+		require.NoError(t, stored.EncryptBounceMailboxPassword(passphrase))
+
+		s := &domain.SMTPSettings{
+			BounceMailboxHost:              "imap.example.com",
+			BounceMailboxUsername:          "bounce@example.com",
+			EncryptedBounceMailboxPassword: stored.EncryptedBounceMailboxPassword,
+		}
+		require.NoError(t, s.ValidateBounceMailbox(passphrase))
+		assert.Equal(t, stored.EncryptedBounceMailboxPassword, s.EncryptedBounceMailboxPassword,
+			"a blank password must not overwrite the stored ciphertext")
+		require.NoError(t, s.DecryptBounceMailboxPassword(passphrase))
+		assert.Equal(t, "imap-secret", s.BounceMailboxPassword)
+	})
+
+	t.Run("basic auth: a new password replaces the stored one", func(t *testing.T) {
+		s := &domain.SMTPSettings{
+			BounceMailboxHost:              "imap.example.com",
+			BounceMailboxUsername:          "bounce@example.com",
+			BounceMailboxPassword:          "rotated",
+			EncryptedBounceMailboxPassword: "old-ciphertext",
+		}
+		require.NoError(t, s.ValidateBounceMailbox(passphrase))
+		assert.NotEqual(t, "old-ciphertext", s.EncryptedBounceMailboxPassword)
+		require.NoError(t, s.DecryptBounceMailboxPassword(passphrase))
+		assert.Equal(t, "rotated", s.BounceMailboxPassword)
+	})
+
+	t.Run("OAuth2 Google: blank secrets with stored ciphertext", func(t *testing.T) {
+		stored := &domain.SMTPSettings{
+			BounceMailboxOAuth2ClientSecret: "client-secret",
+			BounceMailboxOAuth2RefreshToken: "refresh-token",
+		}
+		require.NoError(t, stored.EncryptBounceMailboxOAuth2ClientSecret(passphrase))
+		require.NoError(t, stored.EncryptBounceMailboxOAuth2RefreshToken(passphrase))
+
+		s := &domain.SMTPSettings{
+			BounceMailboxHost:                        "imap.gmail.com",
+			BounceMailboxAuthType:                    "oauth2",
+			BounceMailboxUsername:                    "bounce@company.com",
+			BounceMailboxOAuth2Provider:              "google",
+			BounceMailboxOAuth2ClientID:              "client-123",
+			EncryptedBounceMailboxOAuth2ClientSecret: stored.EncryptedBounceMailboxOAuth2ClientSecret,
+			EncryptedBounceMailboxOAuth2RefreshToken: stored.EncryptedBounceMailboxOAuth2RefreshToken,
+		}
+		require.NoError(t, s.ValidateBounceMailbox(passphrase))
+		assert.Equal(t, stored.EncryptedBounceMailboxOAuth2ClientSecret, s.EncryptedBounceMailboxOAuth2ClientSecret)
+		assert.Equal(t, stored.EncryptedBounceMailboxOAuth2RefreshToken, s.EncryptedBounceMailboxOAuth2RefreshToken)
+	})
+
+	t.Run("OAuth2 Microsoft: neither secret nor ciphertext is refused", func(t *testing.T) {
+		s := &domain.SMTPSettings{
+			BounceMailboxHost:           "outlook.office365.com",
+			BounceMailboxAuthType:       "oauth2",
+			BounceMailboxUsername:       "bounce@company.com",
+			BounceMailboxOAuth2Provider: "microsoft",
+			BounceMailboxOAuth2TenantID: "tenant-123",
+			BounceMailboxOAuth2ClientID: "client-123",
+		}
+		err := s.ValidateBounceMailbox(passphrase)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "oauth2_client_secret is required")
+	})
+}
+
+// The bounce mailbox OAuth2 secrets are stored encrypted only, and come back in
+// clear on load, as every other SMTP credential does.
+func TestEmailProvider_EncryptDecryptBounceMailboxOAuth2Secrets(t *testing.T) {
+	passphrase := "test-passphrase"
+	e := &domain.EmailProvider{
+		Kind: domain.EmailProviderKindSMTP,
+		SMTP: &domain.SMTPSettings{
+			Host:                            "smtp.example.com",
+			Port:                            587,
+			BounceMailboxHost:               "imap.gmail.com",
+			BounceMailboxOAuth2ClientSecret: "client-secret",
+			BounceMailboxOAuth2RefreshToken: "refresh-token",
+		},
+	}
+
+	require.NoError(t, e.EncryptSecretKeys(passphrase))
+	assert.Empty(t, e.SMTP.BounceMailboxOAuth2ClientSecret, "plaintext must not be stored")
+	assert.Empty(t, e.SMTP.BounceMailboxOAuth2RefreshToken, "plaintext must not be stored")
+	assert.NotEmpty(t, e.SMTP.EncryptedBounceMailboxOAuth2ClientSecret)
+	assert.NotEmpty(t, e.SMTP.EncryptedBounceMailboxOAuth2RefreshToken)
+
+	require.NoError(t, e.DecryptSecretKeys(passphrase))
+	assert.Equal(t, "client-secret", e.SMTP.BounceMailboxOAuth2ClientSecret)
+	assert.Equal(t, "refresh-token", e.SMTP.BounceMailboxOAuth2RefreshToken)
+}
+
+// The round trip the console's bounce settings rely on (SMTPBouncePanel.tsx): saved, loaded,
+// served redacted, then edited with the password left blank and its ciphertext sent back. The
+// mailbox must still sign in with the first password, which no response may carry.
+func TestSMTPBounceMailbox_RoundTripThroughRedactedEdit(t *testing.T) {
+	passphrase := "test-passphrase"
+	const password = "imap-password-1234"
+
+	persist := func(t *testing.T, integration domain.Integration) domain.Integration {
+		t.Helper()
+		require.NoError(t, integration.Validate(passphrase))
+		require.NoError(t, integration.BeforeSave(passphrase))
+		stored, err := json.Marshal(integration)
+		require.NoError(t, err)
+		assert.NotContains(t, string(stored), password, "the plaintext must not be stored")
+		var loaded domain.Integration
+		require.NoError(t, json.Unmarshal(stored, &loaded))
+		require.NoError(t, loaded.AfterLoad(passphrase))
+		return loaded
+	}
+	fromRequest := func(t *testing.T, body string) domain.Integration {
+		t.Helper()
+		var req domain.UpdateIntegrationRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		require.NoError(t, req.Validate(passphrase))
+		return domain.Integration{ID: "int_smtp", Name: req.Name, Type: domain.IntegrationTypeEmail, EmailProvider: req.Provider}
+	}
+	const sender = `"senders":[{"id":"s1","email":"news@acme.com","name":"Acme","is_default":true}],"rate_limit_per_minute":25`
+
+	// Created with the password typed in.
+	created := fromRequest(t, `{"workspace_id":"ws1","integration_id":"int_smtp","name":"Relay","provider":{"kind":"smtp",`+sender+
+		`,"smtp":{"host":"smtp.acme.com","port":587,"use_tls":true,"auth_type":"basic",`+
+		`"bounce_mailbox_host":"imap.acme.com","bounce_mailbox_tls":true,"bounce_mailbox_auth_type":"basic",`+
+		`"bounce_mailbox_username":"bounce@acme.com","bounce_mailbox_password":"`+password+`"}}}`)
+	loaded := persist(t, created)
+	require.Equal(t, password, loaded.EmailProvider.SMTP.BounceMailboxPassword)
+
+	// Served to the console: no plaintext, the ciphertext and a hint.
+	served := loaded
+	smtpCopy := *loaded.EmailProvider.SMTP
+	served.EmailProvider.SMTP = &smtpCopy
+	served.Redact()
+	response, err := json.Marshal(served)
+	require.NoError(t, err)
+	assert.NotContains(t, string(response), password)
+	assert.Equal(t, "1234", served.CredentialHints["smtp.bounce_mailbox_password"])
+	ciphertext := served.EmailProvider.SMTP.EncryptedBounceMailboxPassword
+	require.NotEmpty(t, ciphertext)
+
+	// Edited from the console: the password blank, its ciphertext sent back.
+	edited := fromRequest(t, `{"workspace_id":"ws1","integration_id":"int_smtp","name":"Relay","provider":{"kind":"smtp",`+sender+
+		`,"smtp":{"host":"smtp.acme.com","port":587,"use_tls":true,"auth_type":"basic",`+
+		`"bounce_mailbox_host":"imap.acme.com","bounce_mailbox_tls":true,"bounce_mailbox_auth_type":"basic",`+
+		`"bounce_mailbox_username":"bounce@acme.com","bounce_mailbox_folder":"Bounces",`+
+		`"encrypted_bounce_mailbox_password":"`+ciphertext+`"}}}`)
+	reloaded := persist(t, edited)
+	assert.Equal(t, password, reloaded.EmailProvider.SMTP.BounceMailboxPassword, "the edit must keep the stored password")
+	assert.Equal(t, "Bounces", reloaded.EmailProvider.SMTP.BounceMailboxFolder)
+
+	// An edit that sends neither is refused rather than saved without a password.
+	var req domain.UpdateIntegrationRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"workspace_id":"ws1","integration_id":"int_smtp","name":"Relay","provider":{"kind":"smtp",`+sender+
+		`,"smtp":{"host":"smtp.acme.com","port":587,"auth_type":"basic","bounce_mailbox_host":"imap.acme.com","bounce_mailbox_username":"bounce@acme.com"}}}`), &req))
+	err = req.Validate(passphrase)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bounce mailbox password is required")
+}

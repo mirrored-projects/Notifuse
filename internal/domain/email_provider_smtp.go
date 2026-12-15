@@ -258,7 +258,11 @@ func (s *SMTPSettings) ValidateBounceMailbox(passphrase string) error {
 		return fmt.Errorf("bounce mailbox username is required")
 	}
 
-	if s.BounceMailboxPassword == "" {
+	// The password may already be stored: workspaces do not serve decrypted
+	// credentials (Workspace.Redact), so a client editing an integration sends a
+	// blank plaintext with the ciphertext it was given. Same rule as the SMTP
+	// OAuth2 secrets in validateOAuth2.
+	if s.BounceMailboxPassword == "" && s.EncryptedBounceMailboxPassword == "" {
 		return fmt.Errorf("bounce mailbox password is required")
 	}
 
@@ -266,8 +270,12 @@ func (s *SMTPSettings) ValidateBounceMailbox(passphrase string) error {
 		return err
 	}
 
-	if err := s.EncryptBounceMailboxPassword(passphrase); err != nil {
-		return err
+	// Only when one was supplied: encrypting the blank would replace the stored
+	// ciphertext with E("") and lock the poller out of the mailbox.
+	if s.BounceMailboxPassword != "" {
+		if err := s.EncryptBounceMailboxPassword(passphrase); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -287,7 +295,8 @@ func (s *SMTPSettings) validateBounceMailboxOAuth2(passphrase string) error {
 		return fmt.Errorf("bounce mailbox oauth2_client_id is required for OAuth2 authentication")
 	}
 
-	if s.BounceMailboxOAuth2ClientSecret == "" {
+	// Stored secrets come back blank with their ciphertext, as in ValidateBounceMailbox.
+	if s.BounceMailboxOAuth2ClientSecret == "" && s.EncryptedBounceMailboxOAuth2ClientSecret == "" {
 		return fmt.Errorf("bounce mailbox oauth2_client_secret is required for OAuth2 authentication")
 	}
 
@@ -305,7 +314,7 @@ func (s *SMTPSettings) validateBounceMailboxOAuth2(passphrase string) error {
 
 	// Google-specific validation
 	if s.BounceMailboxOAuth2Provider == "google" {
-		if s.BounceMailboxOAuth2RefreshToken == "" {
+		if s.BounceMailboxOAuth2RefreshToken == "" && s.EncryptedBounceMailboxOAuth2RefreshToken == "" {
 			return fmt.Errorf("bounce mailbox oauth2_refresh_token is required for Google OAuth2")
 		}
 	}
@@ -315,9 +324,11 @@ func (s *SMTPSettings) validateBounceMailboxOAuth2(passphrase string) error {
 		return err
 	}
 
-	// Encrypt OAuth2 client secret
-	if err := s.EncryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
-		return err
+	// Encrypt OAuth2 client secret, only when one was supplied
+	if s.BounceMailboxOAuth2ClientSecret != "" {
+		if err := s.EncryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
+			return err
+		}
 	}
 
 	// Encrypt OAuth2 refresh token if present (Google)
