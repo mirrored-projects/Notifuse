@@ -130,6 +130,8 @@ func (s *EmailService) TestEmailProvider(ctx context.Context, workspaceID string
 		return err
 	}
 
+	clearClientBounceMailboxCiphertexts(&provider) // fork: bounce_mailbox_secrets.go
+
 	// Fill in credentials the client could not send. Workspaces do not serve
 	// decrypted credentials, so a client testing a SAVED integration posts blanks
 	// — and a test that authenticates with an empty key fails against

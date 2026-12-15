@@ -77,6 +77,11 @@ type SMTPSettings struct {
 	EncryptedBounceMailboxOAuth2RefreshToken string `json:"encrypted_bounce_mailbox_oauth2_refresh_token,omitempty"` // Encrypted refresh token (Google)
 	BounceMailboxOAuth2ClientSecret          string `json:"bounce_mailbox_oauth2_client_secret,omitempty"`          // runtime only
 	BounceMailboxOAuth2RefreshToken          string `json:"bounce_mailbox_oauth2_refresh_token,omitempty"`          // runtime only
+
+	// bounceSecretsFromStore is set only while EmailProvider.ValidateForUpdate runs: a blank
+	// bounce mailbox secret is then left for UpdateIntegration to fill from the stored
+	// integration (email_provider_bounce_secrets.go).
+	bounceSecretsFromStore bool
 }
 
 func (s *SMTPSettings) DecryptUsername(passphrase string) error {
@@ -258,11 +263,12 @@ func (s *SMTPSettings) ValidateBounceMailbox(passphrase string) error {
 		return fmt.Errorf("bounce mailbox username is required")
 	}
 
-	// The password may already be stored: workspaces do not serve decrypted
-	// credentials (Workspace.Redact), so a client editing an integration sends a
-	// blank plaintext with the ciphertext it was given. Same rule as the SMTP
-	// OAuth2 secrets in validateOAuth2.
-	if s.BounceMailboxPassword == "" && s.EncryptedBounceMailboxPassword == "" {
+	// A blank password passes with its ciphertext. That ciphertext is never the
+	// client's: request validation drops it, and the service layer puts back the
+	// stored one, for the same mailbox host and account only, before it validates
+	// again and saves (email_provider_bounce_secrets.go). By the time one is seen
+	// here it is this mailbox's own, stored secret.
+	if s.bounceSecretMissing(s.BounceMailboxPassword, s.EncryptedBounceMailboxPassword) {
 		return fmt.Errorf("bounce mailbox password is required")
 	}
 
@@ -295,8 +301,8 @@ func (s *SMTPSettings) validateBounceMailboxOAuth2(passphrase string) error {
 		return fmt.Errorf("bounce mailbox oauth2_client_id is required for OAuth2 authentication")
 	}
 
-	// Stored secrets come back blank with their ciphertext, as in ValidateBounceMailbox.
-	if s.BounceMailboxOAuth2ClientSecret == "" && s.EncryptedBounceMailboxOAuth2ClientSecret == "" {
+	// A blank secret passes with its stored ciphertext only, as in ValidateBounceMailbox.
+	if s.bounceSecretMissing(s.BounceMailboxOAuth2ClientSecret, s.EncryptedBounceMailboxOAuth2ClientSecret) {
 		return fmt.Errorf("bounce mailbox oauth2_client_secret is required for OAuth2 authentication")
 	}
 
@@ -314,7 +320,7 @@ func (s *SMTPSettings) validateBounceMailboxOAuth2(passphrase string) error {
 
 	// Google-specific validation
 	if s.BounceMailboxOAuth2Provider == "google" {
-		if s.BounceMailboxOAuth2RefreshToken == "" && s.EncryptedBounceMailboxOAuth2RefreshToken == "" {
+		if s.bounceSecretMissing(s.BounceMailboxOAuth2RefreshToken, s.EncryptedBounceMailboxOAuth2RefreshToken) {
 			return fmt.Errorf("bounce mailbox oauth2_refresh_token is required for Google OAuth2")
 		}
 	}

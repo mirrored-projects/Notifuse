@@ -2527,6 +2527,7 @@ func (s *WorkspaceService) CreateIntegration(ctx context.Context, req domain.Cre
 	switch req.Type {
 	case domain.IntegrationTypeEmail:
 		integration.EmailProvider = req.Provider
+		clearClientBounceMailboxCiphertexts(&integration.EmailProvider) // fork: bounce_mailbox_secrets.go
 	case domain.IntegrationTypeSupabase:
 		integration.SupabaseSettings = req.SupabaseSettings
 	case domain.IntegrationTypeLLM:
@@ -2952,6 +2953,9 @@ func (s *WorkspaceService) UpdateIntegration(ctx context.Context, req domain.Upd
 		}
 		updatedIntegration.EmailProvider = req.Provider
 		preserveEmailProviderSecrets(&updatedIntegration, existingIntegration)
+		if err := resolveBounceMailboxSecrets(&updatedIntegration, existingIntegration); err != nil { // fork: bounce_mailbox_secrets.go
+			return err
+		}
 		// Derived state belongs to the server, not the client. Without this, any caller whose
 		// payload omits these fields — which is every API client that isn't our console —
 		// silently wipes them: the SES tenant and configuration set stop being sent, and

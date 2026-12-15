@@ -340,7 +340,8 @@ export function EmailProviderDrawer({
       onClose()
     } catch (error) {
       console.error('Error saving integration', error)
-      message.error(t`Failed to save integration`)
+      // Fork: the server's reason, such as a bounce mailbox secret to enter again (SMTPBouncePanel).
+      message.error(error instanceof Error && error.message ? error.message : t`Failed to save integration`)
     } finally {
       setSaving(false)
     }

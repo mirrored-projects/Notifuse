@@ -212,7 +212,7 @@ describe('SMTP bounce processing', () => {
   )
 
   it(
-    'keeps a stored mailbox on an edit: its password left blank, its ciphertext sent back, TLS still off',
+    'keeps a stored mailbox on an edit: its password left blank, no ciphertext sent back, TLS still off',
     async () => {
       renderPage([smtpIntegration(storedMailbox, { 'smtp.bounce_mailbox_password': 'pW9x' })])
       await openEdit()
@@ -221,6 +221,7 @@ describe('SMTP bounce processing', () => {
       expect(screen.getByLabelText('IMAP host')).toHaveValue('imap.acme.com')
       expect(screen.getByLabelText('Bounce address')).toHaveValue('bounce@acme.com')
       expect(screen.getByRole('switch', { name: 'IMAP encryption' })).not.toBeChecked()
+      expect(screen.getByText('Blank keeps the current one.')).toBeInTheDocument()
       save()
 
       await waitFor(() => expect(posted('/api/workspaces.updateIntegration')).toHaveLength(1))
@@ -232,10 +233,11 @@ describe('SMTP bounce processing', () => {
         bounce_mailbox_username: 'bounce@acme.com',
         bounce_mailbox_folder: 'Bounces',
         bounce_mailbox_poll_interval_mins: 10,
-        bounce_mailbox_auth_type: 'basic',
-        encrypted_bounce_mailbox_password: 'enc-pw'
+        bounce_mailbox_auth_type: 'basic'
       })
+      // The server keeps the stored password itself: a ciphertext from a client is never used.
       expect(smtp.bounce_mailbox_password).toBeUndefined()
+      expect(smtp.encrypted_bounce_mailbox_password).toBeUndefined()
       expect(smtp.bounce_mailbox_tls).toBeUndefined()
     },
     SLOW
@@ -255,6 +257,82 @@ describe('SMTP bounce processing', () => {
       expect(smtp.bounce_mailbox_host).toBe('')
       expect(smtp.bounce_mailbox_username).toBeUndefined()
       expect(smtp.encrypted_bounce_mailbox_password).toBeUndefined()
+    },
+    SLOW
+  )
+
+  it(
+    'asks for the password again when the mailbox host or account changes',
+    async () => {
+      renderPage([smtpIntegration(storedMailbox, { 'smtp.bounce_mailbox_password': 'pW9x' })])
+      await openEdit()
+      await screen.findByLabelText('Mailbox password')
+
+      type('Mailbox username', 'other@acme.com')
+      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      expect(screen.getByLabelText('Mailbox password')).toHaveAttribute('placeholder', 'Mailbox password')
+      type('Mailbox username', 'bounce@acme.com')
+      expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
+
+      type('IMAP host', 'imap.elsewhere.com')
+      // The field follows the form's watched values, which settle after the change event.
+      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      save()
+      expect(await screen.findByText('Please enter mailbox password', {}, LATE)).toBeInTheDocument()
+      expect(posted('/api/workspaces.updateIntegration')).toHaveLength(0)
+
+      type('Mailbox password', 'imap-pass-2')
+      save()
+      await waitFor(() => expect(posted('/api/workspaces.updateIntegration')).toHaveLength(1))
+      const smtp = posted('/api/workspaces.updateIntegration')[0].provider.smtp
+      expect(smtp).toMatchObject({ bounce_mailbox_host: 'imap.elsewhere.com', bounce_mailbox_password: 'imap-pass-2' })
+      expect(smtp.encrypted_bounce_mailbox_password).toBeUndefined()
+    },
+    SLOW
+  )
+
+  it(
+    'asks for the OAuth2 client secret again when the app it belongs to changes',
+    async () => {
+      renderPage([
+        smtpIntegration({
+          bounce_mailbox_host: 'outlook.office365.com',
+          bounce_mailbox_auth_type: 'oauth2',
+          bounce_mailbox_username: 'bounce@acme.com',
+          bounce_mailbox_oauth2_provider: 'microsoft',
+          bounce_mailbox_oauth2_tenant_id: 'tenant-1',
+          bounce_mailbox_oauth2_client_id: 'client-1',
+          encrypted_bounce_mailbox_oauth2_client_secret: 'enc-secret'
+        })
+      ])
+      await openEdit()
+      expect(await screen.findByText('Blank keeps the current one.')).toBeInTheDocument()
+
+      type('IMAP client ID', 'client-2')
+      expect(await screen.findByText('Enter it again: the mailbox host or account changed.')).toBeInTheDocument()
+      save()
+      expect(await screen.findByText('Please enter IMAP client secret', {}, LATE)).toBeInTheDocument()
+      expect(posted('/api/workspaces.updateIntegration')).toHaveLength(0)
+    },
+    SLOW
+  )
+
+  it(
+    "shows the server's reason when it refuses the save",
+    async () => {
+      vi.mocked(api.post).mockImplementation((async (path: string) => {
+        if (path === '/api/workspaces.updateIntegration') {
+          throw new Error('enter the bounce mailbox password again: the mailbox host or account changed')
+        }
+        return {}
+      }) as typeof api.post)
+      renderPage([smtpIntegration(storedMailbox)])
+      await openEdit()
+      await screen.findByLabelText('Mailbox password')
+      save()
+      expect(
+        await screen.findByText('enter the bounce mailbox password again: the mailbox host or account changed', {}, LATE)
+      ).toBeInTheDocument()
     },
     SLOW
   )

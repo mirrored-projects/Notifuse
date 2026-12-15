@@ -1481,7 +1481,7 @@ func (r *CreateIntegrationRequest) Validate(passphrase string) error {
 	// Validate based on integration type
 	switch r.Type {
 	case IntegrationTypeEmail:
-		if err := r.Provider.Validate(passphrase); err != nil {
+		if err := r.Provider.ValidateForCreate(passphrase); err != nil { // fork: email_provider_bounce_secrets.go
 			return fmt.Errorf("invalid provider configuration: %w", err)
 		}
 	case IntegrationTypeSupabase:
@@ -1596,7 +1596,7 @@ func (r *UpdateIntegrationRequest) Validate(passphrase string) error {
 	// Validate provider/settings configuration based on what's provided
 	// Note: We don't validate the type here since it cannot be changed in updates
 	if r.Provider.Kind != "" {
-		if err := r.Provider.Validate(passphrase); err != nil {
+		if err := r.Provider.ValidateForUpdate(passphrase); err != nil { // fork: email_provider_bounce_secrets.go
 			return fmt.Errorf("invalid provider configuration: %w", err)
 		}
 	} else if r.SupabaseSettings != nil {

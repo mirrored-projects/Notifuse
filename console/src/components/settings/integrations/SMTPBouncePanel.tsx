@@ -14,15 +14,11 @@ import { useSecretPlaceholder } from './secrets'
 // upstream merges stay clean. The backend is SMTPSettings.Bounce* (email_provider_smtp.go) and the
 // poller in internal/service/smtp_bounce_poller.go.
 
-// The stored secrets of the bounce mailbox. The server serves them redacted, as every other
-// credential: the plaintext never, the ciphertext as is (workspace_redact.go). The form sends the
-// ciphertext back so an edit that leaves a secret blank passes ValidateBounceMailbox, which accepts
-// a blank plaintext only with its ciphertext. Antd submits only the fields a Form.Item registers.
-const STORED_SECRET_FIELDS = [
-  'encrypted_bounce_mailbox_password',
-  'encrypted_bounce_mailbox_oauth2_client_secret',
-  'encrypted_bounce_mailbox_oauth2_refresh_token'
-] as const
+// The secrets of the bounce mailbox are never sent back, not even their ciphertext: antd submits
+// only the fields a Form.Item registers, and none holds one. A secret left blank on an edit keeps
+// the stored one, which the server puts back itself, and only for the mailbox host and account it
+// was entered for (internal/service/bounce_mailbox_secrets.go). When those change, the secret
+// must be entered again: its field turns required here, and the server refuses the save otherwise.
 
 export interface SMTPBouncePanelProps {
   /** The integration being edited; none while adding one. */
@@ -46,13 +42,24 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
   const host = Form.useWatch(['smtp', 'bounce_mailbox_host'])
   const authType = Form.useWatch(['smtp', 'bounce_mailbox_auth_type']) || 'basic'
   const oauth2Provider = Form.useWatch(['smtp', 'bounce_mailbox_oauth2_provider'])
+  const username = Form.useWatch(['smtp', 'bounce_mailbox_username'])
+  const tenantId = Form.useWatch(['smtp', 'bounce_mailbox_oauth2_tenant_id'])
+  const clientId = Form.useWatch(['smtp', 'bounce_mailbox_oauth2_client_id'])
   const hasMailbox = typeof host === 'string' && host.trim() !== ''
+
+  // The mailbox a stored secret was entered for, as the server compares it: the host and the
+  // username, and for OAuth2 also the provider, tenant and client ID.
+  const differs = (value: unknown, storedValue?: string) => (value ?? '') !== (storedValue ?? '')
+  const accountChanged = differs(host, stored?.bounce_mailbox_host) || differs(username, stored?.bounce_mailbox_username)
+  const oauth2AppChanged =
+    accountChanged ||
+    differs(oauth2Provider, stored?.bounce_mailbox_oauth2_provider) ||
+    differs(tenantId, stored?.bounce_mailbox_oauth2_tenant_id) ||
+    differs(clientId, stored?.bounce_mailbox_oauth2_client_id)
 
   const name = (field: string) => ['smtp', field]
   const id = (field: string) => `smtp_${field}`
   const required: FormRule[] = [{ required: true }]
-  // A stored secret may stay blank: the server keeps it.
-  const requiredUnlessStored = (ciphertext?: string): FormRule[] => [{ required: !ciphertext }]
   const isRequired = (rules?: FormRule[]) =>
     Boolean(rules?.some((rule) => typeof rule === 'object' && 'required' in rule && rule.required))
   const labelFor = (label: string, rules?: FormRule[]) =>
@@ -74,27 +81,31 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
     </SettingsRow>
   )
 
+  // `stored` is whether a secret is stored (its ciphertext is served, and only read as a flag);
+  // `changed` whether the mailbox it was entered for changed since.
   const secretField = (
     field: string,
     label: string,
-    options: { help?: ReactNode; ciphertext?: string; fallback: string }
+    options: { help?: ReactNode; stored: boolean; changed: boolean; fallback: string }
   ) => {
-    const rules = requiredUnlessStored(options.ciphertext)
-    // Unmarked when stored, as upstream's secretField: neither required nor optional to keep it.
+    const keeps = editing && options.stored && !options.changed
+    // Unmarked when kept, as upstream's secretField: neither required nor optional to keep it.
     return (
-      <SettingsRow
-        label={isRequired(rules) ? <RequiredLabel>{label}</RequiredLabel> : label}
-        help={options.help}
-        htmlFor={id(field)}
-      >
+      <SettingsRow label={keeps ? label : <RequiredLabel>{label}</RequiredLabel>} help={options.help} htmlFor={id(field)}>
         <Form.Item
           name={name(field)}
-          rules={rules}
-          extra={editing && options.ciphertext ? t`Blank keeps the current one.` : undefined}
+          rules={[{ required: !keeps }]}
+          extra={
+            keeps
+              ? t`Blank keeps the current one.`
+              : editing && options.stored
+                ? t`Enter it again: the mailbox host or account changed.`
+                : undefined
+          }
           messageVariables={{ label: labelInSentence(label, i18n.locale) }}
         >
           <Input.Password
-            placeholder={secretPlaceholder(`smtp.${field}`, Boolean(options.ciphertext), options.fallback)}
+            placeholder={keeps ? secretPlaceholder(`smtp.${field}`, true, options.fallback) : options.fallback}
             disabled={!isOwner}
             autoComplete="new-password"
           />
@@ -149,14 +160,16 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
               oauth2Provider === 'microsoft'
                 ? t`Create this in Azure Portal > App registrations > Your App > Certificates & secrets`
                 : t`Find this in Google Cloud Console > APIs & Services > Credentials`,
-            ciphertext: stored?.encrypted_bounce_mailbox_oauth2_client_secret,
+            stored: Boolean(stored?.encrypted_bounce_mailbox_oauth2_client_secret),
+            changed: oauth2AppChanged,
             fallback: oauth2Provider === 'microsoft' ? t`Client Secret Value` : t`Client Secret`
           })
         : null}
       {oauth2Provider === 'google'
         ? secretField('bounce_mailbox_oauth2_refresh_token', t`IMAP refresh token`, {
             help: t`Obtain this using the OAuth2 playground or your own OAuth flow`,
-            ciphertext: stored?.encrypted_bounce_mailbox_oauth2_refresh_token,
+            stored: Boolean(stored?.encrypted_bounce_mailbox_oauth2_refresh_token),
+            changed: oauth2AppChanged,
             fallback: t`Refresh Token`
           })
         : null}
@@ -170,7 +183,8 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
         rules: required
       })}
       {secretField('bounce_mailbox_password', t`Mailbox password`, {
-        ciphertext: stored?.encrypted_bounce_mailbox_password,
+        stored: Boolean(stored?.encrypted_bounce_mailbox_password),
+        changed: accountChanged,
         fallback: t`Mailbox password`
       })}
     </>
@@ -243,11 +257,6 @@ export function SMTPBouncePanel({ integration, isOwner }: SMTPBouncePanelProps) 
               help: t`The folder the bounces arrive in. Defaults to INBOX`,
               placeholder: 'INBOX'
             })}
-            {STORED_SECRET_FIELDS.map((field) => (
-              <Form.Item key={field} name={name(field)} hidden>
-                <Input />
-              </Form.Item>
-            ))}
           </>
         ) : null}
       </SettingsRows>

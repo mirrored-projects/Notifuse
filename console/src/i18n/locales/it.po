@@ -11952,6 +11952,10 @@ msgstr "Inserisci URL immagine"
 msgid "Enter image URL or select from storage"
 msgstr "Inserisci URL immagine o seleziona dall'archivio"
 
+#: src/components/settings/integrations/SMTPBouncePanel.tsx:102
+msgid "Enter it again: the mailbox host or account changed."
+msgstr "Inserisci di nuovo il valore: l'host o l'account della casella di posta è cambiato."
+
 #: src/components/contacts/InlineEditableField.tsx:197
 msgid "Enter JSON..."
 msgstr "Inserisci JSON..."

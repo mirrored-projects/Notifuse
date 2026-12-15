@@ -983,8 +983,9 @@ func TestSMTPSettings_Validate_WithBounceMailbox(t *testing.T) {
 	})
 }
 
-// Workspaces are served redacted, so the console edits a bounce mailbox with blank
-// secrets and the ciphertext it was given. The stored secret must survive the save.
+// An edit that leaves a secret blank gets the stored ciphertext back from the service
+// layer (service/bounce_mailbox_secrets.go), never from the client. Validation must accept
+// it, and the stored secret must survive the save.
 func TestSMTPSettings_ValidateBounceMailbox_KeepsStoredSecrets(t *testing.T) {
 	passphrase := "test-passphrase"
 
@@ -1081,8 +1082,8 @@ func TestEmailProvider_EncryptDecryptBounceMailboxOAuth2Secrets(t *testing.T) {
 }
 
 // The round trip the console's bounce settings rely on (SMTPBouncePanel.tsx): saved, loaded,
-// served redacted, then edited with the password left blank and its ciphertext sent back. The
-// mailbox must still sign in with the first password, which no response may carry.
+// served redacted, then edited with the password left blank. No response may carry the
+// password, and no request may bring a ciphertext of its own.
 func TestSMTPBounceMailbox_RoundTripThroughRedactedEdit(t *testing.T) {
 	passphrase := "test-passphrase"
 	const password = "imap-password-1234"
@@ -1128,21 +1129,21 @@ func TestSMTPBounceMailbox_RoundTripThroughRedactedEdit(t *testing.T) {
 	ciphertext := served.EmailProvider.SMTP.EncryptedBounceMailboxPassword
 	require.NotEmpty(t, ciphertext)
 
-	// Edited from the console: the password blank, its ciphertext sent back.
+	// Edited from the console: the password left blank. Request validation lets the blank
+	// through for UpdateIntegration to fill from the stored integration, and drops a ciphertext
+	// sent along with it: the server cannot tell it from another workspace's. The edit runs end to
+	// end, through the service, in service/bounce_mailbox_secrets_test.go.
 	edited := fromRequest(t, `{"workspace_id":"ws1","integration_id":"int_smtp","name":"Relay","provider":{"kind":"smtp",`+sender+
 		`,"smtp":{"host":"smtp.acme.com","port":587,"use_tls":true,"auth_type":"basic",`+
 		`"bounce_mailbox_host":"imap.acme.com","bounce_mailbox_tls":true,"bounce_mailbox_auth_type":"basic",`+
 		`"bounce_mailbox_username":"bounce@acme.com","bounce_mailbox_folder":"Bounces",`+
 		`"encrypted_bounce_mailbox_password":"`+ciphertext+`"}}}`)
-	reloaded := persist(t, edited)
-	assert.Equal(t, password, reloaded.EmailProvider.SMTP.BounceMailboxPassword, "the edit must keep the stored password")
-	assert.Equal(t, "Bounces", reloaded.EmailProvider.SMTP.BounceMailboxFolder)
+	assert.Empty(t, edited.EmailProvider.SMTP.EncryptedBounceMailboxPassword, "a client's ciphertext is never kept")
+	assert.Equal(t, "Bounces", edited.EmailProvider.SMTP.BounceMailboxFolder)
 
-	// An edit that sends neither is refused rather than saved without a password.
-	var req domain.UpdateIntegrationRequest
-	require.NoError(t, json.Unmarshal([]byte(`{"workspace_id":"ws1","integration_id":"int_smtp","name":"Relay","provider":{"kind":"smtp",`+sender+
-		`,"smtp":{"host":"smtp.acme.com","port":587,"auth_type":"basic","bounce_mailbox_host":"imap.acme.com","bounce_mailbox_username":"bounce@acme.com"}}}`), &req))
-	err = req.Validate(passphrase)
+	// The allowance ends with the request validation: as it stands, without the stored
+	// ciphertext the service puts back, the edit has no password and is not saved.
+	err = edited.Validate(passphrase)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bounce mailbox password is required")
 }
