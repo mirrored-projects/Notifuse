@@ -1711,6 +1711,7 @@ func (a *App) InitServices() error {
 		a.logger,
 		1*time.Minute,
 	)
+	a.smtpBouncePoller.SetOAuth2Provider(service.NewBounceMailboxOAuth2Tokens(service.NewOAuth2TokenService(a.logger))) // fork: service/bounce_mailbox_oauth2.go
 
 	// Initialize SMTP bridge handler service
 	a.smtpBridgeHandlerService = service.NewSMTPBridgeHandlerService(

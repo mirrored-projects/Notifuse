@@ -15,9 +15,10 @@ import (
 )
 
 // IMAPOAuth2TokenProvider fetches an OAuth2 access token for IMAP bounce mailbox authentication.
-// This reuses the same OAuth2 token infrastructure as the SMTP service.
+// The app wires BounceMailboxOAuth2Tokens (bounce_mailbox_oauth2.go), which fetches with the
+// token requests of the SMTP sender's OAuth2TokenService.
 type IMAPOAuth2TokenProvider interface {
-	GetIMAPAccessToken(smtp *domain.SMTPSettings) (string, error)
+	GetIMAPAccessToken(ctx context.Context, smtp *domain.SMTPSettings) (string, error)
 }
 
 // SMTPBouncePoller polls IMAP bounce mailboxes for all SMTP integrations
@@ -169,8 +170,13 @@ func (p *SMTPBouncePoller) pollIntegration(ctx context.Context, workspaceID stri
 		Password: smtp.BounceMailboxPassword,
 	}
 
-	if authConfig.AuthType == "oauth2" && p.oauth2Provider != nil {
-		accessToken, tokenErr := p.oauth2Provider.GetIMAPAccessToken(smtp)
+	if authConfig.AuthType == "oauth2" {
+		// Never XOAUTH2 with an empty bearer token: without a provider, skip the mailbox.
+		if p.oauth2Provider == nil {
+			logFields.Error("No OAuth2 token provider for the bounce mailbox; skipping it")
+			return
+		}
+		accessToken, tokenErr := p.oauth2Provider.GetIMAPAccessToken(ctx, smtp)
 		if tokenErr != nil {
 			logFields.WithField("error", tokenErr.Error()).Error("Failed to get OAuth2 access token for bounce mailbox")
 			return

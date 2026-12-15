@@ -279,6 +279,26 @@ func TestSMTPBouncePoller_ProcessesBounceMessages(t *testing.T) {
 	assert.True(t, mockClient.closed)
 }
 
+// Fork feature: an OAuth2 mailbox is never signed in with an empty token. b3602072 built the
+// poller without a token provider, and it sent XOAUTH2 with an empty bearer token.
+func TestSMTPBouncePoller_OAuth2MailboxWithoutTokenProviderIsNotSignedIn(t *testing.T) {
+	ws := createTestWorkspaceWithBounceMailbox()
+	smtp := ws.Integrations[0].EmailProvider.SMTP
+	smtp.BounceMailboxAuthType = "oauth2"
+	smtp.BounceMailboxOAuth2Provider = "microsoft"
+	smtp.BounceMailboxOAuth2TenantID = "tenant"
+	smtp.BounceMailboxOAuth2ClientID = "client"
+	smtp.BounceMailboxOAuth2ClientSecret = "client-secret"
+
+	mockClient := &mockIMAPClient{}
+	poller := NewSMTPBouncePoller(&mockBounceWorkspaceRepo{workspaces: []*domain.Workspace{ws}}, &mockWebhookService{}, &noopLogger{}, 1*time.Minute)
+	poller.newIMAPClient = func() IMAPClient { return mockClient }
+	poller.pollAll(context.Background())
+
+	assert.False(t, mockClient.connected, "no sign-in without a token")
+	assert.Empty(t, mockClient.lastConfig.Host, "the mailbox was never contacted")
+}
+
 func TestSMTPBouncePoller_SkipsNonSMTPIntegrations(t *testing.T) {
 	ws := &domain.Workspace{
 		ID: "ws-non-smtp",
