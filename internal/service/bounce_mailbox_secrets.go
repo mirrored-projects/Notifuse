@@ -6,24 +6,26 @@ import (
 	"github.com/Notifuse/notifuse/internal/domain"
 )
 
-// Fork feature (mirrored-projects/Notifuse): the IMAP bounce mailbox secrets of an SMTP
+// Fork feature (mirrored-projects/Notifuse): the IMAP bounce mailbox credentials of an SMTP
 // integration on the paths that write or use an integration from a request. Kept in its own
 // file so the upstream functions only gain the line that calls it.
 //
-// A bounce mailbox ciphertext from a client is never kept, decrypted or used: workspaces serve
-// those ciphertexts to every member and one passphrase encrypts every workspace's secrets, so it
-// may be another workspace's (domain/email_provider_bounce_secrets.go). Upstream's
+// No bounce mailbox ciphertext from a client is kept, decrypted or used, the username's
+// included: workspaces serve those ciphertexts to every member and one passphrase encrypts every
+// workspace's secrets, so it may be another workspace's, and a username ciphertext kept would
+// come back decrypted in workspaces.get (domain/email_provider_bounce_secrets.go). Upstream's
 // preserveEmailProviderSecrets lets a caller's ciphertext win for the other credentials; the
-// bounce secrets deliberately do not follow it.
+// bounce credentials deliberately do not follow it.
 
-// clearClientBounceMailboxCiphertexts drops the bounce mailbox ciphertexts of a provider built
-// from a request: a new integration, whose secrets must come in plaintext, and a provider
-// sent to email.testProvider. That test sends through SMTP and never opens the mailbox, so
-// nothing fills the bounce secrets there; a mailbox test would have to keep a stored secret
-// for the same host and account only, as resolveBounceMailboxSecrets does.
-func clearClientBounceMailboxCiphertexts(provider *domain.EmailProvider) {
+// dropClientBounceMailboxCredentials drops the bounce mailbox ciphertexts of a provider built
+// from a request, and every bounce credential of a mailbox switched off: on a new integration,
+// whose secrets must come in plaintext, and on a provider sent to email.testProvider. That test
+// sends through SMTP and never opens the mailbox, so nothing fills the bounce secrets there; a
+// mailbox test would have to keep a stored secret for the same host and account only, as
+// resolveBounceMailboxSecrets does.
+func dropClientBounceMailboxCredentials(provider *domain.EmailProvider) {
 	if provider != nil {
-		provider.SMTP.ClearBounceMailboxCiphertexts()
+		provider.SMTP.DropClientBounceMailboxCredentials()
 	}
 }
 
@@ -35,7 +37,10 @@ func clearClientBounceMailboxCiphertexts(provider *domain.EmailProvider) {
 //     ones it was stored for. When they changed, the update is refused, so a stored secret is
 //     never sent to a host it was not entered for; with none stored, it is refused as missing;
 //   - a secret the mailbox does not sign in with (the password of an OAuth2 mailbox, the refresh
-//     token of a Microsoft one, every secret of a mailbox switched off) is dropped.
+//     token of a Microsoft one) is dropped;
+//   - the username's ciphertext is dropped too: Integration.Validate and BeforeSave make it
+//     again from the plaintext username, the only form a client may send it in;
+//   - a mailbox switched off keeps no credentials at all, the username included.
 //
 // The account is the host and the username; for OAuth2 also the provider, tenant and client ID
 // the secret belongs to.
@@ -44,6 +49,9 @@ func resolveBounceMailboxSecrets(updated, existing *domain.Integration) error {
 		return nil
 	}
 	in := updated.EmailProvider.SMTP
+	// Again here, for callers that skip request validation: every secret's ciphertext is set
+	// below, but the username's would otherwise be the client's.
+	in.DropClientBounceMailboxCredentials()
 	stored := &domain.SMTPSettings{} // no stored SMTP block: nothing to keep
 	if existing != nil && existing.EmailProvider.SMTP != nil {
 		stored = existing.EmailProvider.SMTP

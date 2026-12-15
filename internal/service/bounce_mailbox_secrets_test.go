@@ -489,6 +489,7 @@ func TestEmailService_TestEmailProvider_IgnoresClientBounceCiphertexts(t *testin
 
 			provider := editOf(storedBasicMailbox(t))
 			provider.SMTP.BounceMailboxHost = "imap.attacker.example"
+			provider.SMTP.EncryptedBounceMailboxUsername = bounceEncrypt(t, "b-password")
 			provider.SMTP.EncryptedBounceMailboxPassword = bounceEncrypt(t, "b-password")
 			provider.SMTP.EncryptedBounceMailboxOAuth2ClientSecret = bounceEncrypt(t, "b-client-secret")
 			provider.SMTP.EncryptedBounceMailboxOAuth2RefreshToken = bounceEncrypt(t, "b-refresh-token")
@@ -496,10 +497,164 @@ func TestEmailService_TestEmailProvider_IgnoresClientBounceCiphertexts(t *testin
 			require.NoError(t, service.TestEmailProvider(ctx, bounceWorkspaceID, integrationID, provider, "to@a.example"))
 			require.NotNil(t, sent.Provider)
 			got := sent.Provider.SMTP
+			assert.Empty(t, got.EncryptedBounceMailboxUsername)
 			assert.Empty(t, got.EncryptedBounceMailboxPassword)
 			assert.Empty(t, got.EncryptedBounceMailboxOAuth2ClientSecret)
 			assert.Empty(t, got.EncryptedBounceMailboxOAuth2RefreshToken)
 			assert.Empty(t, got.BounceMailboxPassword, "nothing decrypts or fills a bounce secret on the test path")
+		})
+	}
+}
+
+// createFromBody runs a create as the HTTP handler does: decode, request validation, then the
+// service. It returns the integration as the next load serves it, or the refusal.
+func createFromBody(t *testing.T, provider domain.EmailProvider) (*domain.Integration, error) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	service, repo, auth := newBounceWorkspaceService(ctrl)
+
+	body, err := json.Marshal(map[string]interface{}{
+		"workspace_id": bounceWorkspaceID, "name": "Relay", "type": domain.IntegrationTypeEmail, "provider": provider,
+	})
+	require.NoError(t, err)
+	var req domain.CreateIntegrationRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+	if err := req.Validate(bounceTestKey); err != nil {
+		return nil, err
+	}
+
+	ctx := context.Background()
+	auth.EXPECT().AuthenticateUserForWorkspace(ctx, bounceWorkspaceID).
+		Return(ctx, &domain.User{ID: "owner-a"}, &domain.UserWorkspace{UserID: "owner-a", WorkspaceID: bounceWorkspaceID, Role: "owner"}, nil)
+	repo.EXPECT().GetByID(ctx, bounceWorkspaceID).Return(&domain.Workspace{ID: bounceWorkspaceID, Name: "A"}, nil)
+	var saved *domain.Workspace
+	repo.EXPECT().Update(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, w *domain.Workspace) error {
+		saved = w
+		return nil
+	}).MaxTimes(1)
+
+	id, err := service.CreateIntegration(ctx, req)
+	if err != nil {
+		require.Nil(t, saved, "a refused create must not be saved")
+		return nil, err
+	}
+	got := saved.GetIntegrationByID(id)
+	require.NotNil(t, got)
+	return reloaded(t, got), nil
+}
+
+// served is the integration as workspaces.get returns it to any member.
+func served(t *testing.T, integration *domain.Integration) string {
+	t.Helper()
+	integration.Redact()
+	body, err := json.Marshal(integration)
+	require.NoError(t, err)
+	return string(body)
+}
+
+// The username slot: AfterLoad decrypts encrypted_bounce_mailbox_username into
+// bounce_mailbox_username, and workspaces.get serves that in clear. b3602072 kept a client's
+// ciphertext there whenever the mailbox had no host, so saving workspace B's bounce password
+// ciphertext into workspace A's username slot made workspaces.get return the password.
+func TestBounceMailboxUsernameSlot_NeverDecryptsClientCiphertext(t *testing.T) {
+	// Workspace B's bounce password, as workspaces.get served it to a member of B.
+	foreign := func(t *testing.T) string { return bounceEncrypt(t, "b-password") }
+
+	switchedOff := func(t *testing.T) domain.EmailProvider {
+		in := editOf(storedBasicMailbox(t))
+		in.SMTP.BounceMailboxHost, in.SMTP.BounceMailboxUsername = "", ""
+		in.SMTP.EncryptedBounceMailboxUsername = foreign(t)
+		return in
+	}
+	switchedOn := func(t *testing.T) domain.EmailProvider {
+		in := editOf(storedBasicMailbox(t))
+		in.SMTP.BounceMailboxPassword = "a-password"
+		in.SMTP.EncryptedBounceMailboxUsername = foreign(t)
+		return in
+	}
+
+	t.Run("create, host blank", func(t *testing.T) {
+		got, err := createFromBody(t, switchedOff(t))
+		require.NoError(t, err)
+		assert.Empty(t, got.EmailProvider.SMTP.BounceMailboxUsername)
+		assert.Empty(t, got.EmailProvider.SMTP.EncryptedBounceMailboxUsername)
+		assert.NotContains(t, served(t, got), "b-password")
+	})
+
+	t.Run("create, host set: the username is the typed one", func(t *testing.T) {
+		got, err := createFromBody(t, switchedOn(t))
+		require.NoError(t, err)
+		assert.Equal(t, "bounce@a.example", got.EmailProvider.SMTP.BounceMailboxUsername)
+		assert.NotContains(t, served(t, got), "b-password")
+	})
+
+	t.Run("create, host blank, straight to the service", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		service, repo, auth := newBounceWorkspaceService(ctrl)
+		ctx := context.Background()
+		auth.EXPECT().AuthenticateUserForWorkspace(ctx, bounceWorkspaceID).
+			Return(ctx, &domain.User{ID: "owner-a"}, &domain.UserWorkspace{UserID: "owner-a", WorkspaceID: bounceWorkspaceID, Role: "owner"}, nil)
+		repo.EXPECT().GetByID(ctx, bounceWorkspaceID).Return(&domain.Workspace{ID: bounceWorkspaceID, Name: "A"}, nil)
+		var saved *domain.Workspace
+		repo.EXPECT().Update(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, w *domain.Workspace) error {
+			saved = w
+			return nil
+		})
+		id, err := service.CreateIntegration(ctx, domain.CreateIntegrationRequest{
+			WorkspaceID: bounceWorkspaceID, Name: "Relay", Type: domain.IntegrationTypeEmail, Provider: switchedOff(t),
+		})
+		require.NoError(t, err)
+		got := reloaded(t, saved.GetIntegrationByID(id))
+		assert.Empty(t, got.EmailProvider.SMTP.BounceMailboxUsername)
+		assert.NotContains(t, served(t, got), "b-password")
+	})
+
+	t.Run("update, host blank", func(t *testing.T) {
+		got, err := updateFromBody(t, storedBasicMailbox(t), switchedOff(t))
+		require.NoError(t, err)
+		assert.Empty(t, got.EmailProvider.SMTP.BounceMailboxUsername)
+		assert.Empty(t, got.EmailProvider.SMTP.EncryptedBounceMailboxUsername)
+		assert.NotContains(t, served(t, got), "b-password")
+	})
+
+	t.Run("update, host set: the username is the typed one", func(t *testing.T) {
+		got, err := updateFromBody(t, storedBasicMailbox(t), switchedOn(t))
+		require.NoError(t, err)
+		assert.Equal(t, "bounce@a.example", got.EmailProvider.SMTP.BounceMailboxUsername)
+		assert.NotContains(t, served(t, got), "b-password")
+	})
+
+	t.Run("update, host blank, straight to the resolver", func(t *testing.T) {
+		updated := &domain.Integration{Type: domain.IntegrationTypeEmail, EmailProvider: switchedOff(t)}
+		existing := &domain.Integration{Type: domain.IntegrationTypeEmail, EmailProvider: storedBasicMailbox(t)}
+		require.NoError(t, resolveBounceMailboxSecrets(updated, existing))
+		assert.Empty(t, updated.EmailProvider.SMTP.EncryptedBounceMailboxUsername)
+	})
+}
+
+// A mailbox switched off keeps no credentials: an update that clears the host drops the stored
+// ones and any the client sent, plaintext or encrypted.
+func TestUpdateIntegration_SwitchedOffBounceMailboxKeepsNoCredentials(t *testing.T) {
+	for _, stored := range []domain.EmailProvider{storedBasicMailbox(t), storedOAuth2Mailbox(t, "google")} {
+		t.Run(stored.SMTP.BounceMailboxAuthType, func(t *testing.T) {
+			in := editOf(stored)
+			in.SMTP.BounceMailboxHost = ""
+			in.SMTP.BounceMailboxUsername = "bounce@a.example"
+			in.SMTP.BounceMailboxPassword = "typed-password"
+			in.SMTP.BounceMailboxOAuth2ClientSecret = "typed-client-secret"
+			in.SMTP.EncryptedBounceMailboxOAuth2RefreshToken = stored.SMTP.EncryptedBounceMailboxOAuth2RefreshToken
+			got, err := updateFromBody(t, stored, in)
+			require.NoError(t, err)
+
+			smtp := got.EmailProvider.SMTP
+			assert.Empty(t, smtp.BounceMailboxUsername)
+			assert.Empty(t, smtp.BounceMailboxPassword)
+			assert.Empty(t, smtp.BounceMailboxOAuth2ClientSecret)
+			assert.Empty(t, smtp.BounceMailboxOAuth2RefreshToken)
+			assert.Empty(t, smtp.EncryptedBounceMailboxUsername)
+			assert.Empty(t, smtp.EncryptedBounceMailboxPassword)
+			assert.Empty(t, smtp.EncryptedBounceMailboxOAuth2ClientSecret)
+			assert.Empty(t, smtp.EncryptedBounceMailboxOAuth2RefreshToken)
 		})
 	}
 }

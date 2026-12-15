@@ -2527,7 +2527,7 @@ func (s *WorkspaceService) CreateIntegration(ctx context.Context, req domain.Cre
 	switch req.Type {
 	case domain.IntegrationTypeEmail:
 		integration.EmailProvider = req.Provider
-		clearClientBounceMailboxCiphertexts(&integration.EmailProvider) // fork: bounce_mailbox_secrets.go
+		dropClientBounceMailboxCredentials(&integration.EmailProvider) // fork: bounce_mailbox_secrets.go
 	case domain.IntegrationTypeSupabase:
 		integration.SupabaseSettings = req.SupabaseSettings
 	case domain.IntegrationTypeLLM:

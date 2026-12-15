@@ -238,31 +238,8 @@ func (e *EmailProvider) EncryptSecretKeys(passphrase string) error {
 			}
 			e.SMTP.OAuth2RefreshToken = ""
 		}
-		if e.SMTP.BounceMailboxUsername != "" {
-			if err := e.SMTP.EncryptBounceMailboxUsername(passphrase); err != nil {
-				return err
-			}
-			e.SMTP.BounceMailboxUsername = ""
-		}
-		if e.SMTP.BounceMailboxPassword != "" {
-			if err := e.SMTP.EncryptBounceMailboxPassword(passphrase); err != nil {
-				return err
-			}
-			e.SMTP.BounceMailboxPassword = ""
-		}
-		// The bounce mailbox OAuth2 secrets were encrypted by ValidateBounceMailbox
-		// but their plaintext was never cleared, so it reached the stored JSON.
-		if e.SMTP.BounceMailboxOAuth2ClientSecret != "" {
-			if err := e.SMTP.EncryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
-				return err
-			}
-			e.SMTP.BounceMailboxOAuth2ClientSecret = ""
-		}
-		if e.SMTP.BounceMailboxOAuth2RefreshToken != "" {
-			if err := e.SMTP.EncryptBounceMailboxOAuth2RefreshToken(passphrase); err != nil {
-				return err
-			}
-			e.SMTP.BounceMailboxOAuth2RefreshToken = ""
+		if err := e.SMTP.encryptBounceMailboxCredentials(passphrase); err != nil { // fork: email_provider_bounce_secrets.go
+			return err
 		}
 	}
 
@@ -342,25 +319,8 @@ func (e *EmailProvider) DecryptSecretKeys(passphrase string) error {
 				return err
 			}
 		}
-		if e.SMTP.EncryptedBounceMailboxUsername != "" {
-			if err := e.SMTP.DecryptBounceMailboxUsername(passphrase); err != nil {
-				return err
-			}
-		}
-		if e.SMTP.EncryptedBounceMailboxPassword != "" {
-			if err := e.SMTP.DecryptBounceMailboxPassword(passphrase); err != nil {
-				return err
-			}
-		}
-		if e.SMTP.EncryptedBounceMailboxOAuth2ClientSecret != "" {
-			if err := e.SMTP.DecryptBounceMailboxOAuth2ClientSecret(passphrase); err != nil {
-				return err
-			}
-		}
-		if e.SMTP.EncryptedBounceMailboxOAuth2RefreshToken != "" {
-			if err := e.SMTP.DecryptBounceMailboxOAuth2RefreshToken(passphrase); err != nil {
-				return err
-			}
+		if err := e.SMTP.decryptBounceMailboxCredentials(passphrase); err != nil { // fork: email_provider_bounce_secrets.go
+			return err
 		}
 	}
 
